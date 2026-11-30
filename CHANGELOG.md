@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.20 - 2026-11-30
+
+- Dependabot dependency update (automated metadata).
+
 ## 0.8.19 - 2026-11-19
 
 - Write advisory submission reviews for coverage, CDS locations and lengths,
