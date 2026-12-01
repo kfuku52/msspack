@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import gzip
+import hashlib
 import os
 import platform
 import shlex
@@ -26,6 +28,28 @@ class CommandExecutionError(MSSPackError):
         super().__init__(f"Command failed with exit code {returncode}: {shell_join(command)}")
 
 
+@contextmanager
+def try_file_lock(path: Path) -> Iterator[bool]:
+    """Try a nonblocking OS lock; closing the handle releases it after a crash."""
+    with path.open("a+b") as handle:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            yield False
+        else:
+            yield True
+
+
 def default_cache_dir() -> Path:
     if platform.system() == "Darwin":
         return Path.home() / "Library" / "Caches" / "msspack"
@@ -49,6 +73,11 @@ def expand_path(value: str, base_dir: Path | None = None) -> Path:
     if base_dir is not None:
         return (base_dir / path).resolve()
     return path.resolve()
+
+
+def file_digest(path: Path, algorithm: str = "sha256") -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, algorithm).hexdigest()
 
 
 def ensure_dir(path: Path) -> Path:
@@ -137,9 +166,9 @@ def link_or_copy(source: Path, destination: Path) -> Path:
         except OSError:
             shutil.copy2(source, temporary)
         os.replace(temporary, destination)
-    except BaseException:
+    finally:
+        # Replacing another hard link to the same inode can leave the source in place.
         temporary.unlink(missing_ok=True)
-        raise
     return destination
 
 
@@ -208,7 +237,7 @@ def which(command: str) -> str | None:
     if "/" not in command:
         for base in (Path(sys.executable).parent, Path(sys.executable).resolve().parent):
             sibling = base / command
-            if sibling.exists() and sibling.is_file():
+            if sibling.is_file() and os.access(sibling, os.X_OK):
                 return str(sibling)
 
     return None

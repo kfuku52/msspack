@@ -59,6 +59,11 @@ strand and phase are preserved. Transcript-linked CDS segments are joined in
 transcription order; ambiguous multi-parent, trans-spliced or fuzzy GFF locations
 require explicit annotated GenBank locations. Unknown feature types/attributes,
 missing parents and inconsistent phases fail rather than discard annotations.
+GFF `source` rows covering the full sequence retain their source qualifiers.
+A conflict with configured source metadata identifies the entry and both values.
+An explicit `Parent` chain determines the gene association. Features without
+a declared parent use the existing locus-tag and location checks.
+
 FASTA without GFF is supported as a **source-only candidate**, clearly flagged as
 missing biological annotation in the report. msspack does not predict organelle
 genes; prepare and review those annotations with an appropriate annotator first.

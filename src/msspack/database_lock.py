@@ -6,14 +6,16 @@ import math
 import os
 import socket
 import stat
+import sys
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
-from .utils import ensure_dir
+from .utils import ensure_dir, try_file_lock
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,19 @@ def _try_create(path: Path) -> bool:
 
 
 def _process_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no such PID
+        try:
+            return kernel.WaitForSingleObject(wintypes.HANDLE(handle), 0) != 0
+        finally:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -126,56 +141,35 @@ def _process_alive(pid: int) -> bool:
     return True
 
 
-def _same_local_boot(metadata: dict[str, object] | None) -> bool:
+def _dead_local_owner(metadata: dict[str, object] | None) -> bool:
     if metadata is None or metadata.get("hostname") != socket.gethostname():
+        return False
+    pid = metadata.get("pid")
+    if type(pid) is not int or pid <= 0 or pid > 2**31 - 1:
         return False
     owner_boot = metadata.get("boot_id")
     local_boot = _local_boot_id()
-    if owner_boot and local_boot:
-        return owner_boot == local_boot
-    return True
+    if owner_boot and local_boot and owner_boot != local_boot:
+        return True
+    return not _process_alive(pid)
 
 
-def _remove_stale_lock(path: Path, *, settings: DatabaseLockSettings) -> bool:
-    if not os.path.lexists(path):
+def _remove_stale_lock(path: Path) -> bool:
+    if not _dead_local_owner(_read_metadata(path)):
         return False
-    _assert_regular_file_or_absent(path, label="Database lock")
-    try:
-        before = path.stat()
-    except FileNotFoundError:
-        return False
-    metadata = _read_metadata(path)
-    reason = ""
-    raw_pid = metadata.get("pid") if metadata else None
-    if _same_local_boot(metadata) and isinstance(raw_pid, int) and not _process_alive(raw_pid):
-        reason = f"same-host owner PID {raw_pid} is not running"
-    elif time.time() - before.st_mtime > settings.stale_seconds:
-        reason = (
-            f"heartbeat expired after {time.time() - before.st_mtime:.0f}s "
-            f"({_describe_owner(metadata)})"
-        )
-    if not reason:
-        return False
-    try:
-        current = path.stat()
-    except FileNotFoundError:
-        return False
-    if (
-        before.st_ino,
-        before.st_size,
-        before.st_mtime_ns,
-    ) != (
-        current.st_ino,
-        current.st_size,
-        current.st_mtime_ns,
-    ):
-        return False
-    try:
+    # Serialize recovery so a second waiter cannot unlink the next owner's lock.
+    guard = path.with_name(path.name + ".recovery")
+    _assert_regular_file_or_absent(guard, label="Database lock recovery guard")
+    with try_file_lock(guard) as acquired:
+        if not acquired:
+            return False
+        _assert_regular_file_or_absent(path, label="Database lock")
+        owner = _read_metadata(path)
+        if not _dead_local_owner(owner):
+            return False
         path.unlink()
-    except FileNotFoundError:
-        return False
-    print(f"Removed stale database lock: {path} ({reason})", flush=True)
-    return True
+        print(f"Removed stale database lock: {path} ({_describe_owner(owner)})", flush=True)
+        return True
 
 
 def _start_heartbeat(path: Path, seconds: float) -> tuple[threading.Event, threading.Thread]:
@@ -244,7 +238,7 @@ def acquire_database_lock(
                             except FileNotFoundError:
                                 pass
             return
-        if _remove_stale_lock(lock_path, settings=resolved_settings):
+        if _remove_stale_lock(lock_path):
             continue
         if not reported_wait:
             print(
@@ -255,8 +249,16 @@ def acquire_database_lock(
             reported_wait = True
         elapsed = time.monotonic() - started
         if elapsed > resolved_settings.timeout_seconds:
+            try:
+                updated = lock_path.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            owner = _describe_owner(_read_metadata(lock_path))
+            age = time.time() - updated
+            last_update = datetime.fromtimestamp(updated, UTC).isoformat()
+            heartbeat = "stale" if age > resolved_settings.stale_seconds else "recent"
             raise TimeoutError(
                 f"Timed out after {resolved_settings.timeout_seconds:.0f}s "
-                f"waiting for {label}: {lock_path}"
+                f"waiting for {label}: {lock_path} ({owner}, last_update={last_update}, heartbeat={heartbeat})"
             )
-        time.sleep(resolved_settings.poll_seconds)
+        time.sleep(min(resolved_settings.poll_seconds, max(0, resolved_settings.timeout_seconds - elapsed)))

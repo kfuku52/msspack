@@ -55,6 +55,22 @@ class PipelineCacheTests(unittest.TestCase):
                 ))
                 self.assertTrue(is_up_to_date([output], []))
 
+    def test_changed_input_after_validation_does_not_retag_old_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "output"
+            source.write_text("first")
+            write_state = execution._write_cache_state
+
+            def delayed_write(*args, **kwargs):
+                source.write_text("second")
+                return write_state(*args, **kwargs)
+
+            with patch("msspack.execution._write_cache_state", side_effect=delayed_write):
+                run_if_needed(outputs=[output], dependencies=[source],
+                              action=lambda: output.write_text(source.read_text()))
+            self.assertEqual(output.read_text(), "first")
+            self.assertFalse(is_up_to_date([output], [source]))
+
     def test_manifest_write_preserves_out_of_band_sections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             base = Path(tmp_dir)

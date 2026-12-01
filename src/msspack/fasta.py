@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import gzip
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
-
-from .utils import atomic_text_writer
 
 _COMPLEMENT_TABLE = str.maketrans(
     "ACGTRYMKBDHVSWNUacgtrymkbdhvswnu",
@@ -90,23 +88,6 @@ def write_fasta_record(
     header = description or identifier
     handle.write(f">{header}\n")
     write_wrapped_sequence(handle, sequence, width=width)
-
-
-def write_fasta_records(
-    path: str | Path,
-    records: Iterable[FastaRecord],
-    *,
-    width: int = 60,
-) -> None:
-    with atomic_text_writer(Path(path)) as handle:
-        for record in records:
-            write_fasta_record(
-                handle,
-                identifier=record.id,
-                description=record.description,
-                sequence=record.sequence,
-                width=width,
-            )
 
 
 def reverse_complement(sequence: str) -> str:

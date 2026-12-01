@@ -27,7 +27,7 @@ annotation file; see [validation behavior](usage.md#external-tools-and-validatio
 The command writes a new directory with `update.ann.txt`, `update.fasta`, and
 `update-manifest.json`. It renames annotation entries and FASTA headers together,
 sets explicit original `submitter_seqid` values, and preserves sequence bases,
-CDS locations, locus tags, and existing `protein_id` qualifiers. The manifest
+CDS locations, locus tags, and existing `protein_id` qualifiers. Each output FASTA entry ends with `//`, including when the input omitted the terminator. The manifest
 records per-sequence lengths/SHA-256 values and feature counts. Mapping rows must
 be unique and match both input files exactly; conflicting source identifiers and
 existing output directories are rejected. Input files are never overwritten.

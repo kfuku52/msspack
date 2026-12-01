@@ -2,19 +2,16 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .config import MSSPackConfig
-from .utils import ensure_dir, expand_path, write_text
+from .utils import MSSPackError, ensure_dir, expand_path, write_text
 
-_CDD_DATA_NAMES = (
-    ("cddid.tbl", "cddid.tbl.gz"),
-    ("cdtrack.txt", "cdtrack.txt"),
-    ("family_superfamily_links", "family_superfamily_links"),
-    ("cddannot.dat", "cddannot.dat.gz"),
-    ("cddannot_generic.dat", "cddannot_generic.dat.gz"),
-    ("bitscore_specific.txt", "bitscore_specific.txt"),
+CDD_DATA_FILES = (
+    "cddid.tbl.gz", "cdtrack.txt", "family_superfamily_links", "cddannot.dat.gz",
+    "cddannot_generic.dat.gz", "bitscore_specific.txt",
 )
 
 
@@ -24,6 +21,7 @@ class DatabaseResourceStatus:
     path: Path
     enabled: bool
     ready: bool
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -31,6 +29,13 @@ class DatabaseStatus:
     root: Path
     mode: str
     resources: tuple[DatabaseResourceStatus, ...]
+
+
+def database_manifest_data(status: DatabaseStatus) -> dict[str, object]:
+    return {
+        "schema_version": 1, "root": str(status.root), "mode": status.mode,
+        "resources": [{**asdict(item), "path": str(item.path)} for item in status.resources],
+    }
 
 
 def _has_files(path: Path) -> bool:
@@ -61,47 +66,74 @@ def _pfam_database_ready(root: Path) -> bool:
     )
 
 
-def _cdd_prefix_ready(prefix: Path) -> bool:
-    if Path(str(prefix) + ".pal").is_file():
-        return bool(
-            tuple(prefix.parent.glob(prefix.name + ".*.aux"))
-            and tuple(prefix.parent.glob(prefix.name + ".*.rps"))
-        )
-    return all(
-        Path(str(prefix) + suffix).is_file()
-        for suffix in (".aux", ".freq", ".loo", ".rps")
+def cdd_volumes(prefix: Path) -> list[Path]:
+    alias = Path(str(prefix) + ".pal")
+    if not alias.is_file():
+        return [prefix]
+    try:
+        for line in alias.read_text(encoding="utf-8").splitlines():
+            fields = line.split(maxsplit=1)
+            if fields and fields[0] == "DBLIST":
+                names = shlex.split(fields[1], comments=True) if len(fields) == 2 else []
+                if names:
+                    return [alias.parent / name for name in names]
+                break
+    except (OSError, ValueError) as exc:
+        raise MSSPackError(f"Cannot read CDD volumes from {alias}: {exc}") from exc
+    raise MSSPackError(f"Missing or empty DBLIST in {alias}")
+
+
+def cdd_index_files(prefix: Path) -> list[Path]:
+    members = {prefix, *cdd_volumes(prefix)}
+    return sorted(path for directory in {member.parent for member in members}
+                  for path in directory.iterdir() if path.suffix and path.with_suffix("") in members
+                  and path.is_file())
+
+
+def require_cdd_prefix(path: Path) -> Path:
+    candidates = (
+        dict.fromkeys(p.with_suffix("") for name in ("Cdd.pal", "Cdd.aux")
+                      for p in sorted(path.rglob(name)))
+        if path.is_dir() else [path]
     )
+    errors = []
+    for prefix in candidates:
+        try:
+            volumes = cdd_volumes(prefix)
+        except MSSPackError as exc:
+            errors.append(str(exc))
+            continue
+        missing = [str(volume) + suffix for volume in volumes
+                   for suffix in (".aux", ".freq", ".loo", ".rps")
+                   if not Path(str(volume) + suffix).is_file()]
+        if not missing:
+            return prefix
+        errors.append("missing " + ", ".join(missing))
+    detail = "; ".join(errors) if errors else "no index files"
+    raise MSSPackError(f"No complete CDD database prefix found: {path} ({detail})")
 
 
-def _cdd_directory_ready(directory: Path) -> bool:
-    return any(
-        _cdd_prefix_ready(candidate.with_suffix(""))
-        for candidate in (
-            *directory.rglob("Cdd.pal"),
-            *directory.rglob("Cdd.aux"),
-        )
-    )
+def cdd_data_file(directory: Path, name: str) -> Path:
+    uncompressed = directory / name.removesuffix(".gz")
+    return uncompressed if uncompressed.is_file() else directory / name
 
 
-def _cdd_data_directory_ready(directory: Path) -> bool:
-    return directory.is_dir() and all(
-        (directory / local_name).is_file() or (directory / remote_name).is_file()
-        for local_name, remote_name in _CDD_DATA_NAMES
-    )
+def cdd_data_directory_ready(directory: Path) -> bool:
+    return all(cdd_data_file(directory, name).is_file() for name in CDD_DATA_FILES)
 
 
 def _cdd_data_ready(config: MSSPackConfig, root: Path) -> bool:
     annotation = config.functional_annotation
     if annotation.cdd_data_dir.strip():
-        return _cdd_data_directory_ready(
+        return cdd_data_directory_ready(
             expand_path(annotation.cdd_data_dir, config.base_dir)
         )
     cdd_root = root / "cdd"
-    if _cdd_data_directory_ready(cdd_root / "data"):
+    if cdd_data_directory_ready(cdd_root / "data"):
         return True
     versions_root = cdd_root / "data-versions"
     return versions_root.is_dir() and any(
-        _cdd_data_directory_ready(candidate)
+        cdd_data_directory_ready(candidate)
         and (candidate / "provenance.json").is_file()
         for candidate in versions_root.iterdir()
         if candidate.is_dir()
@@ -146,18 +178,16 @@ def collect_database_status(config: MSSPackConfig) -> DatabaseStatus:
                 _diamond_database_ready(root, safe_reference_name),
             )
         )
-    cdd_path = root / "cdd"
-    cdd_ready = _cdd_directory_ready(cdd_path)
-    if annotation.cdd_database.strip():
-        configured_cdd = expand_path(annotation.cdd_database, config.base_dir)
-        cdd_prefix = configured_cdd / "Cdd" if configured_cdd.is_dir() else configured_cdd
-        cdd_path = configured_cdd
-        cdd_ready = (
-            _cdd_directory_ready(configured_cdd)
-            if configured_cdd.is_dir()
-            else _cdd_prefix_ready(cdd_prefix)
-        )
-    cdd_ready = cdd_ready and _cdd_data_ready(config, root)
+    cdd_path = (expand_path(annotation.cdd_database, config.base_dir)
+                if annotation.cdd_database.strip() else root / "cdd")
+    cdd_detail = ""
+    try:
+        require_cdd_prefix(cdd_path)
+    except MSSPackError as exc:
+        cdd_ready = False
+        cdd_detail = str(exc)
+    else:
+        cdd_ready = _cdd_data_ready(config, root)
     resources.extend(
         [
             DatabaseResourceStatus(
@@ -177,6 +207,7 @@ def collect_database_status(config: MSSPackConfig) -> DatabaseStatus:
                 cdd_path,
                 annotation.enabled and annotation.cdd_enabled,
                 cdd_ready,
+                cdd_detail,
             ),
             DatabaseResourceStatus(
                 "taxonomy",
@@ -225,26 +256,17 @@ def render_database_status(status: DatabaseStatus) -> str:
             state = "ready" if resource.ready else "missing"
         else:
             state = "disabled (cached)" if resource.ready else "disabled"
-        lines.append(f"{resource.name}: {state}\t{resource.path}")
+        detail = f" ({resource.detail})" if resource.enabled and resource.detail else ""
+        lines.append(f"{resource.name}: {state}\t{resource.path}{detail}")
     return "\n".join(lines)
 
 
-def write_database_manifest(config: MSSPackConfig) -> Path:
-    status = collect_database_status(config)
+def write_database_manifest(config: MSSPackConfig, *, status: DatabaseStatus | None = None) -> Path:
+    if status is None:
+        status = collect_database_status(config)
     ensure_dir(status.root)
     manifest_path = status.root / "manifest.json"
-    payload = {
-        "schema_version": 1,
-        "root": str(status.root),
-        "mode": status.mode,
-        "resources": [
-            {
-                **asdict(resource),
-                "path": str(resource.path),
-            }
-            for resource in status.resources
-        ],
-    }
+    payload = database_manifest_data(status)
     return write_text(
         manifest_path,
         json.dumps(payload, indent=2, sort_keys=True) + "\n",

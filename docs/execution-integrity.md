@@ -70,6 +70,13 @@ Nested stages in a single operation share the lock, and the OS releases it after
 a process exits. Run independent projects with different output directories;
 database sharing continues to use separate database locks.
 
+The build manifest records the latest publication attempt for each submission
+under `publications.nuclear` and `publications.organelles`. Each contains a
+status, a generation identity, and the active output path when available.
+A combined build publishes nuclear output first. If organelle preparation
+fails, the error identifies the published nuclear output and the active
+organelle generation. A standalone organelle command updates its own outcome.
+
 ## Cache identity and database integrity
 
 Stage cache identity includes all Python sources in the installed msspack package,
@@ -94,3 +101,15 @@ Use `run --force-compute` when deliberately recomputing analyses. Downloaded
 databases and published generations are retained. The atomic publication contract
 applies to the final submission files; analysis logs, plots and the top-level
 build manifest describe the latest attempted operation.
+
+A waiter may recover a shared database lock after confirming the local owner
+exited or its host rebooted. An expired heartbeat is diagnostic. At timeout,
+check the reported owner and last update. For an unreachable host, establish
+that the job has ended before manually removing its lock.
+
+Use `build-manifest.json` under the project output for the run's database
+resource snapshot (`databases.resources`), or `msspack db status` for the
+current inventory. During the 0.8.x migration, runs still refresh an existing
+shared-root `manifest.json` for legacy readers. New shared roots omit this
+last-writer snapshot; project-local roots retain it. Shared-root refreshes are
+scheduled to end in 0.9.

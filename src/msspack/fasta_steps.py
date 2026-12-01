@@ -69,10 +69,7 @@ def write_mss_fasta(
         for record in iter_fasta(input_path):
             if not record.sequence:
                 raise MSSPackError(f"Cannot write an empty submission sequence: {record.id}")
-            out_handle.write(f">{record.id}\n")
-            seq = record.sequence
-            for start in range(0, len(seq), 60):
-                out_handle.write(seq[start : start + 60] + "\n")
+            write_fasta_record(out_handle, identifier=record.id, sequence=record.sequence)
             out_handle.write("//\n")
             entries += 1
 

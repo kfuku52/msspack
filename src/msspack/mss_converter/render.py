@@ -166,8 +166,3 @@ def format_event_summary(event_counts: dict[str, int], prefix: str) -> str:
     if not parts:
         return f"{prefix}: no warnings"
     return f"{prefix}: " + ", ".join(parts)
-
-
-def append_repeated_qualifier(lines: list[str], qualifier: str, values: Iterable[str]) -> None:
-    for value in values:
-        lines.append(f"\t\t\t{qualifier}\t{value}")

@@ -22,7 +22,6 @@ from msspack.functional_annotation import (
     _prepare_cdd_data_files,
     _prepare_cdd_database,
     _rpsblast_database_prefix,
-    _submission_safe_product,
     _taxonomy_adjusted_product,
     _uniprot_verification,
     _uniref90_download_url,
@@ -284,7 +283,7 @@ class FunctionalAnnotationTests(unittest.TestCase):
         ):
             source_prefix = Path(source_dir) / "Cdd"
             source_files = {
-                "Cdd.pal": "TITLE CDD\n",
+                "Cdd.pal": "TITLE CDD\nDBLIST Cdd.00\n",
                 "Cdd.00.aux": "aux\n",
                 "Cdd.00.rps": "rps\n",
             }
@@ -426,12 +425,6 @@ class FunctionalAnnotationTests(unittest.TestCase):
             self.assertEqual(assignments["q1"].source, "uniref90")
             self.assertEqual(assignments["q1"].product, "Plant RNA-binding protein")
             self.assertEqual(assignments["q1"].taxonomy_relation, "same_order")
-
-    def test_generated_products_are_safe_for_ddbj_qualifiers(self) -> None:
-        self.assertEqual(
-            _submission_safe_product('regulatory subunit B" gamma\\delta\tprotein'),
-            "regulatory subunit B gamma/delta protein",
-        )
 
     def test_rejects_download_with_a_checksum_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

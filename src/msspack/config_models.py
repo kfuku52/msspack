@@ -1,11 +1,28 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .database_lock import DatabaseLockSettings
 from .utils import default_cache_dir, expand_path
+
+_database_directory: ContextVar[str] = ContextVar("msspack_database_directory", default="")
+
+
+@contextmanager
+def database_directory_override(path: str = "") -> Iterator[None]:
+    if not path.strip():
+        yield
+        return
+    token = _database_directory.set(path.strip())
+    try:
+        yield
+    finally:
+        _database_directory.reset(token)
 
 
 @dataclass
@@ -280,7 +297,7 @@ class MSSPackConfig:
 
     @property
     def database_dir(self) -> Path:
-        override = os.environ.get("MSSPACK_DB_DIR", "").strip()
+        override = _database_directory.get() or os.environ.get("MSSPACK_DB_DIR", "").strip()
         if override:
             return expand_path(override, self.base_dir)
         return expand_path(self.databases.root, self.base_dir)

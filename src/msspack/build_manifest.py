@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import platform
 import sys
@@ -12,7 +11,9 @@ from pathlib import Path
 
 from . import __version__
 from .config import MSSPackConfig
-from .utils import ensure_dir, write_text
+from .databases import DatabaseStatus, database_manifest_data
+from .output_state import publication_state
+from .utils import ensure_dir, file_digest, write_text
 
 
 def _iso_utc_now() -> str:
@@ -33,14 +34,6 @@ def _file_info(path: Path) -> dict[str, object]:
     else:
         info["exists"] = False
     return info
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _read_existing_manifest(path: Path) -> dict[str, object]:
@@ -74,6 +67,8 @@ class ManifestRecorder:
     stages: list[StageRecord] = field(default_factory=list)
     validation: dict[str, object] = field(default_factory=dict)
     organelles: dict[str, object] = field(default_factory=dict)
+    nuclear_status: str = "not_run"
+    organelle_status: str = "not_run"
     status: str = "running"
     error: str | None = None
 
@@ -118,7 +113,7 @@ class ManifestRecorder:
         self.status = "completed"
         self.error = None
 
-    def write(self, path: Path) -> Path:
+    def write(self, path: Path, *, database_status: DatabaseStatus | None = None) -> Path:
         ensure_dir(path.parent)
         stages_ran = sum(1 for stage in self.stages if stage.ran)
         stages_reused = len(self.stages) - stages_ran
@@ -177,22 +172,23 @@ class ManifestRecorder:
             "project": self.config.project.name,
             "databases": {
                 "root": str(self.config.database_dir),
-                "mode": (
-                    "project"
-                    if self.config.database_dir.is_relative_to(self.config.base_dir)
-                    else "shared"
-                ),
+                "mode": "project" if self.config.database_dir.is_relative_to(self.config.base_dir) else "shared",
+                **(database_manifest_data(database_status) if database_status is not None else {}),
                 "busco_root": str(self.config.busco_database_dir),
             },
             "config": {
                 "path": str(self.config_path),
-                "sha256": _sha256_file(self.config_path),
+                "sha256": file_digest(self.config_path),
             },
             "inputs": {
                 "fasta": _file_info(self.config.fasta_path),
                 "gff": _file_info(self.config.gff_path),
             },
             "outputs": output_payload,
+            "publications": {
+                "nuclear": publication_state(self.output_root, self.nuclear_status),
+                "organelles": publication_state(self.output_root / "organelles", self.organelle_status),
+            },
             "stages": [
                 {
                     "name": stage.name,

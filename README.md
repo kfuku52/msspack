@@ -237,6 +237,8 @@ stage and `pack` reuse the same normalized, boundary-adjusted intermediates, and
 | `msspack run --config my_submission.toml` | Orchestrate configured BUSCO, MSS generation, validation, plots, and report |
 | `msspack busco --config my_submission.toml` | Compare BUSCO results for input and processed sequences |
 | `msspack pack --config my_submission.toml` | Clean models, run configured annotation, then build and validate the MSS files |
+| `msspack organelles --config my_submission.toml` | Build the separate MISC submission from supplied organelle annotations ([organelle guide](docs/organelles.md)) |
+| `msspack review-submission --ann FILE --output TSV` | Write advisory warnings for an existing MSS annotation |
 | `msspack prepare-update --ann FILE --fasta FILE --mapping TSV --output-dir DIR` | Prepare existing files for an annotation-only update |
 | `msspack validate --ann FILE --fasta FILE` | Validate existing MSS files |
 | `msspack plot --config my_submission.toml` | Render the pipeline Sankey and supporting figures |

@@ -10,6 +10,12 @@ from msspack.product_names import (
 
 
 class ProductNameTests(unittest.TestCase):
+    def test_generated_products_are_safe_for_ddbj_qualifiers(self) -> None:
+        self.assertEqual(
+            standardize_product_name('regulatory subunit B" gamma\\delta\tprotein').product,
+            "regulatory subunit B gamma/delta protein",
+        )
+
     def test_standardizes_case_localization_and_evolutionary_wording(self) -> None:
         localized = standardize_product_name(
             "Glyceraldehyde-3-phosphate dehydrogenase B, chloroplastic",

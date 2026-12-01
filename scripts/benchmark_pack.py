@@ -51,7 +51,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def remove_output_dir(config_path: Path) -> None:
     config = load_config(config_path)
-    configured_output_dir = config.output_dir
+    # Preserve the configured directory entry until the symlink check is complete.
+    output = config.project.output_dir or str(Path("build") / config.project.name)
+    configured_output_dir = config.base_dir / Path(output).expanduser()
     if configured_output_dir.is_symlink():
         raise ValueError(
             f"Refusing to recursively remove symlinked output directory: {configured_output_dir}"
@@ -63,15 +65,29 @@ def remove_output_dir(config_path: Path) -> None:
         REPO_ROOT.resolve(),
         config.base_dir.resolve(),
     }
+    annotation = config.functional_annotation
+    local_resources = [
+        annotation.swissprot_fasta, annotation.uniref90_fasta, annotation.reference_proteins,
+        annotation.pfam_hmm, annotation.cdd_database, annotation.cdd_data_dir,
+        *(source for item in config.organelles
+          for source in (item.fasta, item.gff, item.genbank, item.assessment_json)),
+    ]
     protected_files = {
         config_path.resolve(),
         config.fasta_path.resolve(),
         config.gff_path.resolve(),
+        *((config.base_dir / Path(source).expanduser()).resolve() for source in local_resources
+          if source.strip()),
     }
     if output_dir in protected_directories or any(
         output_dir in protected.parents for protected in protected_directories
     ):
         raise ValueError(f"Refusing to remove protected output directory: {output_dir}")
+    managed_roots = (config.database_dir, config.busco_database_dir, config.cache_dir,
+                     *(path for path in protected_files if path.is_dir()))
+    if any(output_dir.is_relative_to(root.resolve()) or root.resolve().is_relative_to(output_dir)
+           for root in managed_roots):
+        raise ValueError(f"Refusing to remove a database or tool cache: {output_dir}")
     contained_inputs = [path for path in protected_files if path == output_dir or output_dir in path.parents]
     if contained_inputs:
         raise ValueError(

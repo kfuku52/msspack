@@ -1,3 +1,6 @@
+import json
+import os
+import socket
 import tempfile
 import time
 import unittest
@@ -80,6 +83,22 @@ class DatabaseLockTests(unittest.TestCase):
                     ):
                         self.fail("waiter unexpectedly acquired the live lock")
 
+    def test_expired_heartbeat_preserves_live_and_unreachable_owners(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            lock = Path(tmp_dir) / "resource.lock"
+            settings = DatabaseLockSettings(0.005, 0.015, 0.1, 1)
+            for host in (socket.gethostname(), "unreachable.invalid"):
+                with self.subTest(host=host):
+                    payload = json.dumps({"hostname": host, "pid": os.getpid()})
+                    lock.write_text(payload)
+                    os.utime(lock, (1, 1))
+                    with self.assertRaisesRegex(TimeoutError, "last_update=1970-01-01T00:00:01.*heartbeat=stale") as error:
+                        with acquire_database_lock(lock, label="database", settings=settings):
+                            self.fail("a second writer acquired the lock")
+                    self.assertIn(host, str(error.exception))
+                    self.assertIn(str(os.getpid()), str(error.exception))
+                    self.assertEqual(lock.read_text(), payload)
+
     def test_recovers_same_host_lock_whose_owner_is_dead(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             lock_path = Path(tmp_dir) / "locks" / "resource.lock"
@@ -95,7 +114,7 @@ class DatabaseLockTests(unittest.TestCase):
                 stale_seconds=60.0,
             )
 
-            with patch("msspack.database_lock._same_local_boot", return_value=True), patch(
+            with patch("msspack.database_lock.socket.gethostname", return_value="test"), patch(
                 "msspack.database_lock._process_alive",
                 return_value=False,
             ):

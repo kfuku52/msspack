@@ -109,6 +109,14 @@ class SubmissionUpdateTests(unittest.TestCase):
         ]), 0)
         self.assertTrue((self.output / "update-manifest.json").is_file())
 
+    def test_writes_mss_terminators_for_plain_fasta(self) -> None:
+        self.mapping.write_text(self.mapping.read_text() + "scaffold2\tBAAGII010000002\tscaffold2\n")
+        self.ann.write_text(self.ann.read_text() + "scaffold2\tsource\t1..3\n")
+        self.fasta.write_text(">scaffold1\nacgTNNACGTNN\n>scaffold2\nATG")
+        self.run_update()
+        self.assertEqual((self.output / "update.fasta").read_text(),
+                         ">BAAGII010000001\nacgTNNACGTNN\n//\n>BAAGII010000002\nATG\n//\n")
+
     def test_rejects_source_length_mismatch(self) -> None:
         self.ann.write_text(self.ann.read_text().replace("source\t1..12", "source\t1..13"))
         with self.assertRaisesRegex(MSSPackError, "lengths differ"):

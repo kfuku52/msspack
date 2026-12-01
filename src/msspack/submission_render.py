@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from pathlib import Path
 
 from .config import MSSPackConfig, StCommentConfig
 from .config_validation import normalize_genome_coverage
-from .utils import write_text
 
 
 def _row(
@@ -115,13 +113,3 @@ def normalize_annotation_body(body: str) -> str:
 
 def render_final_annotation(header: str, body: str) -> str:
     return header + normalize_annotation_body(body)
-
-
-def render_final_annotation_file(
-    *,
-    header: str,
-    body_path: str | Path,
-    output_path: str | Path,
-) -> Path:
-    body = Path(body_path).read_text(encoding="utf-8")
-    return write_text(Path(output_path), render_final_annotation(header, body))

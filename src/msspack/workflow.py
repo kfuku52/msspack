@@ -1,21 +1,24 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import tempfile
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from .busco import BuscoArtifacts, run_busco_comparison
-from .config import load_config
-from .databases import DatabaseStatus, collect_database_status, write_database_manifest
+from .config import MSSPackConfig, load_config
+from .config_models import database_directory_override as database_directory_override
+from .databases import (
+    DatabaseStatus,
+    collect_database_status,
+    database_manifest_data,
+    write_database_manifest,
+)
 from .doctor import doctor_succeeded, render_doctor_report, run_doctor
-from .output_state import output_directory_lock
+from .output_state import output_directory_lock, publication_state
 from .pipeline import PipelineOutputs, run_pipeline
 from .pipeline_plots import PipelinePlotArtifacts, run_pipeline_plots
 from .report import ReportArtifacts, _write_html_report
@@ -32,25 +35,11 @@ class RunArtifacts:
     duration_seconds: float
 
 
-@contextmanager
-def database_directory_override(path: str = "") -> Iterator[None]:
-    previous = os.environ.get("MSSPACK_DB_DIR")
-    if path.strip():
-        os.environ["MSSPACK_DB_DIR"] = path
-    try:
-        yield
-    finally:
-        if path.strip():
-            if previous is None:
-                os.environ.pop("MSSPACK_DB_DIR", None)
-            else:
-                os.environ["MSSPACK_DB_DIR"] = previous
-
-
 def _invalidate_compute_cache(
     output_root: Path,
     *,
     protected_paths: tuple[Path, ...],
+    protected_trees: tuple[Path, ...] = (),
 ) -> int:
     resolved_root = output_root.expanduser().resolve()
     filesystem_root = Path(resolved_root.anchor)
@@ -64,7 +53,10 @@ def _invalidate_compute_cache(
             f"Refusing to recursively clear compute caches from an unsafe output root: "
             f"{resolved_root}"
         )
-    for protected_path in protected_paths:
+    for tree in protected_trees:
+        if resolved_root.is_relative_to(tree.resolve()):
+            raise MSSPackError(f"Refusing to clear compute caches inside a protected directory: {tree}")
+    for protected_path in (*protected_paths, *protected_trees):
         resolved_protected = protected_path.expanduser().resolve()
         if resolved_root == resolved_protected or resolved_root in resolved_protected.parents:
             raise MSSPackError(
@@ -87,12 +79,11 @@ def _invalidate_compute_cache(
 
 
 def _preflight(
-    config_file: str | Path,
+    config: MSSPackConfig,
     *,
     validate: bool,
     run_busco: bool,
 ) -> None:
-    config = load_config(config_file)
     checks = run_doctor(config)
     if not validate:
         validation_names = {
@@ -134,6 +125,15 @@ def _update_run_manifest(
         payload = loaded if isinstance(loaded, dict) else {}
     else:
         payload = {}
+    previous_databases = payload.get("databases")
+    databases = dict(previous_databases) if isinstance(previous_databases, dict) else {}
+    databases.update(database_manifest_data(database_status))
+    payload["databases"] = databases
+    if status == "running":
+        payload["publications"] = {
+            name: publication_state(root, "not_run")
+            for name, root in (("nuclear", path.parent), ("organelles", path.parent / "organelles"))
+        }
     payload["run"] = {
         "status": status,
         "started_at": started_at.isoformat(),
@@ -181,8 +181,8 @@ def run_all(
             if force_compute:
                 _invalidate_compute_cache(
                     config.output_dir,
-                    protected_paths=(
-                        config.base_dir,
+                    protected_paths=(config.base_dir,),
+                    protected_trees=(
                         config.database_dir,
                         config.busco_database_dir,
                         config.cache_dir,
@@ -201,7 +201,7 @@ def run_all(
             )
             try:
                 _preflight(
-                    config_file,
+                    config,
                     validate=effective_validation,
                     run_busco=effective_busco,
                 )
@@ -216,8 +216,10 @@ def run_all(
 
                 pipeline_outputs = run_pipeline(config_file, validate=validate)
                 plot_artifacts = run_pipeline_plots(config_file, force=force_compute)
-                database_status = collect_database_status(config)
-                write_database_manifest(config)
+                database_status = pipeline_outputs.database_status or collect_database_status(config)
+                # Refresh existing shared snapshots for the 0.8.x migration period.
+                if database_status.mode == "project" or (database_status.root / "manifest.json").is_file():
+                    write_database_manifest(config, status=database_status)
                 report_artifacts = (
                     _write_html_report(config) if write_report else None
                 )

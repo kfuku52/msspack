@@ -8,10 +8,13 @@ from msspack.config import load_config
 from msspack.databases import (
     collect_database_status,
     render_database_status,
+    require_cdd_prefix,
     write_database_manifest,
 )
 from msspack.demo import write_demo_dataset
+from msspack.doctor import run_doctor
 from msspack.functional_annotation import _prepare_pfam_database
+from msspack.utils import MSSPackError
 
 
 class DatabaseStatusTests(unittest.TestCase):
@@ -38,6 +41,38 @@ class DatabaseStatusTests(unittest.TestCase):
             Path(str(indexed) + ".h3p").unlink()
             pfam = next(item for item in collect_database_status(config).resources if item.name == "Pfam")
             self.assertFalse(pfam.ready)
+
+    def test_cdd_discovery_skips_incomplete_indexes_and_mismatched_volumes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "a", root / "b"
+            first.mkdir()
+            second.mkdir()
+            (first / "Cdd.aux").touch()
+            (second / "Cdd.pal").write_text('DBLIST "Cdd.00" Cdd.01\n')
+            for name in ("Cdd.00.aux", "Cdd.00.freq", "Cdd.00.loo", "Cdd.01.rps"):
+                (second / name).touch()
+            with self.assertRaises(MSSPackError):
+                require_cdd_prefix(root)
+            (second / "Cdd.01.rps").rename(second / "Cdd.00.rps")
+            with self.assertRaisesRegex(MSSPackError, r"Cdd\.01\.rps"):
+                require_cdd_prefix(root)
+            demo = write_demo_dataset(root / "demo")
+            config = load_config(demo / "config.toml")
+            annotation = config.functional_annotation
+            annotation.enabled = annotation.cdd_enabled = True
+            annotation.cdd_database = str(second)
+            self.assertIn("Cdd.01.rps", render_database_status(collect_database_status(config)))
+            check = next(check for check in run_doctor(config) if check.name == "functional annotation CDD database")
+            self.assertFalse(check.ok)
+            self.assertIn("Cdd.01.rps", check.detail)
+            for suffix in (".aux", ".freq", ".loo", ".rps"):
+                (second / ("Cdd.01" + suffix)).touch()
+            self.assertEqual(require_cdd_prefix(root), second / "Cdd")
+            for suffix in (".aux", ".freq", ".loo", ".rps"):
+                (second / ("Cdd" + suffix)).touch()
+            (second / "Cdd.pal").unlink()
+            self.assertEqual(require_cdd_prefix(root), second / "Cdd")
 
     def test_reports_project_database_root_and_writes_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

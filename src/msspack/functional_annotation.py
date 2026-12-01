@@ -33,6 +33,13 @@ from .database_lock import (
     acquire_database_lock,
     database_lock_path,
 )
+from .databases import (
+    CDD_DATA_FILES,
+    cdd_data_file,
+    cdd_index_files,
+    cdd_volumes,
+    require_cdd_prefix,
+)
 from .execution import command_fingerprint
 from .fasta import iter_fasta, write_fasta_record
 from .product_names import ProductNameContext, standardize_product_name
@@ -51,6 +58,7 @@ from .utils import (
     copy_or_decompress,
     ensure_dir,
     expand_path,
+    file_digest,
     link_or_copy,
     run_command,
     write_text,
@@ -251,18 +259,6 @@ class Assignment:
     taxonomy_adjustment: str = ""
 
 
-def _sha256(path: Path) -> str:
-    return _file_digest(path, "sha256")
-
-
-def _file_digest(path: Path, algorithm: str) -> str:
-    digest = hashlib.new(algorithm)
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _fetch_text(url: str) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": "msspack-functional-annotation"})
     try:
@@ -378,14 +374,14 @@ def _materialize_database_file_unlocked(
     release = ""
     materialized_valid = (
         output_path.is_file()
-        and previous.get("materialized_sha256") == _sha256(output_path)
+        and previous.get("materialized_sha256") == file_digest(output_path)
     )
 
     if local_value.strip():
         source_path = expand_path(local_value, base_dir)
         if not source_path.is_file():
             raise MSSPackError(f"Annotation database file not found: {source_path}")
-        source_sha256 = _sha256(source_path)
+        source_sha256 = file_digest(source_path)
         origin = str(source_path)
         if previous.get("origin_sha256") != source_sha256 or not materialized_valid:
             if preserve_compression:
@@ -424,7 +420,7 @@ def _materialize_database_file_unlocked(
                     f"expected {expected_size}, got {observed_size}"
                 )
             if verification_algorithm:
-                observed_digest = _file_digest(archive_path, verification_algorithm)
+                observed_digest = file_digest(archive_path, verification_algorithm)
                 if observed_digest.lower() != verification_digest:
                     archive_path.unlink(missing_ok=True)
                     raise MSSPackError(
@@ -444,7 +440,7 @@ def _materialize_database_file_unlocked(
 
     if not output_path.is_file() or output_path.stat().st_size == 0:
         raise MSSPackError(f"Prepared annotation database is empty: {output_path}")
-    materialized_sha256 = _sha256(output_path)
+    materialized_sha256 = file_digest(output_path)
     if not source_sha256:
         source_sha256 = materialized_sha256
     write_text(
@@ -500,7 +496,7 @@ def _materialize_database_file(
             return path, origin, digest, provenance
         suffix = "".join(path.suffixes) or expected_suffix
         object_path = cache_dir / "objects" / f"{digest}{suffix}"
-        if not object_path.is_file() or _sha256(object_path) != digest:
+        if not object_path.is_file() or file_digest(object_path) != digest:
             _copy_binary(path, object_path)
         if object_path.stat().st_size == 0:
             raise MSSPackError(f"Content-addressed database file is empty: {object_path}")
@@ -664,7 +660,7 @@ def _prepare_diamond_database(
             previous.get("fasta_sha256") != sha256
             or previous.get("builder") != builder
             or not database_path.is_file()
-            or previous.get("database_sha256") != _sha256(database_path)
+            or previous.get("database_sha256") != file_digest(database_path)
         ):
             temporary_base = database_dir / f".{safe_name}.{os.getpid()}"
             run_command(
@@ -692,7 +688,7 @@ def _prepare_diamond_database(
                         ),
                         "diamond_command": command,
                         "builder": builder,
-                        "database_sha256": _sha256(database_path),
+                        "database_sha256": file_digest(database_path),
                     },
                     indent=2,
                     sort_keys=True,
@@ -1173,10 +1169,10 @@ def _prepare_pfam_database(
         label="Pfam hmmpress build",
         settings=lock_settings,
     ):
-        if not hmm_path.is_file() or _sha256(hmm_path) != digest:
+        if not hmm_path.is_file() or file_digest(hmm_path) != digest:
             _copy_binary(source_hmm, hmm_path)
         previous = _read_json(prepared_path)
-        indexes = {path.name: _sha256(path) for path in pressed_paths if path.is_file()}
+        indexes = {path.name: file_digest(path) for path in pressed_paths if path.is_file()}
         if (previous.get("hmm_sha256") != digest or previous.get("builder") != builder
                 or len(indexes) != len(pressed_paths) or previous.get("indexes") != indexes):
             for path in pressed_paths:
@@ -1197,7 +1193,7 @@ def _prepare_pfam_database(
                         "metadata_records": metadata_count,
                         "hmmpress_command": config.hmmpress_command,
                         "builder": builder,
-                        "indexes": {path.name: _sha256(path) for path in pressed_paths},
+                        "indexes": {path.name: file_digest(path) for path in pressed_paths},
                     },
                     indent=2,
                     sort_keys=True,
@@ -1447,31 +1443,6 @@ def run_pfam_domain_search(
     )
 
 
-_CDD_DATA_FILE_SPECS = (
-    ("cddid.tbl.gz", "cddid.tbl", "cddid", ".tbl"),
-    ("cdtrack.txt", "cdtrack.txt", "cdtrack", ".txt"),
-    (
-        "family_superfamily_links",
-        "family_superfamily_links",
-        "family_superfamily_links",
-        "",
-    ),
-    ("cddannot.dat.gz", "cddannot.dat", "cddannot", ".dat"),
-    (
-        "cddannot_generic.dat.gz",
-        "cddannot_generic.dat",
-        "cddannot_generic",
-        ".dat",
-    ),
-    (
-        "bitscore_specific.txt",
-        "bitscore_specific.txt",
-        "bitscore_specific",
-        ".txt",
-    ),
-)
-
-
 def _safe_extract_tar(archive_path: Path, destination: Path) -> None:
     destination_root = destination.resolve()
     with tarfile.open(archive_path, "r:gz") as archive:
@@ -1483,41 +1454,6 @@ def _safe_extract_tar(archive_path: Path, destination: Path) -> None:
             if member.issym() or member.islnk():
                 raise MSSPackError(f"CDD archive contains an unsupported link: {member.name}")
         archive.extractall(destination, members=members, filter="data")  # noqa: S202
-
-
-def _find_cdd_database_prefix(directory: Path) -> Path:
-    candidates = sorted(directory.rglob("Cdd.pal"))
-    for candidate in candidates:
-        prefix = candidate.with_suffix("")
-        shard_aux = sorted(prefix.parent.glob(prefix.name + ".*.aux"))
-        shard_rps = sorted(prefix.parent.glob(prefix.name + ".*.rps"))
-        if shard_aux and shard_rps:
-            return prefix
-    candidates = sorted(directory.rglob("Cdd.aux"))
-    if not candidates:
-        raise MSSPackError(
-            f"CDD archive did not contain a Cdd.pal or Cdd.aux database: {directory}"
-        )
-    prefix = candidates[0].with_suffix("")
-    required_suffixes = (".aux", ".freq", ".loo", ".rps")
-    missing = [suffix for suffix in required_suffixes if not Path(str(prefix) + suffix).is_file()]
-    if missing:
-        raise MSSPackError(
-            f"CDD database prefix {prefix} is incomplete; missing: {', '.join(missing)}"
-        )
-    return prefix
-
-
-def _cdd_database_prefix_complete(prefix: Path) -> bool:
-    if Path(str(prefix) + ".pal").is_file():
-        return bool(
-            tuple(prefix.parent.glob(prefix.name + ".*.aux"))
-            and tuple(prefix.parent.glob(prefix.name + ".*.rps"))
-        )
-    return all(
-        Path(str(prefix) + suffix).is_file()
-        for suffix in (".aux", ".freq", ".loo", ".rps")
-    )
 
 
 def _prepare_cdd_data_files(
@@ -1535,13 +1471,9 @@ def _prepare_cdd_data_files(
     )
     provenance: dict[str, object] = {}
     materialized: list[tuple[str, Path, str]] = []
-    for remote_name, local_name, stem, suffix in _CDD_DATA_FILE_SPECS:
-        local_value = ""
-        if local_dir is not None:
-            source = local_dir / local_name
-            if not source.is_file() and (local_dir / remote_name).is_file():
-                source = local_dir / remote_name
-            local_value = str(source)
+    for remote_name in CDD_DATA_FILES:
+        local_name = remote_name.removesuffix(".gz")
+        local_value = str(cdd_data_file(local_dir, remote_name)) if local_dir is not None else ""
         url = "" if local_dir is not None else f"{config.cdd_data_url.rstrip('/')}/{remote_name}"
         path, origin, digest, _source_provenance = _materialize_database_file(
             local_value=local_value,
@@ -1549,8 +1481,8 @@ def _prepare_cdd_data_files(
             base_dir=base_dir,
             cache_dir=staging_dir,
             database_root=database_root,
-            stem=stem,
-            expected_suffix=suffix,
+            stem=Path(local_name).stem,
+            expected_suffix=Path(local_name).suffix,
             content_addressed=True,
             lock_settings=lock_settings,
         )
@@ -1582,7 +1514,7 @@ def _prepare_cdd_data_files(
             previous.get("version_sha256") == version_digest
             and recorded_digests == expected_digests
             and all(
-                (version_dir / name).is_file() and _sha256(version_dir / name) == digest
+                (version_dir / name).is_file() and file_digest(version_dir / name) == digest
                 for name, digest in expected_digests.items()
             )
         )
@@ -1630,7 +1562,7 @@ def _prepared_cdd_version(
         return None
     version_dir = versions_dir / digest
     try:
-        prefix = _find_cdd_database_prefix(version_dir)
+        prefix = require_cdd_prefix(version_dir)
     except MSSPackError:
         return None
     return prefix, digest
@@ -1641,24 +1573,31 @@ def _rpsblast_database_prefix(database_prefix: Path, temporary_root: Path) -> Pa
     if not any(character.isspace() for character in str(resolved_prefix)):
         return resolved_prefix
     alias_directory = temporary_root / "cdd-database"
-    source_files = sorted(
-        path
-        for path in resolved_prefix.parent.glob(f"{resolved_prefix.name}.*")
-        if path.is_file()
-    )
-    if not source_files:
-        raise MSSPackError(f"CDD database prefix has no files: {resolved_prefix}")
+    volumes = cdd_volumes(resolved_prefix)
+    target = alias_directory / "Cdd"
+    source_alias = Path(str(resolved_prefix) + ".pal")
+    names = {resolved_prefix: target.name}
+    if source_alias.is_file():
+        names.update({volume: f"Cdd.{index:02d}" for index, volume in enumerate(volumes)})
     try:
         alias_directory.mkdir(parents=True)
-        for source_file in source_files:
-            link_or_copy(source_file, alias_directory / source_file.name)
+        for source_file in cdd_index_files(resolved_prefix):
+            name = names.get(source_file.with_suffix(""))
+            if name is not None and source_file != source_alias:
+                link_or_copy(source_file, alias_directory / (name + source_file.suffix))
+        if source_alias.is_file():
+            members = " ".join(names[volume] for volume in volumes)
+            lines = source_alias.read_text(encoding="utf-8").splitlines(keepends=True)
+            write_text(Path(str(target) + ".pal"), "".join(
+                f"DBLIST {members}\n" if line.split()[:1] == ["DBLIST"] else line for line in lines
+            ))
     except OSError as exc:
         raise MSSPackError(
             "RPS-BLAST cannot use a CDD database path containing whitespace, and "
             f"msspack could not materialize a temporary whitespace-free alias for "
             f"{resolved_prefix.parent}: {exc}"
         ) from exc
-    return alias_directory / resolved_prefix.name
+    return target
 
 
 def _prepare_cdd_database(
@@ -1678,12 +1617,7 @@ def _prepare_cdd_database(
     )
     if config.cdd_database.strip():
         configured = expand_path(config.cdd_database, base_dir)
-        if configured.is_dir():
-            prefix = _find_cdd_database_prefix(configured)
-        else:
-            prefix = configured
-            if not _cdd_database_prefix_complete(prefix):
-                raise MSSPackError(f"CDD database prefix is incomplete: {prefix}")
+        prefix = require_cdd_prefix(configured)
         return prefix, data_dir, {
             "origin": str(configured),
             "database_prefix": str(prefix),
@@ -1695,7 +1629,7 @@ def _prepare_cdd_database(
     legacy_manifest = _read_json(legacy_manifest_path)
     if legacy_manifest.get("origin") == config.cdd_url:
         try:
-            legacy_prefix = _find_cdd_database_prefix(legacy_database_dir)
+            legacy_prefix = require_cdd_prefix(legacy_database_dir)
         except MSSPackError:
             pass
         else:
@@ -1724,7 +1658,7 @@ def _prepare_cdd_database(
         if prepared is None:
             archive_path = sources_dir / f".{source_key}.{os.getpid()}.tar.gz"
             _download(config.cdd_url, archive_path)
-            archive_sha256 = _sha256(archive_path)
+            archive_sha256 = file_digest(archive_path)
             try:
                 version_dir = versions_dir / archive_sha256
                 with acquire_database_lock(
@@ -1736,7 +1670,7 @@ def _prepare_cdd_database(
                     settings=lock_settings,
                 ):
                     try:
-                        prefix = _find_cdd_database_prefix(version_dir)
+                        prefix = require_cdd_prefix(version_dir)
                     except MSSPackError:
                         temporary_dir = Path(
                             tempfile.mkdtemp(
@@ -1746,7 +1680,7 @@ def _prepare_cdd_database(
                         )
                         try:
                             _safe_extract_tar(archive_path, temporary_dir)
-                            temporary_prefix = _find_cdd_database_prefix(temporary_dir)
+                            temporary_prefix = require_cdd_prefix(temporary_dir)
                             relative_prefix = temporary_prefix.relative_to(temporary_dir)
                             if version_dir.exists():
                                 shutil.rmtree(version_dir)
@@ -2450,12 +2384,6 @@ def _domain_product(name: str, raw_description: str) -> str | None:
 
 def _pfam_product(hit: PfamHit) -> str | None:
     return _domain_product(hit.name, hit.description)
-
-
-def _submission_safe_product(product: str) -> str:
-    """Remove characters forbidden in DDBJ product qualifiers."""
-    product = product.replace("\\", "/").replace('"', "")
-    return re.sub(r"[\x00-\x20\x7f]+", " ", product).strip()
 
 
 def _cdd_product(hit: CddHit) -> str | None:

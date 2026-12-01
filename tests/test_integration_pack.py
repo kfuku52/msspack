@@ -4,7 +4,10 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from msspack.databases import CDD_DATA_FILES
+from msspack.functional_annotation import write_empty_cdd_results
 from msspack.pipeline import run_pipeline
 from msspack.pipeline_plots import run_pipeline_plots
 from msspack.utils import MSSPackError
@@ -68,6 +71,41 @@ class IntegrationPackTests(unittest.TestCase):
                 run_pipeline(config_path, validate=False)
             self.assertEqual(updated.ann_path.read_text(), ann)
 
+    def test_cdd_search_tracks_the_selected_volumes_and_support_files(self) -> None:
+        fixture = Path(__file__).parent / "fixtures/minimal_pack"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "project"
+            shutil.copytree(fixture, base)
+            config = base / "config.toml"
+            config.write_text(config.read_text() + '\n[functional_annotation]\nenabled=true\n'
+                              'swissprot_enabled=false\npfam_enabled=false\ncdd_enabled=true\n'
+                              'cdd_database="db"\ncdd_data_dir="support"\n'
+                              '[functional_annotation.taxonomy]\nenabled=false\n')
+            index = base / "db/nested"
+            index.mkdir(parents=True)
+            (index / "Cdd.pal").write_text("DBLIST Cdd.00\n")
+            for name in ("Cdd.00.aux", "Cdd.00.rps", "Cdd.00.freq", "Cdd.00.loo"):
+                (index / name).write_bytes(b"index")
+            data = base / "support"
+            data.mkdir()
+            for name in CDD_DATA_FILES:
+                (data / name).touch()
+
+            def no_hits(**kwargs):
+                write_empty_cdd_results(**{k: kwargs[k] for k in (
+                    "output_path", "metadata_path", "provenance_path", "log_path", "metrics_path"
+                )})
+
+            with patch("msspack.pipeline.run_cdd_domain_search", side_effect=no_hits) as search:
+                run_pipeline(config, validate=False)
+                run_pipeline(config, validate=False)
+                self.assertEqual(search.call_count, 1)
+                (index / "Cdd.00.rps").write_bytes(b"new index")
+                run_pipeline(config, validate=False)
+                (data / "cdtrack.txt").write_bytes(b"new metadata")
+                run_pipeline(config, validate=False)
+                self.assertEqual(search.call_count, 3)
+
     def test_functional_annotation_updates_ann_with_local_reference(self) -> None:
         fixture_dir = Path(__file__).resolve().parent / "fixtures" / "minimal_pack"
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -110,6 +148,9 @@ class IntegrationPackTests(unittest.TestCase):
                 "enabled = true\n"
                 f'diamond_command = "{fake_diamond}"\n'
                 "swissprot_enabled = false\n"
+                'swissprot_fasta = "disabled-swissprot"\nuniref90_fasta = "disabled-uniref"\n'
+                'pfam_hmm = "disabled-pfam"\ncdd_database = "disabled-cdd"\n'
+                'cdd_data_dir = "disabled-cdd-data"\n'
                 'reference_proteins = "reference.faa"\n'
                 'reference_name = "close-reference"\n'
                 "pfam_enabled = false\n"
@@ -194,6 +235,21 @@ class IntegrationPackTests(unittest.TestCase):
                 str(consistency),
             )
 
+            alternate_root = base / "other-db"
+            with patch.dict(os.environ, {"MSSPACK_DB_DIR": str(alternate_root)}):
+                run_pipeline(config_path, validate=False)
+            self.assertTrue(list(alternate_root.glob("diamond/close-reference/*/*.dmnd")))
+            # Return to the original root before independently checking executable changes.
+            run_pipeline(config_path, validate=False)
+            fake_diamond.write_text(fake_diamond.read_text() + "\n# replaced executable\n")
+            run_pipeline(config_path, validate=False)
+            rerun = json.loads(outputs.manifest_path.read_text())
+            ran = {stage["name"] for stage in rerun["stages"] if stage["ran"]}
+            self.assertIn("14b.functional-annotation-primary-search", ran)
+            self.assertIn("14g.functional-annotation-family-search", ran)
+            self.assertNotIn("00.copy-input-fasta", ran)
+            self.assertNotIn("14d.functional-annotation-pfam-search", ran)
+
             plot_artifacts = run_pipeline_plots(config_path)
             self.assertTrue(plot_artifacts.name_consistency_svg.is_file())
             self.assertTrue(plot_artifacts.source_consistency_svg.is_file())
@@ -209,6 +265,15 @@ class IntegrationPackTests(unittest.TestCase):
                 "each bar totals 100%",
                 plot_artifacts.name_consistency_svg.read_text(encoding="utf-8"),
             )
+
+            config_path.write_text(config_text.replace(
+                "[functional_annotation.consistency]\nenabled = true",
+                "[functional_annotation.consistency]\nenabled = false",
+            ))
+            run_pipeline(config_path, validate=False)
+            run_pipeline_plots(config_path)
+            self.assertFalse(plot_artifacts.name_consistency_svg.exists())
+            self.assertFalse(plot_artifacts.source_consistency_tsv.exists())
 
     def test_minimal_fixture_matches_expected_outputs(self) -> None:
         fixture_dir = Path(__file__).resolve().parent / "fixtures" / "minimal_pack"

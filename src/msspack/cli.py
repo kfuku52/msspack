@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .busco import cleanup_busco_cache, run_busco_comparison, summarize_busco_artifacts
+from .busco import run_busco_comparison, summarize_busco_artifacts
 from .config import load_config
 from .databases import collect_database_status, render_database_status
 from .ddbj_tools import DDBJ_LICENSE_URL, install_component, list_installed
@@ -157,7 +157,7 @@ def _build_parser() -> argparse.ArgumentParser:
     busco_parser.add_argument(
         "--clean-cache",
         action="store_true",
-        help="remove temporary BUSCO staging workspaces under the msspack cache before running",
+        help="remove temporary BUSCO workspaces for this output directory before running",
     )
     busco_parser.add_argument(
         "--genome",
@@ -354,20 +354,18 @@ def _handle_report(args: argparse.Namespace) -> int:
 
 
 def _handle_busco(args: argparse.Namespace) -> int:
-    cleaned_root = cleanup_busco_cache() if args.clean_cache else None
     outputs = run_busco_comparison(
         args.config,
         lineage_dataset=args.lineage_dataset or "",
         threads=args.threads,
         force=args.force,
-        clean_cache=False,
+        clean_cache=args.clean_cache,
+        prepare_only=True,
         auto_lineage=args.auto_lineage,
         auto_lineage_scope=args.auto_lineage_scope or "",
         run_genome=args.run_genome,
         run_cds=args.run_cds,
     )
-    if cleaned_root is not None:
-        print(f"cleaned_staging_cache\t{cleaned_root}")
     print(outputs.root)
     if outputs.cds is not None:
         print(outputs.cds.comparison_tsv)

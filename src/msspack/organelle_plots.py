@@ -5,7 +5,6 @@ Gene container rows and exon/intron/repeat rows do not count as extra loci.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import Counter
 from functools import partial
@@ -17,7 +16,7 @@ from .execution import run_if_needed
 from .organelle_assessment import write_organelle_assessment
 from .pipeline_plot_models import SankeyLink, SankeyNode
 from .pipeline_plot_render import write_gene_flow_tsv, write_sankey_pdf, write_sankey_svg
-from .utils import MSSPackError, ensure_dir, expand_path, write_text
+from .utils import MSSPackError, ensure_dir, expand_path, file_digest, write_text
 
 FEATURE_COLORS = {
     "CDS": "#059669", "tRNA": "#2563eb", "rRNA": "#7c3aed",
@@ -129,7 +128,7 @@ def prepare_organelle_gene_flows(config: MSSPackConfig, *, force: bool = False) 
     # Pin one published generation while reading its summary and inputs.
     final = final.resolve(strict=True)
     summary = json.loads((final / "summary.json").read_text(encoding="utf-8"))
-    expected = {(item.name, str(path), hashlib.sha256(path.read_bytes()).hexdigest())
+    expected = {(item.name, str(path), file_digest(path))
                 for item in config.organelles for source in (item.genbank, item.fasta, item.gff)
                 if source for path in [expand_path(source, config.base_dir)]}
     observed = {(row["organelle"], row["path"], row["sha256"]) for row in summary.get("inputs", [])}

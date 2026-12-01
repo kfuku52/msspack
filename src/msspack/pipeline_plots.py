@@ -20,7 +20,7 @@ from .coordinate_duplicate_plots import (
     write_coordinate_duplicate_plot_tsv,
     write_coordinate_duplicate_svg,
 )
-from .execution import module_origin, run_if_needed
+from .execution import run_if_needed
 from .organelle_plots import prepare_organelle_gene_flows
 from .output_state import locked_output
 from .pipeline_plot_data import (
@@ -74,16 +74,6 @@ def run_pipeline_plots(
         legacy_path = artifacts.root / filename
         if legacy_path.exists():
             legacy_path.unlink()
-    module_paths = [
-        module_origin("msspack.pipeline_plots"),
-        module_origin("msspack.pipeline_plot_data"),
-        module_origin("msspack.pipeline_plot_models"),
-        module_origin("msspack.pipeline_plot_render"),
-        module_origin("msspack.annotation_consistency_plots"),
-        module_origin("msspack.coordinate_duplicates"),
-        module_origin("msspack.coordinate_duplicate_plots"),
-        module_origin("msspack.validation"),
-    ]
     required_logs = [
         log_dir / "06.drop-duplicate-coordinate-gene.log",
         log_dir / "07.select-one-mrna.log",
@@ -91,30 +81,22 @@ def run_pipeline_plots(
         log_dir / "11.update-gff-with-padding.log",
         log_dir / "16.mss-cds-to-misc.log",
     ]
+    bundle = collect_pipeline_plot_data(output_root, log_dir)
     if force:
         for path in (
-            artifacts.summary_json,
-            artifacts.summary_tsv,
-            artifacts.gene_flow_tsv,
-            artifacts.gene_flow_svg,
-            artifacts.gene_flow_pdf,
-            artifacts.event_counts_tsv,
-            artifacts.event_counts_svg,
-            artifacts.event_counts_pdf,
-            artifacts.coordinate_duplicates_tsv,
-            artifacts.coordinate_duplicates_svg,
-            artifacts.coordinate_duplicates_pdf,
-            artifacts.name_consistency_tsv,
-            artifacts.name_consistency_svg,
-            artifacts.name_consistency_pdf,
-            artifacts.source_consistency_tsv,
-            artifacts.source_consistency_svg,
-            artifacts.source_consistency_pdf,
+            artifacts.summary_json, artifacts.summary_tsv, artifacts.gene_flow_tsv,
+            artifacts.gene_flow_svg, artifacts.gene_flow_pdf, artifacts.event_counts_tsv,
+            artifacts.event_counts_svg, artifacts.event_counts_pdf, artifacts.coordinate_duplicates_tsv,
+            artifacts.coordinate_duplicates_svg, artifacts.coordinate_duplicates_pdf,
         ):
-            if path.exists():
-                path.unlink()
+            path.unlink(missing_ok=True)
+    if force or bundle.annotation_consistency is None:
+        for path in (
+            artifacts.name_consistency_tsv, artifacts.name_consistency_svg, artifacts.name_consistency_pdf,
+            artifacts.source_consistency_tsv, artifacts.source_consistency_svg, artifacts.source_consistency_pdf,
+        ):
+            path.unlink(missing_ok=True)
 
-    bundle = collect_pipeline_plot_data(output_root, log_dir)
     stage_labels, nodes, links = build_sankey(
         bundle.metrics,
         bundle.gene_sets,
@@ -149,7 +131,6 @@ def run_pipeline_plots(
     duplicate_dependencies = [
         source_gff,
         *([duplicate_map_path] if duplicate_map_path.exists() else []),
-        *module_paths,
     ]
     busco_comparison_path = output_root / "busco" / "cds" / "comparison.json"
     busco_dependencies = [busco_comparison_path] if busco_comparison_path.exists() else []
@@ -173,8 +154,11 @@ def run_pipeline_plots(
             else []
         ),
         *validation_dependencies,
-        *module_paths,
     ]
+    if bundle.functional_annotation is not None or bundle.annotation_consistency is not None:
+        gene_map_gff = output_root / "intermediate" / "12.gff.final-sorted.gff"
+        if gene_map_gff.is_file():
+            dependency_paths.append(gene_map_gff)
 
     run_if_needed(
         outputs=[
@@ -204,7 +188,6 @@ def run_pipeline_plots(
             artifacts.gene_flow_tsv,
             *busco_dependencies,
             *validation_dependencies,
-            *module_paths,
         ],
         action=lambda: write_sankey_svg(
             stage_labels,
@@ -224,7 +207,6 @@ def run_pipeline_plots(
             artifacts.gene_flow_tsv,
             *busco_dependencies,
             *validation_dependencies,
-            *module_paths,
         ],
         action=lambda: write_sankey_pdf(
             stage_labels,
@@ -238,12 +220,12 @@ def run_pipeline_plots(
     )
     run_if_needed(
         outputs=[artifacts.event_counts_svg],
-        dependencies=[artifacts.summary_json, artifacts.event_counts_tsv, *module_paths],
+        dependencies=[artifacts.summary_json, artifacts.event_counts_tsv],
         action=lambda: write_event_counts_svg(events, artifacts.event_counts_svg),
     )
     run_if_needed(
         outputs=[artifacts.event_counts_pdf],
-        dependencies=[artifacts.summary_json, artifacts.event_counts_tsv, *module_paths],
+        dependencies=[artifacts.summary_json, artifacts.event_counts_tsv],
         action=lambda: write_event_counts_pdf(events, artifacts.event_counts_pdf),
     )
     run_if_needed(
@@ -256,7 +238,7 @@ def run_pipeline_plots(
     )
     run_if_needed(
         outputs=[artifacts.coordinate_duplicates_svg],
-        dependencies=[artifacts.coordinate_duplicates_tsv, *module_paths],
+        dependencies=[artifacts.coordinate_duplicates_tsv],
         cache_key={"limit": duplicate_limit},
         action=lambda: write_coordinate_duplicate_svg(
             duplicate_plot_data,
@@ -266,7 +248,7 @@ def run_pipeline_plots(
     )
     run_if_needed(
         outputs=[artifacts.coordinate_duplicates_pdf],
-        dependencies=[artifacts.coordinate_duplicates_tsv, *module_paths],
+        dependencies=[artifacts.coordinate_duplicates_tsv],
         cache_key={"limit": duplicate_limit},
         action=lambda: write_coordinate_duplicate_pdf(
             duplicate_plot_data,
@@ -278,7 +260,7 @@ def run_pipeline_plots(
         consistency = bundle.annotation_consistency
         run_if_needed(
             outputs=[artifacts.name_consistency_tsv],
-            dependencies=[consistency.summary_path, *module_paths],
+            dependencies=[consistency.summary_path],
             action=lambda: prepare_name_consistency_plot_data(
                 consistency.summary_path,
                 artifacts.name_consistency_tsv,
@@ -286,7 +268,7 @@ def run_pipeline_plots(
         )
         run_if_needed(
             outputs=[artifacts.source_consistency_tsv],
-            dependencies=[consistency.source_pair_path, *module_paths],
+            dependencies=[consistency.source_pair_path],
             action=lambda: prepare_source_consistency_plot_data(
                 consistency.source_pair_path,
                 artifacts.source_consistency_tsv,
@@ -296,7 +278,7 @@ def run_pipeline_plots(
         source_rows = load_source_consistency_plot_data(artifacts.source_consistency_tsv)
         run_if_needed(
             outputs=[artifacts.name_consistency_svg],
-            dependencies=[artifacts.name_consistency_tsv, *module_paths],
+            dependencies=[artifacts.name_consistency_tsv],
             action=lambda: write_name_consistency_svg(
                 name_rows,
                 artifacts.name_consistency_svg,
@@ -304,7 +286,7 @@ def run_pipeline_plots(
         )
         run_if_needed(
             outputs=[artifacts.name_consistency_pdf],
-            dependencies=[artifacts.name_consistency_tsv, *module_paths],
+            dependencies=[artifacts.name_consistency_tsv],
             action=lambda: write_name_consistency_pdf(
                 name_rows,
                 artifacts.name_consistency_pdf,
@@ -312,7 +294,7 @@ def run_pipeline_plots(
         )
         run_if_needed(
             outputs=[artifacts.source_consistency_svg],
-            dependencies=[artifacts.source_consistency_tsv, *module_paths],
+            dependencies=[artifacts.source_consistency_tsv],
             action=lambda: write_source_consistency_svg(
                 source_rows,
                 artifacts.source_consistency_svg,
@@ -320,7 +302,7 @@ def run_pipeline_plots(
         )
         run_if_needed(
             outputs=[artifacts.source_consistency_pdf],
-            dependencies=[artifacts.source_consistency_tsv, *module_paths],
+            dependencies=[artifacts.source_consistency_tsv],
             action=lambda: write_source_consistency_pdf(
                 source_rows,
                 artifacts.source_consistency_pdf,

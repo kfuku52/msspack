@@ -175,6 +175,7 @@ def _rewrite_fasta(
         for line in src:
             if line.startswith(">"):
                 if current:
+                    dst.write("//\n")
                     sequences[current] = {"length": length, "sha256": digest.hexdigest()}
                 fields = line[1:].split()
                 entry = fields[0] if fields else ""
@@ -193,13 +194,15 @@ def _rewrite_fasta(
                     if ended:
                         raise MSSPackError(f"Repeated FASTA terminator: {current}")
                     ended = True
+                    continue
                 elif sequence:
                     if ended or not re.fullmatch(r"[ACGTRYSWKMBDHVNacgtryswkmbdhvn]+", sequence):
                         raise MSSPackError(f"Invalid DNA sequence for {current}")
                     digest.update(sequence.encode("ascii"))
                     length += len(sequence)
-                dst.write(line)
+                dst.write(line if line.endswith("\n") else line + "\n")
         if current:
+            dst.write("//\n")
             sequences[current] = {"length": length, "sha256": digest.hexdigest()}
     if set(sequences) != set(mapping) or any(s["length"] == 0 for s in sequences.values()):
         raise MSSPackError("Nonempty FASTA entries must match the mapping exactly")

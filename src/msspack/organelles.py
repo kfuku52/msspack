@@ -5,8 +5,9 @@ import hashlib
 import html
 import json
 import re
+import shutil
 import tempfile
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
@@ -20,12 +21,12 @@ from .execution import implementation_fingerprint
 from .fasta import write_wrapped_sequence
 from .mss_converter.render import render_source_feature
 from .organelle_assessment import render_assessment_html
-from .organelle_inputs import feature_qualifiers, load_organelle_records
+from .organelle_inputs import GffParentId, feature_qualifiers, load_organelle_records
 from .organelle_plots import write_organelle_gene_flows
-from .output_state import locked_output, publish_submission
+from .output_state import locked_output, publication_state, publish_submission
 from .submission_render import render_header, render_st_comment
 from .submission_review import SUBMISSION_REVIEW_NAME, write_submission_review
-from .utils import MSSPackError, ensure_dir, expand_path, write_text
+from .utils import MSSPackError, ensure_dir, expand_path, file_digest, write_text
 from .validation import (
     ValidationArtifacts,
     ValidationOptions,
@@ -110,24 +111,36 @@ class _GeneIndex:
     def __init__(self, record: SeqRecord) -> None:
         self.record_id = record.id
         self.genes = [feature for feature in record.features if feature.type == "gene"]
-        self.by_tag: dict[str, list[SeqFeature]] = defaultdict(list)
+        self.by_id = {gene.id: gene for gene in self.genes}
+        self.by_tag: dict[str, SeqFeature] = {}
         for gene in self.genes:
             tags = gene.qualifiers.get("locus_tag")
             if isinstance(tags, list) and len(tags) == 1:
-                self.by_tag[tags[0]].append(gene)
+                tag = tags[0]
+                if tag in self.by_tag:
+                    raise MSSPackError(f"Ambiguous organelle gene locus_tag: {self.record_id}/{tag}")
+                self.by_tag[tag] = gene
 
     def parent(self, feature: SeqFeature, qualifiers: dict[str, list[str]]) -> SeqFeature | None:
         if feature.type == "gene":
             return feature
+        if isinstance(feature.id, GffParentId):
+            parent = self.by_id.get(feature.id)
+            if parent is not None:
+                for key in ("gene", "locus_tag"):
+                    supplied = qualifiers.get(key)
+                    inherited = parent.qualifiers.get(key)
+                    if supplied and inherited and supplied != inherited:
+                        raise MSSPackError(f"Conflicting GFF {key} for {self.record_id}/{feature.id}: "
+                                           f"child={supplied}, parent={inherited}")
+            return parent
         name = qualifiers.get("gene", [""])[0]
         tag = qualifiers.get("locus_tag", [""])[0]
         linked = self.by_tag.get(tag) if tag else None
-        if linked:
-            if len(linked) > 1:
-                raise MSSPackError(f"Ambiguous organelle gene locus_tag: {self.record_id}/{tag}")
-            if name and linked[0].qualifiers.get("gene", [name]) != [name]:
+        if linked is not None:
+            if name and linked.qualifiers.get("gene", [name]) != [name]:
                 raise MSSPackError(f"Conflicting organelle gene names for locus_tag: {tag}")
-            return linked[0]
+            return linked
         genes = [gene for gene in self.genes
                  if (not name or gene.qualifiers.get("gene", [""])[0] == name)
                  and (not tag or not gene.qualifiers.get("locus_tag")
@@ -138,13 +151,6 @@ class _GeneIndex:
         if len(genes) > 1:
             raise MSSPackError(f"Ambiguous organelle gene association: {self.record_id}/{name}")
         return genes[0] if genes else None
-
-    def identity(self, feature: SeqFeature, qualifiers: dict[str, list[str]]) -> str:
-        if str(feature.id) != "<unknown id>":
-            return str(feature.id)
-        gene = self.parent(feature, qualifiers)
-        name = (gene.qualifiers if gene else qualifiers).get("gene", [""])[0]
-        return f"{name}/{gene.location if gene else feature.location}"
 
 
 def _render_features(
@@ -232,7 +238,10 @@ def _render_features(
                     warnings.append(f"{item_name}/{record.id}/{index}: internal stop codon; review annotation")
         input_locus_tags = qualifiers.get("locus_tag", [])
         if key in _GENE_CHILD_TYPES or feature.type == "gene":
-            identity = gene_index.identity(feature, qualifiers)
+            model = parents.get(index) or feature
+            identity = str(model.id)
+            if identity == "<unknown id>":
+                identity = f"{model.qualifiers.get('gene', [''])[0]}/{model.location}"
             tag_key = f"{item_name}/{record.id}/{identity}"
             # Preserve annotated locus tags; assign new ones consistently within each gene.
             if "locus_tag" not in qualifiers:
@@ -344,7 +353,7 @@ def _write_report(
                + checks_html + "</table><h2>Review notes</h2><ul>" + notes + "</ul>")
 
 
-def _prepare(
+def _prepare_organelle_submission(
     config: MSSPackConfig, *, validate: bool, nuclear_annotation: Path | None,
 ) -> OrganelleArtifacts:
     if not config.organelles:
@@ -378,7 +387,7 @@ def _prepare(
             for source in (item.fasta, item.gff, item.genbank):
                 if source:
                     path = expand_path(source, config.base_dir)
-                    inputs.append({"organelle": item.name, "path": str(path), "sha256": _digest(path.read_bytes())})
+                    inputs.append({"organelle": item.name, "path": str(path), "sha256": file_digest(path)})
             for record in records:
                 identifier = str(record.id)
                 entry = f"{item.name}_{identifier}"
@@ -427,7 +436,8 @@ def _prepare(
                             continue
                         if qualifier in written:
                             if values != [written[qualifier]]:
-                                raise MSSPackError(f"Conflicting organelle source metadata: {entry}/{qualifier}")
+                                raise MSSPackError(f"Conflicting organelle source metadata: {entry}/{qualifier}: "
+                                                   f"configured={written[qualifier]!r}, input={values!r}")
                             continue
                         for value in values:
                             annotation.write(f"\t\t\t{_text(qualifier)}\t{_text(value)}\n")
@@ -459,12 +469,15 @@ def _prepare(
     nuclear_check: dict[str, str] | None = None
     if nuclear_annotation is not None:
         nuclear_annotation = nuclear_annotation.expanduser().resolve()
-        nuclear_tags = {fields[4] for line in nuclear_annotation.read_text(encoding="utf-8").splitlines()
-                        if len(fields := line.split("\t")) == 5 and fields[3] == "locus_tag"}
-        collisions = nuclear_tags & set(seen_locus_tags)
+        with nuclear_annotation.open(encoding="utf-8") as handle:
+            collisions = {
+                fields[4] for line in handle
+                if len(fields := line.rstrip("\r\n").split("\t")) == 5
+                and fields[3] == "locus_tag" and fields[4] in seen_locus_tags
+            }
         if collisions:
             raise MSSPackError("Nuclear/organelle locus_tag collision: " + ", ".join(sorted(collisions)[:10]))
-        nuclear_check = {"annotation": str(nuclear_annotation), "sha256": _digest(nuclear_annotation.read_bytes())}
+        nuclear_check = {"annotation": str(nuclear_annotation), "sha256": file_digest(nuclear_annotation)}
     review_count = write_submission_review(ann, work / SUBMISSION_REVIEW_NAME)
     if review_count:
         warnings.append(f"{review_count} submission review warnings; see {SUBMISSION_REVIEW_NAME}")
@@ -495,6 +508,7 @@ def _prepare(
     flows = write_organelle_gene_flows(config, summary, work, audit=audit)
     _write_report(work, records_summary, warnings, checked, flows)
     final = publish_submission(root, sorted(path for path in work.iterdir() if path.is_file()))
+    shutil.rmtree(work)
     return OrganelleArtifacts(final, final / ann.name, final / fasta.name,
                              final / "summary.json", final / "index.html")
 
@@ -503,5 +517,21 @@ def _prepare(
 def prepare_organelles(
     config_file: str | Path, *, validate: bool = True, nuclear_annotation: str | Path | None = None,
 ) -> OrganelleArtifacts:
-    return _prepare(load_config(config_file), validate=validate,
-                    nuclear_annotation=Path(nuclear_annotation) if nuclear_annotation is not None else None)
+    config = load_config(config_file)
+    manifest = config.output_dir / "build-manifest.json"
+    payload = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+    publications = payload.setdefault("publications", {})
+    publications.setdefault("nuclear", publication_state(config.output_dir, "not_run"))
+    root = config.output_dir / "organelles"
+    try:
+        artifacts = _prepare_organelle_submission(
+            config, validate=validate,
+            nuclear_annotation=Path(nuclear_annotation) if nuclear_annotation is not None else None,
+        )
+    except BaseException:
+        publications["organelles"] = publication_state(root, "failed")
+        write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        raise
+    publications["organelles"] = publication_state(root, "published")
+    write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return artifacts

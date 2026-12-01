@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import MSSPackConfig
+from .databases import cdd_data_directory_ready, require_cdd_prefix
 from .ddbj_tools import list_installed
 from .fasta import iter_fasta
 from .gff import GFFRecord, repair_attributes
-from .utils import expand_path, which
+from .utils import MSSPackError, expand_path, which
 
 
 @dataclass
@@ -46,41 +47,6 @@ def _directory_target_check(path: Path) -> tuple[bool, str]:
     if not os.access(existing_parent, os.W_OK | os.X_OK):
         return False, f"parent is not writable/searchable: {existing_parent}"
     return True, f"{resolved} (will be created below writable {existing_parent})"
-
-
-def _cdd_prefix_complete(prefix: Path) -> bool:
-    if Path(str(prefix) + ".pal").is_file():
-        return bool(
-            tuple(prefix.parent.glob(prefix.name + ".*.aux"))
-            and tuple(prefix.parent.glob(prefix.name + ".*.rps"))
-        )
-    return all(
-        Path(str(prefix) + suffix).is_file()
-        for suffix in (".aux", ".freq", ".loo", ".rps")
-    )
-
-
-def _cdd_database_complete(path: Path) -> bool:
-    if not path.is_dir():
-        return _cdd_prefix_complete(path)
-    return any(
-        _cdd_prefix_complete(candidate.with_suffix(""))
-        for candidate in (*path.rglob("Cdd.pal"), *path.rglob("Cdd.aux"))
-    )
-
-
-def _cdd_data_complete(path: Path) -> bool:
-    return path.is_dir() and all(
-        (path / local_name).is_file() or (path / remote_name).is_file()
-        for local_name, remote_name in (
-            ("cddid.tbl", "cddid.tbl.gz"),
-            ("cdtrack.txt", "cdtrack.txt"),
-            ("family_superfamily_links", "family_superfamily_links"),
-            ("cddannot.dat", "cddannot.dat.gz"),
-            ("cddannot_generic.dat", "cddannot_generic.dat.gz"),
-            ("bitscore_specific.txt", "bitscore_specific.txt"),
-        )
-    )
 
 
 def _input_checks(config: MSSPackConfig) -> list[Check]:
@@ -157,7 +123,7 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
                 else "missing from FASTA: " + ", ".join(missing[:10]),
             )
         )
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (OSError, ValueError, MSSPackError) as exc:
         checks.append(Check("input format", False, str(exc)))
     return checks
 
@@ -325,13 +291,13 @@ def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
         annotation = config.functional_annotation
         if annotation.enabled:
             local_databases = (
-                ("Swiss-Prot FASTA", annotation.swissprot_fasta),
-                ("UniRef90 FASTA", annotation.uniref90_fasta),
-                ("reference protein FASTA", annotation.reference_proteins),
-                ("Pfam HMM", annotation.pfam_hmm),
+                ("Swiss-Prot FASTA", annotation.swissprot_fasta, annotation.swissprot_enabled),
+                ("UniRef90 FASTA", annotation.uniref90_fasta, annotation.uniref90_enabled),
+                ("reference protein FASTA", annotation.reference_proteins, True),
+                ("Pfam HMM", annotation.pfam_hmm, annotation.pfam_enabled),
             )
-            for label, configured_path in local_databases:
-                if not configured_path.strip():
+            for label, configured_path, enabled in local_databases:
+                if not enabled or not configured_path.strip():
                     continue
                 resolved = expand_path(configured_path, config.base_dir)
                 checks.append(
@@ -341,21 +307,20 @@ def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
                         str(resolved),
                     )
                 )
-            if annotation.cdd_database.strip():
+            if annotation.cdd_enabled and annotation.cdd_database.strip():
                 resolved = expand_path(annotation.cdd_database, config.base_dir)
-                checks.append(
-                    Check(
-                        "functional annotation CDD database",
-                        _cdd_database_complete(resolved),
-                        str(resolved),
-                    )
-                )
-            if annotation.cdd_data_dir.strip():
+                try:
+                    prefix = require_cdd_prefix(resolved)
+                except MSSPackError as exc:
+                    checks.append(Check("functional annotation CDD database", False, str(exc)))
+                else:
+                    checks.append(Check("functional annotation CDD database", True, str(prefix)))
+            if annotation.cdd_enabled and annotation.cdd_data_dir.strip():
                 resolved = expand_path(annotation.cdd_data_dir, config.base_dir)
                 checks.append(
                     Check(
                         "functional annotation CDD data directory",
-                        _cdd_data_complete(resolved),
+                        cdd_data_directory_ready(resolved),
                         str(resolved),
                     )
                 )

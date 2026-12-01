@@ -472,6 +472,8 @@ def validate_functional_annotation_config(annotation: FunctionalAnnotationConfig
 
 def validate_config(config: MSSPackConfig) -> None:
     validate_project_config(config.project)
+    if not config.project.output_dir and (config.base_dir / "build").resolve() not in config.output_dir.parents:
+        raise ConfigError("Set project.output_dir when project.name resolves outside a subdirectory of build")
     excluded = config.inputs.exclude_contigs
     if len(excluded) != len(set(excluded)) or any(
         not seqid or any(c.isspace() or c == ">" for c in seqid) for seqid in excluded

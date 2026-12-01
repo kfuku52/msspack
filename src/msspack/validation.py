@@ -167,8 +167,6 @@ def load_validation_summary(path: Path) -> ValidationSummary | None:
         raise MSSPackError(f"Invalid DDBJ validation check set: {path}")
     checks: list[ValidationCheckResult] = []
     for component in VALIDATION_COMPONENTS:
-        if component not in raw_checks:
-            raise MSSPackError(f"DDBJ validation summary is missing {component}: {path}")
         check = ValidationCheckResult.from_dict(raw_checks[component], source=path)
         if check.component != component:
             raise MSSPackError(f"Mismatched DDBJ validation component in {path}")
@@ -316,16 +314,6 @@ def _diagnostic_counts(log_path: Path) -> tuple[int, int]:
     return warnings, errors
 
 
-def _count_mss_cds_features(ann_path: Path) -> int:
-    count = 0
-    with ann_path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            fields = line.rstrip("\r\n").split("\t", 2)
-            if len(fields) >= 2 and fields[0] == "" and fields[1] == "CDS":
-                count += 1
-    return count
-
-
 def _mss_cds_catalog(ann_path: Path) -> list[tuple[str, str, dict[str, str]]]:
     """Keep entry/location identity for CDS skipped by the official exception policy."""
     catalog: list[tuple[str, str, dict[str, str]]] = []
@@ -344,7 +332,7 @@ def _mss_cds_catalog(ann_path: Path) -> list[tuple[str, str, dict[str, str]]]:
                 if fields[1] == "CDS":
                     active = {}
                     catalog.append((entry, fields[2], active))
-            if active is not None and fields[3]:
+            if active is not None and fields[3] in {"exception", "translation"}:
                 active[fields[3]] = fields[4]
     return catalog
 
@@ -516,8 +504,8 @@ def _run_transchecker_with_result(
             java_cmd=options.java_cmd,
             log_path=artifacts.transchecker_log,
         )
-        expected_records = _count_mss_cds_features(artifacts.ann_path)
         catalog = _mss_cds_catalog(artifacts.ann_path)
+        expected_records = len(catalog)
         exceptions = [row for row in catalog if row[2].get("exception") and row[2].get("translation")]
         computed_records = expected_records - len(exceptions)
         aa_records = count_fasta_records(artifacts.aa_fasta)

@@ -24,18 +24,14 @@ FILE_PATTERNS = [
 
 
 def _unique_paths(patterns: list[str]) -> list[Path]:
-    found: dict[Path, None] = {}
+    found: set[Path] = set()
     for pattern in patterns:
         for path in ROOT.glob(pattern):
-            resolved = path.resolve()
-            try:
-                relative = resolved.relative_to(ROOT)
-            except ValueError:
+            relative = path.relative_to(ROOT)
+            if relative.parts[0] == ".venv" or path.parent.resolve() != path.parent:
                 continue
-            if relative.parts and relative.parts[0] == ".venv":
-                continue
-            found[resolved] = None
-    return sorted(found.keys())
+            found.add(path)
+    return sorted(found)
 
 
 def _remove_path(path: Path) -> None:

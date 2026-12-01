@@ -15,7 +15,7 @@ from typing import ParamSpec, TypeVar
 
 from .config import load_config
 from .execution import _fingerprint
-from .utils import MSSPackError, ensure_dir
+from .utils import MSSPackError, ensure_dir, try_file_lock
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -39,36 +39,14 @@ def output_directory_lock(root: Path) -> Iterator[None]:
             yield
             return
         ensure_dir(root)
-        with (root / ".msspack-output.lock").open("a+b") as handle:
-            try:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    handle.seek(0)
-                    handle.write(b"0")
-                    handle.flush()
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise MSSPackError(f"Another operation is writing output directory: {root}") from exc
+        with try_file_lock(root / ".msspack-output.lock") as acquired:
+            if not acquired:
+                raise MSSPackError(f"Another operation is writing output directory: {root}")
             held.add(root)
             try:
                 yield
             finally:
                 held.remove(root)
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     finally:
         lock.release()
 
@@ -97,6 +75,20 @@ def _relocate_json_paths(value: object, source: Path, destination: Path) -> obje
         if value.startswith(prefix):
             return str(destination / value[len(prefix):])
     return value
+
+
+def publication_state(root: Path, status: str) -> dict[str, str | None]:
+    final = root / "final"
+    if not final.is_dir():
+        return {"status": status, "generation": None, "path": None}
+    target = final.resolve()
+    generation = target.name if target.parent == root.resolve() / ".msspack-generations" else None
+    stamp = final / ".msspack-generation.json"
+    if generation is None and stamp.is_file():
+        # A directory publication (Windows) is identified by its content stamp.
+        data = _fingerprint(stamp)
+        generation = str(data["sha256"]) if data else None
+    return {"status": status, "generation": generation, "path": str(target)}
 
 
 def publish_submission(root: Path, files: list[Path]) -> Path:

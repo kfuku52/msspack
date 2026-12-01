@@ -44,7 +44,8 @@ class DoctorTests(unittest.TestCase):
             config_path = base / "config.toml"
             config_path.write_text(
                 (fixture / "config.toml").read_text(encoding="utf-8")
-                + "\n[functional_annotation]\nenabled = true\n",
+                + "\n[functional_annotation]\nenabled = true\n"
+                + 'uniref90_fasta = "disabled-missing.faa"\ncdd_database = "disabled-missing-cdd"\n',
                 encoding="utf-8",
             )
             config = load_config(config_path)
@@ -59,6 +60,8 @@ class DoctorTests(unittest.TestCase):
                 checks = run_doctor(config)
 
         by_name = {check.name: check for check in checks}
+        self.assertNotIn("functional annotation UniRef90 FASTA", by_name)
+        self.assertNotIn("functional annotation CDD database", by_name)
         self.assertTrue(by_name["DIAMOND (functional annotation)"].required)
         self.assertTrue(by_name["HMMER hmmscan (Pfam fallback)"].required)
         self.assertTrue(by_name["HMMER hmmpress (Pfam fallback)"].required)

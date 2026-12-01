@@ -22,6 +22,7 @@ from .utils import (
     MSSPackError,
     default_cache_dir,
     ensure_dir,
+    file_digest,
     link_or_copy,
     run_command,
     write_text,
@@ -100,14 +101,6 @@ def cache_root(path: str | Path | None = None) -> Path:
     return Path(path).expanduser().resolve()
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _installation_tree_sha256(root: Path) -> str:
     digest = hashlib.sha256()
     metadata_path = root / ".msspack-install.json"
@@ -165,7 +158,7 @@ def _download(
             descriptor, "wb"
         ) as handle:
             shutil.copyfileobj(response, handle)
-        actual_sha256 = _sha256_file(temporary)
+        actual_sha256 = file_digest(temporary)
         if expected_sha256 is not None and actual_sha256 != expected_sha256:
             raise MSSPackError(
                 f"Checksum mismatch for {destination.name}: expected {expected_sha256}, "
@@ -254,7 +247,7 @@ def _is_valid_installation(root: Path, component: str) -> bool:
     expected_executable_sha256 = metadata.get("executable_sha256")
     if not isinstance(expected_executable_sha256, str):
         return False
-    if expected_executable_sha256 != _sha256_file(executable):
+    if expected_executable_sha256 != file_digest(executable):
         return False
     expected_tree_sha256 = metadata.get("installation_tree_sha256")
     if not isinstance(expected_tree_sha256, str):
@@ -304,7 +297,7 @@ def _write_installation_metadata(
         "archive_name": archive_name,
         "root": str(root),
         "executable": str(installation.executable),
-        "executable_sha256": _sha256_file(installation.executable),
+        "executable_sha256": file_digest(installation.executable),
         "installation_tree_sha256": _installation_tree_sha256(root),
         "installed_at": _iso_utc_now(),
     }
@@ -383,7 +376,7 @@ def install_component(
         archive_path,
         expected_sha256=expected_sha256,
     )
-    actual_sha256 = _sha256_file(archive_path)
+    actual_sha256 = file_digest(archive_path)
     if actual_sha256 != expected_sha256:
         raise MSSPackError(
             f"Checksum mismatch for cached archive {archive_name}: expected {expected_sha256}, "
@@ -442,22 +435,6 @@ def list_installed(cache_dir: str | Path | None = None) -> dict[str, ToolInstall
             metadata=metadata,
         )
     return installations
-
-
-def ensure_installed(
-    components: Iterable[str],
-    *,
-    cache_dir: str | Path | None = None,
-) -> dict[str, ToolInstallation]:
-    installed = list_installed(cache_dir)
-    result: dict[str, ToolInstallation] = {}
-    for component in components:
-        normalized = component.lower()
-        if normalized in installed:
-            result[normalized] = installed[normalized]
-        else:
-            result[normalized] = install_component(normalized, cache_dir=cache_dir)
-    return result
 
 
 def require_installed(

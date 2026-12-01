@@ -205,7 +205,6 @@ class CliTests(unittest.TestCase):
                     "genome\tlineage=eudicotyledons_odb12\tcomplete=98.0->98.0",
                 ],
             ),
-            patch("msspack.cli.cleanup_busco_cache", return_value=Path("/tmp/cache/busco-work")),
         ):
             with contextlib.redirect_stdout(stdout):
                 exit_code = main(
@@ -231,7 +230,8 @@ class CliTests(unittest.TestCase):
             lineage_dataset="embryophyta_odb12",
             threads=4,
             force=True,
-            clean_cache=False,
+            clean_cache=True,
+            prepare_only=True,
             auto_lineage=None,
             auto_lineage_scope="euk",
             run_genome=True,
@@ -240,7 +240,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             stdout.getvalue().splitlines(),
             [
-                "cleaned_staging_cache\t/tmp/cache/busco-work",
                 str(artifacts.root),
                 str(artifacts.cds.comparison_tsv),
                 str(artifacts.cds.comparison_svg),
@@ -271,7 +270,6 @@ class CliTests(unittest.TestCase):
                 "msspack.cli.summarize_busco_artifacts",
                 return_value=["cds\tlineage=eudicotyledons_odb12\tcomplete=95.3->95.2"],
             ),
-            patch("msspack.cli.cleanup_busco_cache", return_value=None),
         ):
             with contextlib.redirect_stdout(stdout):
                 exit_code = main(["busco", "--config", "/tmp/demo.toml"])

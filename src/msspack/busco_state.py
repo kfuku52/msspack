@@ -1,20 +1,16 @@
 """Determine whether retained BUSCO artifacts describe the current inputs."""
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from .utils import file_digest
+
 
 def busco_input_provenance(paths: Iterable[Path]) -> dict[str, str]:
-    result = {}
-    for path in paths:
-        with path.open("rb") as handle:
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
-        result[str(path.resolve())] = digest
-    return result
+    return {str(path.resolve()): file_digest(path) for path in paths}
 
 
 def available_busco_comparisons(

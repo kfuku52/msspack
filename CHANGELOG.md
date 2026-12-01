@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.8.21 - 2026-12-02
+
+- Scope BUSCO staging cleanup to the locked project and protect live or
+  unreachable owners of shared database locks. Preserve input data during
+  repository and benchmark cleanup.
+- Validate declared CDD volumes and fingerprint local search resources and
+  tools by stage. Isolate concurrent DB overrides and simplify configuration
+  defaults without changing the bundled configurations.
+- Preserve organelle GFF source qualifiers and explicit parent associations.
+  Record the outcome and active generation for each submission and the database
+  resource snapshot in the project build manifest.
+- Reduce memory used for nuclear locus-tag checks. Fix FASTA terminators in
+  annotation updates, CDS validation counts, and stale optional plot files.
+- Remove unused internal helpers for FASTA/GFF, rendering, metrics, and tool
+  setup. Standalone BUSCO comparisons preserve the published submission.
+
 ## 0.8.20 - 2026-11-30
 
 - Dependabot dependency update (automated metadata).

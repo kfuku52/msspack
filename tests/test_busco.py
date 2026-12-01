@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
@@ -9,7 +10,6 @@ from msspack.busco import (
     BuscoArtifacts,
     BuscoComparisonArtifacts,
     _build_busco_command,
-    _busco_auto_resources_ready,
     _busco_lineage_ready,
     _discover_short_summary,
     _extract_cds_fastas,
@@ -88,9 +88,6 @@ class BuscoTests(unittest.TestCase):
                 return True
 
             with patch(
-                "msspack.busco._busco_auto_resources_ready",
-                return_value=True,
-            ), patch(
                 "msspack.busco.acquire_database_lock",
                 return_value=nullcontext(),
             ) as lock_mock, patch(
@@ -125,28 +122,6 @@ class BuscoTests(unittest.TestCase):
             self.assertIs(observed, expected_summary)
             lock_mock.assert_called_once()
             execute_mock.assert_called_once()
-
-    def test_auto_lineage_database_readiness_depends_on_scope(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            for lineage in ("eukaryota_odb12", "bacteria_odb12", "archaea_odb12"):
-                lineage_dir = root / "lineages" / lineage
-                lineage_dir.mkdir(parents=True)
-                (lineage_dir / "dataset.cfg").write_text("name=test\n", encoding="utf-8")
-            placement = root / "placement_files"
-            placement.mkdir()
-            for name in (
-                "supermatrix.aln.eukaryota_odb12.release.faa",
-                "tree.eukaryota_odb12.release.nwk",
-                "mapping_taxid-lineage.eukaryota_odb12.release.txt",
-                "mapping_taxids-busco_dataset_name.eukaryota_odb12.release.txt",
-                "list_of_reference_markers.eukaryota_odb12.release.txt",
-            ):
-                (placement / name).write_text("data\n", encoding="utf-8")
-
-            self.assertTrue(_busco_auto_resources_ready(root, "euk"))
-            self.assertTrue(_busco_auto_resources_ready(root, "prok"))
-            self.assertTrue(_busco_auto_resources_ready(root, "all"))
 
     def test_parse_short_summary_reads_percentages_counts_and_dataset(self) -> None:
         summary_text = """\
@@ -504,19 +479,25 @@ C:95.3%[S:69.9%,D:25.4%],F:1.7%,M:3.0%,n:2805
         self.assertIn("cds", payload["busco"]["comparisons"])
         self.assertIn("comparison_pdf", payload["busco"]["comparisons"]["cds"])
 
-    def test_cleanup_busco_cache_removes_workspace_root(self) -> None:
+    def test_cleaning_one_project_preserves_another_active_workspace(self) -> None:
+        from msspack.busco import _prepare_busco_paths
+        from msspack.output_state import output_directory_lock
+
         with tempfile.TemporaryDirectory() as tmp_dir:
-            workspace_root = Path(tmp_dir) / "busco-work"
-            workspace_root.mkdir()
-            (workspace_root / "stale-run").mkdir()
-
-            from unittest.mock import patch
-
-            with patch("msspack.busco.default_cache_dir", return_value=Path(tmp_dir)):
-                cleaned = cleanup_busco_cache()
-
-            self.assertEqual(cleaned, workspace_root)
-            self.assertFalse(workspace_root.exists())
+            base = Path(tmp_dir)
+            fasta = base / "input file.fa"
+            fasta.write_text(">demo\nAA\n")
+            first, second = base / "project one", base / "project two"
+            with patch("msspack.busco.default_cache_dir", return_value=base):
+                with ThreadPoolExecutor(1) as worker, output_directory_lock(second):
+                    _, previous = _prepare_busco_paths(fasta, first / "busco/cds/raw/input")
+                    active_input, active = _prepare_busco_paths(fasta, second / "busco/cds/raw/input")
+                    with self.assertRaisesRegex(MSSPackError, "Another operation"):
+                        worker.submit(cleanup_busco_cache, second).result()
+                    worker.submit(cleanup_busco_cache, first).result()
+                    self.assertFalse(previous.exists())
+                    self.assertTrue(active.is_dir())
+                    self.assertEqual(active_input.read_bytes(), fasta.read_bytes())
 
     def test_publish_busco_workspace_keeps_summary_discoverable_from_final_raw_dir(self) -> None:
         summary_text = """\

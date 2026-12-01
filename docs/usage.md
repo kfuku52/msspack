@@ -27,6 +27,9 @@ not a sequence-preserving annotation update. Use
 [`prepare-update`](annotation-updates.md) for an existing assembly whose bases
 and CDS locations must remain unchanged.
 
+`msspack busco --clean-cache` cleans temporary BUSCO workspaces belonging to
+the configured output directory while holding its project lock.
+
 ## Configuration and overrides
 
 Config files are TOML. Unknown sections/keys, wrong value types, and non-finite
@@ -39,8 +42,9 @@ Input, output, local database, and tool-cache paths in the config are resolved
 relative to the **config file's directory**, not the shell's working directory.
 `~` is expanded; `$VARIABLE` is not shell-expanded inside TOML path strings.
 If `project.output_dir` is omitted, outputs go to `build/<project.name>/` beside
-the config. CLI file paths such as `--config`, `--ann`, and `--output-dir` are
-relative to the working directory.
+the config. Set `project.output_dir` explicitly to write elsewhere.
+CLI file paths such as `--config`, `--ann`, and `--output-dir` are relative to
+the working directory.
 
 Database-root precedence, highest first:
 
@@ -55,7 +59,8 @@ the config directory. An explicit `busco.download_path` independently overrides
 `run --no-busco` skips BUSCO, and `run`/`pack --no-validate` skip configured DDBJ
 validation without editing the config. `run --no-report` skips only HTML; plots
 are still generated. `pack` does not run BUSCO, plots, or the HTML report.
-`busco` has its own lineage, thread, mode-selection, and auto-lineage overrides;
+The standalone `busco` command prepares intermediates for the comparisons and preserves
+the published submission. It has its own lineage, thread, mode-selection, and auto-lineage overrides;
 use `msspack busco --help` for their names and choices. Set both `busco.run_cds`
 and `busco.run_genome` to `false` to disable BUSCO in the config. Explicit `busco`
 requires at least one comparison mode after CLI overrides (`--cds` or `--genome`

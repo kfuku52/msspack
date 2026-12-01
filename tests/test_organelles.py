@@ -14,6 +14,7 @@ from Bio.SeqRecord import SeqRecord
 
 from msspack.config import ConfigError, load_config
 from msspack.organelles import prepare_organelles
+from msspack.pipeline import run_pipeline
 from msspack.utils import MSSPackError
 from msspack.workflow import run_all
 
@@ -69,6 +70,7 @@ completeness = { ctg1 = "complete" }
         self.assertEqual(annotation.count("locus_tag\t"), 1)
         self.assertEqual(nuclear.read_text(), "completed nuclear results")
         self.assertEqual(result.final.parent, config.output_dir / "organelles")
+        self.assertEqual(list((result.final.parent / ".msspack-work").iterdir()), [])
         self.assertIn("ATGGCTGCT", result.fasta_path.read_text())
         summary = json.loads(result.summary_path.read_text())
         self.assertEqual(summary["records"][0]["feature_counts"], {"CDS": 1})
@@ -269,6 +271,7 @@ genbank = "annotated.gb"
                 prepare_organelles(self.config)
         self.assertEqual(first.final.resolve(), generation)
         self.assertEqual(first.ann_path.read_bytes(), original)
+        self.assertEqual(len(list((first.final.parent / ".msspack-work").iterdir())), 1)
 
     def test_gff_joined_negative_cds_uses_phase_without_moving_coordinates(self) -> None:
         (self.root / "org.fa").write_text(">ctg1\n" + "A" * 100 + "\n")
@@ -288,6 +291,60 @@ topology = { ctg1 = "linear" }
         result = prepare_organelles(self.config, validate=False)
         self.assertIn("\tCDS\tcomplement(join(1..8,30..40))\t", result.ann_path.read_text())
         self.assertIn("codon_start\t1\n", result.ann_path.read_text())
+
+    def test_gff_source_and_explicit_parent_survive_overlapping_genes(self) -> None:
+        (self.root / "org.fa").write_text(">ctg1\nAAAAAA\n")
+        gff = self.root / "org.gff"
+        gff.write_text(
+            "ctg1\t.\tsource\t1\t6\t.\t.\t.\tID=s;cultivar=Demo;organism=Fixture organism\n"
+            "ctg1\t.\ttRNA\t1\t6\t.\t+\t.\tParent=g2;product=tRNA-Gly\n"
+            "ctg1\t.\tgene\t1\t6\t.\t+\t.\tID=g1;Parent=s;locus_tag=Fix_first\n"
+            "ctg1\t.\tgene\t1\t6\t.\t+\t.\tID=g2;Parent=s;locus_tag=Fix_second\n"
+        )
+        self.configure('[[organelles]]\nname="pt"\norganelle="plastid"\nfasta="org.fa"\n'
+                       'gff="org.gff"\ngenetic_code="1"\ntopology={ctg1="linear"}')
+        result = prepare_organelles(self.config, validate=False)
+        self.assertIn("cultivar\tDemo\n", result.ann_path.read_text())
+        audit = json.loads((result.final / "feature-audit.json").read_text())
+        rna = next(row for row in audit if row["type"] == "tRNA")
+        self.assertEqual(rna["output_qualifiers"]["locus_tag"], ["Fix_second"])
+        gff.write_text(gff.read_text().replace("organism=Fixture organism", "organism=Other species"))
+        with self.assertRaisesRegex(MSSPackError, "pt_ctg1/organism.*Fixture organism.*Other species"):
+            prepare_organelles(self.config, validate=False)
+
+    def test_partial_pack_and_organelle_retry_record_active_generations(self) -> None:
+        gb = self.genbank()
+        self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
+        first = run_pipeline(self.config, validate=False)
+        previous = json.loads(first.manifest_path.read_text())["publications"]
+        self.config.write_text(self.config.read_text().replace('strain = ""', 'strain = "new strain"'))
+        original = gb.read_bytes()
+        gb.write_text("")
+        with self.assertRaisesRegex(MSSPackError, "Nuclear submission published.*previous organelle generation retained"):
+            run_pipeline(self.config, validate=False)
+        failed = json.loads(first.manifest_path.read_text())
+        current = failed["publications"]
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(current["nuclear"]["status"], "published")
+        self.assertNotEqual(current["nuclear"]["generation"], previous["nuclear"]["generation"])
+        self.assertEqual(current["organelles"]["status"], "failed")
+        self.assertEqual(current["organelles"]["generation"], previous["organelles"]["generation"])
+        gb.write_bytes(original)
+        prepare_organelles(self.config, validate=False)
+        retried = json.loads(first.manifest_path.read_text())["publications"]
+        self.assertEqual(retried["nuclear"], current["nuclear"])
+        self.assertEqual(retried["organelles"]["status"], "published")
+
+    def test_gff_rejects_a_parent_on_another_record(self) -> None:
+        (self.root / "org.fa").write_text(">a\nAAAAAA\n>b\nAAAAAA\n")
+        (self.root / "org.gff").write_text(
+            "a\t.\tgene\t1\t6\t.\t+\t.\tID=g\n"
+            "b\t.\ttRNA\t1\t6\t.\t+\t.\tParent=g\n"
+        )
+        self.configure('[[organelles]]\nname="pt"\norganelle="plastid"\nfasta="org.fa"\n'
+                       'gff="org.gff"\ngenetic_code="1"\ntopology={a="linear", b="linear"}')
+        with self.assertRaisesRegex(MSSPackError, "parent on another sequence"):
+            prepare_organelles(self.config, validate=False)
 
     def test_circular_join_rna_editing_and_partial_locations_are_preserved(self) -> None:
         path = self.genbank()

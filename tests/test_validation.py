@@ -110,7 +110,8 @@ class ValidationTests(unittest.TestCase):
                 ),
             }
             artifacts.ann_path.write_text(
-                "COMMON\n\tCDS\t1..3\tlocus_tag\tDemo_1\n"
+                "ctg1\tsource\t1..6\torganism\tDemo\n"
+                "ctg1\tCDS\t1..3\tlocus_tag\tDemo_1\n"
                 "\tCDS\t4..6\tlocus_tag\tDemo_2\n",
                 encoding="utf-8",
             )
@@ -160,7 +161,8 @@ class ValidationTests(unittest.TestCase):
                 output_dir=base / "validation",
             )
             artifacts.ann_path.write_text(
-                "COMMON\n\tCDS\t1..3\tlocus_tag\tDemo_1\n",
+                "ctg1\tsource\t1..6\torganism\tDemo\n"
+                "ctg1\tCDS\t1..3\tlocus_tag\tDemo_1\n",
                 encoding="utf-8",
             )
             artifacts.fasta_path.write_text(">ctg1\nATG\n", encoding="utf-8")

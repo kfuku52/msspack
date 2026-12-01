@@ -22,7 +22,7 @@ from .config_models import (
 )
 from .fasta import iter_fasta
 from .step_logging import write_step_log, write_step_metrics
-from .utils import MSSPackError, atomic_text_writer, run_command, write_text
+from .utils import MSSPackError, atomic_text_writer, file_digest, run_command, write_text
 
 SIMILARITY_FIELDS = (
     "qseqid",
@@ -219,14 +219,6 @@ class NameDecision:
     reason_code: str
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _diamond_version(command: str) -> str:
     try:
         completed = subprocess.run(
@@ -373,7 +365,7 @@ def run_family_similarity_search(
                 "diamond_command": config.diamond_command,
                 "diamond_version": _diamond_version(config.diamond_command),
                 "protein_fasta": str(protein_fasta_path),
-                "protein_fasta_sha256": _sha256(protein_fasta_path),
+                "protein_fasta_sha256": file_digest(protein_fasta_path),
                 "fields": list(SIMILARITY_FIELDS),
                 "max_target_seqs": 0,
                 "sensitivity": config.sensitivity,

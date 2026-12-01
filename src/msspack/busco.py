@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -35,7 +36,7 @@ from .config_validation import validate_busco_config
 from .database_lock import DatabaseLockSettings, acquire_database_lock, database_lock_path
 from .execution import module_origin, run_if_needed
 from .functional_annotation import write_translated_protein_fasta
-from .output_state import locked_output
+from .output_state import locked_output, output_directory_lock
 from .padding_tools import write_spliced_cds_fasta
 from .pipeline import PipelineOutputs, prepare_pipeline_for_busco, run_pipeline
 from .step_logging import count_fasta_records
@@ -336,12 +337,16 @@ def busco_workspace_root() -> Path:
     return default_cache_dir() / "busco-work"
 
 
-def cleanup_busco_cache() -> Path | None:
-    workspace_root = busco_workspace_root()
-    if not workspace_root.exists():
-        return None
-    _remove_busco_path(workspace_root)
-    return workspace_root
+def cleanup_busco_cache(output_dir: Path) -> None:
+    """Remove only the staging paths owned by this output directory."""
+    with output_directory_lock(output_dir):
+        for mode in ("cds", "genome"):
+            for stage in ("input", "processed"):
+                raw_dir = output_dir / "busco" / mode / "raw" / stage
+                workspace = busco_workspace_root() / _safe_workspace_name(raw_dir)
+                if os.path.lexists(workspace):
+                    _remove_busco_path(workspace)
+                    print(f"cleaned_staging_cache\t{workspace}")
 
 
 def _discover_short_summary(raw_dir: Path) -> Path:
@@ -502,48 +507,22 @@ def _run_busco_once(
     ensure_dir(raw_dir)
 
     def execute() -> None:
-        if use_auto_lineage and auto_database_lock_path is not None:
-            if busco.offline:
-                _execute_and_capture_summary(
-                    busco=busco,
-                    label=label,
-                    input_fasta=input_fasta,
-                    summary_json_path=summary_json_path,
-                    raw_dir=raw_dir,
-                    log_path=log_path,
-                    lineage_dataset=lineage_dataset,
-                    use_auto_lineage=use_auto_lineage,
-                    selection_strategy=selection_strategy,
-                )
-                return
-            with acquire_database_lock(
+        lock = (
+            acquire_database_lock(
                 auto_database_lock_path,
                 label=f"BUSCO auto-lineage {busco.auto_lineage_scope} download",
                 settings=lock_settings,
-            ):
-                _execute_and_capture_summary(
-                    busco=busco,
-                    label=label,
-                    input_fasta=input_fasta,
-                    summary_json_path=summary_json_path,
-                    raw_dir=raw_dir,
-                    log_path=log_path,
-                    lineage_dataset=lineage_dataset,
-                    use_auto_lineage=use_auto_lineage,
-                    selection_strategy=selection_strategy,
-                )
-            return
-        _execute_and_capture_summary(
-            busco=busco,
-            label=label,
-            input_fasta=input_fasta,
-            summary_json_path=summary_json_path,
-            raw_dir=raw_dir,
-            log_path=log_path,
-            lineage_dataset=lineage_dataset,
-            use_auto_lineage=use_auto_lineage,
-            selection_strategy=selection_strategy,
+            )
+            if use_auto_lineage and auto_database_lock_path is not None and not busco.offline
+            else nullcontext()
         )
+        with lock:
+            _execute_and_capture_summary(
+                busco=busco, label=label, input_fasta=input_fasta,
+                summary_json_path=summary_json_path, raw_dir=raw_dir, log_path=log_path,
+                lineage_dataset=lineage_dataset, use_auto_lineage=use_auto_lineage,
+                selection_strategy=selection_strategy,
+            )
 
     ran = run_if_needed(
         outputs=[summary_json_path],
@@ -1041,47 +1020,6 @@ def _busco_lineage_ready(download_path: Path, lineage_dataset: str) -> bool:
     return lineage_dir.is_dir() and (lineage_dir / "dataset.cfg").is_file()
 
 
-def _has_busco_placement_files(download_path: Path, prefix: str) -> bool:
-    placement_dir = download_path / "placement_files"
-    if not placement_dir.is_dir():
-        return False
-    available = [path.name for path in placement_dir.iterdir() if path.is_file()]
-    required_prefixes = (
-        f"supermatrix.aln.{prefix}_odb",
-        f"tree.{prefix}_odb",
-        f"mapping_taxid-lineage.{prefix}_odb",
-        f"mapping_taxids-busco_dataset_name.{prefix}_odb",
-        f"list_of_reference_markers.{prefix}_odb",
-    )
-    return all(
-        any(name.startswith(expected) for name in available)
-        for expected in required_prefixes
-    )
-
-
-def _busco_auto_resources_ready(download_path: Path, scope: str) -> bool:
-    lineages_dir = download_path / "lineages"
-
-    def has_lineage(prefix: str) -> bool:
-        return any(
-            path.is_dir() and (path / "dataset.cfg").is_file()
-            for path in lineages_dir.glob(f"{prefix}_odb*")
-        )
-
-    euk_ready = has_lineage("eukaryota") and _has_busco_placement_files(
-        download_path,
-        "eukaryota",
-    )
-    prok_ready = has_lineage("bacteria") and has_lineage("archaea")
-    if scope == "euk":
-        return euk_ready
-    if scope == "prok":
-        return prok_ready
-    if scope == "all":
-        return euk_ready and prok_ready
-    return False
-
-
 def _prepare_busco_lineage_database(
     *,
     config: MSSPackConfig,
@@ -1375,7 +1313,7 @@ def run_busco_comparison(
         )
     _prepare_busco_lineage_database(config=config, busco=busco)
     if clean_cache:
-        cleanup_busco_cache()
+        cleanup_busco_cache(config.output_dir)
     outputs = (
         prepare_pipeline_for_busco(config_file)
         if prepare_only

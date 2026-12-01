@@ -161,21 +161,6 @@ def count_gff_feature_records(path: str | Path) -> int:
     return count
 
 
-def count_gff_gene_records(path: str | Path) -> int:
-    count = 0
-    with Path(path).open("r", encoding="utf-8") as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if line == "##FASTA":
-                break
-            if not line or line.startswith("#"):
-                continue
-            fields = line.split("\t")
-            if len(fields) >= 3 and fields[2] == "gene":
-                count += 1
-    return count
-
-
 def count_gff_gene_models(path: str | Path) -> int:
     return len(gene_model_ids(iter_gff_records(Path(path))))
 

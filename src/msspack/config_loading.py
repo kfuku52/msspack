@@ -290,6 +290,8 @@ def _validate_organelle_tables(value: object) -> None:
     for index, table in enumerate(value):
         if not isinstance(table, dict):
             raise ConfigError(f"organelles[{index}] must be a table")
+        for key in ("name", "organelle"):
+            require(table, key, f"organelles[{index}]")
         unknown = set(table) - set(schema)
         if unknown:
             raise ConfigError(f"Unknown organelle config key(s): {', '.join(sorted(unknown))}")
@@ -410,13 +412,7 @@ def load_reference_config(data: dict[str, Any]) -> ReferenceConfig:
 
 
 def load_st_comment_config(data: dict[str, Any]) -> StCommentConfig:
-    return StCommentConfig(
-        tagset_id=str(data.get("tagset_id", "Genome-Assembly-Data")),
-        assembly_method=str(data.get("assembly_method", "")),
-        assembly_name=str(data.get("assembly_name", "")),
-        genome_coverage=str(data.get("genome_coverage", "")),
-        sequencing_technology=str(data.get("sequencing_technology", "")),
-    )
+    return StCommentConfig(**data)
 
 
 def load_organelle_config(data: dict[str, Any]) -> OrganelleConfig:
@@ -431,218 +427,42 @@ def load_organelle_config(data: dict[str, Any]) -> OrganelleConfig:
 
 
 def load_pipeline_config(data: dict[str, Any]) -> PipelineConfig:
-    return PipelineConfig(
-        retain_utr_features=bool(data.get("retain_utr_features", False)),
-        omit_redundant_mrna=bool(data.get("omit_redundant_mrna", False)),
-        run_gapjust=bool(data.get("run_gapjust", True)),
-        gapjust_gap_len=int(data.get("gapjust_gap_len", 100)),
-        gapjust_min=int(data.get("gapjust_min", 80)),
-        gapjust_max=int(data.get("gapjust_max", 120)),
-        gap_assembly=str(data.get("gap_assembly", "unknown")),
-        infer_complete=bool(data.get("infer_complete", True)),
-        feature_with_gap=str(data.get("feature_with_gap", "misc_feature")),
-        min_assembly_gap=int(data.get("min_assembly_gap", 50)),
-        min_artificial_intron_size=int(data.get("min_artificial_intron_size", 10)),
-        coordinate_duplicate_policy=str(
-            data.get("coordinate_duplicate_policy", "longest_valid_cds")
-        ),
-        replace_product_patterns=listify(data.get("replace_product_patterns", [])),
-        replace_product_with=str(data.get("replace_product_with", "hypothetical protein")),
-        validate_with_parser=bool(data.get("validate_with_parser", True)),
-        validate_with_transchecker=bool(data.get("validate_with_transchecker", True)),
-        validate_in_parallel=bool(data.get("validate_in_parallel", True)),
-    )
+    return PipelineConfig(**{
+        **data, "replace_product_patterns": listify(data.get("replace_product_patterns")),
+    })
 
 
 def load_plots_config(data: dict[str, Any]) -> PlotsConfig:
-    return PlotsConfig(
-        coordinate_duplicate_limit=int(data.get("coordinate_duplicate_limit", 50)),
-    )
+    return PlotsConfig(**data)
 
 
 def load_tools_config(data: dict[str, Any]) -> ToolsConfig:
-    return ToolsConfig(
-        cache_dir=data.get("cache_dir"),
-        java=str(data.get("java", "java")),
-        gff3sort=data.get("gff3sort"),
-        java_heap=str(data.get("java_heap", "16G")),
-    )
+    return ToolsConfig(**data)
+
+
+def _float_settings(data: dict[str, Any], schema: dict[str, ExpectedType]) -> dict[str, Any]:
+    """Keep integer TOML literals in measurement fields normalized to floats."""
+    return {key: float(value) if schema[key] == (int, float) else value
+            for key, value in data.items()}
 
 
 def load_databases_config(data: dict[str, Any]) -> DatabasesConfig:
-    defaults = DatabasesConfig()
-    return DatabasesConfig(
-        root=str(data.get("root", defaults.root)),
-        lock_poll_seconds=float(
-            data.get("lock_poll_seconds", defaults.lock_poll_seconds)
-        ),
-        lock_timeout_seconds=float(
-            data.get("lock_timeout_seconds", defaults.lock_timeout_seconds)
-        ),
-        lock_heartbeat_seconds=float(
-            data.get("lock_heartbeat_seconds", defaults.lock_heartbeat_seconds)
-        ),
-        lock_stale_seconds=float(
-            data.get("lock_stale_seconds", defaults.lock_stale_seconds)
-        ),
-    )
+    return DatabasesConfig(**_float_settings(data, SECTION_TYPES["databases"]))
 
 
 def load_busco_config(data: dict[str, Any]) -> BuscoConfig:
-    return BuscoConfig(
-        command=str(data.get("command", "busco")),
-        run_cds=bool(data.get("run_cds", True)),
-        run_genome=bool(data.get("run_genome", False)),
-        mode=str(data.get("mode", "genome")),
-        cds_mode=str(data.get("cds_mode", "transcriptome")),
-        lineage_dataset=str(data.get("lineage_dataset", "")),
-        auto_lineage=bool(data.get("auto_lineage", True)),
-        auto_lineage_scope=str(data.get("auto_lineage_scope", "all")),
-        threads=int(data.get("threads", 1)),
-        download_path=str(data.get("download_path", "")),
-        offline=bool(data.get("offline", False)),
-        force=bool(data.get("force", False)),
-        opt_out_run_stats=bool(data.get("opt_out_run_stats", True)),
-    )
+    return BuscoConfig(**data)
 
 
 def load_functional_annotation_config(data: dict[str, Any]) -> FunctionalAnnotationConfig:
-    defaults = FunctionalAnnotationConfig()
-    taxonomy_data = data.get("taxonomy", {})
-    if not isinstance(taxonomy_data, dict):
-        taxonomy_data = {}
-    taxonomy_defaults = FunctionalAnnotationTaxonomyConfig()
-    consistency_data = data.get("consistency", {})
-    if not isinstance(consistency_data, dict):
-        consistency_data = {}
-    consistency_defaults = FunctionalAnnotationConsistencyConfig()
-    return FunctionalAnnotationConfig(
-        enabled=bool(data.get("enabled", defaults.enabled)),
-        diamond_command=str(data.get("diamond_command", defaults.diamond_command)),
-        hmmscan_command=str(data.get("hmmscan_command", defaults.hmmscan_command)),
-        hmmpress_command=str(data.get("hmmpress_command", defaults.hmmpress_command)),
-        rpsblast_command=str(data.get("rpsblast_command", defaults.rpsblast_command)),
-        rpsbproc_command=str(data.get("rpsbproc_command", defaults.rpsbproc_command)),
-        threads=int(data.get("threads", defaults.threads)),
-        sensitivity=str(data.get("sensitivity", defaults.sensitivity)),
-        evalue=float(data.get("evalue", defaults.evalue)),
-        max_target_seqs=int(data.get("max_target_seqs", defaults.max_target_seqs)),
-        min_bitscore=float(data.get("min_bitscore", defaults.min_bitscore)),
-        min_identity=float(data.get("min_identity", defaults.min_identity)),
-        min_query_coverage=float(data.get("min_query_coverage", defaults.min_query_coverage)),
-        min_subject_coverage=float(data.get("min_subject_coverage", defaults.min_subject_coverage)),
-        near_top_bitscore_ratio=float(
-            data.get("near_top_bitscore_ratio", defaults.near_top_bitscore_ratio)
-        ),
-        min_token_score=float(data.get("min_token_score", defaults.min_token_score)),
-        overwrite_existing=bool(data.get("overwrite_existing", defaults.overwrite_existing)),
-        swissprot_enabled=bool(data.get("swissprot_enabled", defaults.swissprot_enabled)),
-        swissprot_fasta=str(data.get("swissprot_fasta", defaults.swissprot_fasta)),
-        swissprot_url=str(data.get("swissprot_url", defaults.swissprot_url)),
-        swissprot_weight=float(data.get("swissprot_weight", defaults.swissprot_weight)),
-        uniref90_enabled=bool(data.get("uniref90_enabled", defaults.uniref90_enabled)),
-        uniref90_fasta=str(data.get("uniref90_fasta", defaults.uniref90_fasta)),
-        uniref90_url=str(data.get("uniref90_url", defaults.uniref90_url)),
-        uniref90_taxon_id=int(data.get("uniref90_taxon_id", defaults.uniref90_taxon_id)),
-        uniref90_weight=float(data.get("uniref90_weight", defaults.uniref90_weight)),
-        reference_proteins=str(data.get("reference_proteins", defaults.reference_proteins)),
-        reference_name=str(data.get("reference_name", defaults.reference_name)),
-        reference_weight=float(data.get("reference_weight", defaults.reference_weight)),
-        pfam_enabled=bool(data.get("pfam_enabled", defaults.pfam_enabled)),
-        pfam_hmm=str(data.get("pfam_hmm", defaults.pfam_hmm)),
-        pfam_url=str(data.get("pfam_url", defaults.pfam_url)),
-        pfam_max_i_evalue=float(data.get("pfam_max_i_evalue", defaults.pfam_max_i_evalue)),
-        pfam_min_domain_coverage=float(
-            data.get("pfam_min_domain_coverage", defaults.pfam_min_domain_coverage)
-        ),
-        cdd_enabled=bool(data.get("cdd_enabled", defaults.cdd_enabled)),
-        cdd_database=str(data.get("cdd_database", defaults.cdd_database)),
-        cdd_url=str(data.get("cdd_url", defaults.cdd_url)),
-        cdd_data_dir=str(data.get("cdd_data_dir", defaults.cdd_data_dir)),
-        cdd_data_url=str(data.get("cdd_data_url", defaults.cdd_data_url)),
-        cdd_evalue=float(data.get("cdd_evalue", defaults.cdd_evalue)),
-        taxonomy=FunctionalAnnotationTaxonomyConfig(
-            enabled=bool(taxonomy_data.get("enabled", taxonomy_defaults.enabled)),
-            target_taxon_id=int(
-                taxonomy_data.get(
-                    "target_taxon_id",
-                    taxonomy_defaults.target_taxon_id,
-                )
-            ),
-            resolve_scientific_name=bool(
-                taxonomy_data.get(
-                    "resolve_scientific_name",
-                    taxonomy_defaults.resolve_scientific_name,
-                )
-            ),
-            offline=bool(taxonomy_data.get("offline", taxonomy_defaults.offline)),
-            busco_crosscheck=bool(
-                taxonomy_data.get(
-                    "busco_crosscheck",
-                    taxonomy_defaults.busco_crosscheck,
-                )
-            ),
-            strict=bool(taxonomy_data.get("strict", taxonomy_defaults.strict)),
-            distant_specificity_identity=float(
-                taxonomy_data.get(
-                    "distant_specificity_identity",
-                    taxonomy_defaults.distant_specificity_identity,
-                )
-            ),
-        ),
-        consistency=FunctionalAnnotationConsistencyConfig(
-            enabled=bool(consistency_data.get("enabled", consistency_defaults.enabled)),
-            harmonize_safe_equivalents=bool(
-                consistency_data.get(
-                    "harmonize_safe_equivalents",
-                    consistency_defaults.harmonize_safe_equivalents,
-                )
-            ),
-            auto_resolve_conflicts=bool(
-                consistency_data.get(
-                    "auto_resolve_conflicts",
-                    consistency_defaults.auto_resolve_conflicts,
-                )
-            ),
-            near_identical_identity=float(
-                consistency_data.get(
-                    "near_identical_identity",
-                    consistency_defaults.near_identical_identity,
-                )
-            ),
-            near_identical_coverage=float(
-                consistency_data.get(
-                    "near_identical_coverage",
-                    consistency_defaults.near_identical_coverage,
-                )
-            ),
-            family_identity=float(
-                consistency_data.get("family_identity", consistency_defaults.family_identity)
-            ),
-            family_coverage=float(
-                consistency_data.get("family_coverage", consistency_defaults.family_coverage)
-            ),
-            broad_identity=float(
-                consistency_data.get("broad_identity", consistency_defaults.broad_identity)
-            ),
-            broad_coverage=float(
-                consistency_data.get("broad_coverage", consistency_defaults.broad_coverage)
-            ),
-            evalue=float(consistency_data.get("evalue", consistency_defaults.evalue)),
-            name_similarity_threshold=float(
-                consistency_data.get(
-                    "name_similarity_threshold",
-                    consistency_defaults.name_similarity_threshold,
-                )
-            ),
-            source_pair_min_pairs=int(
-                consistency_data.get(
-                    "source_pair_min_pairs",
-                    consistency_defaults.source_pair_min_pairs,
-                )
-            ),
-        ),
+    values = _float_settings(data, SECTION_TYPES["functional_annotation"])
+    values["taxonomy"] = FunctionalAnnotationTaxonomyConfig(
+        **_float_settings(values.get("taxonomy", {}), FUNCTIONAL_ANNOTATION_TAXONOMY_TYPES)
     )
+    values["consistency"] = FunctionalAnnotationConsistencyConfig(
+        **_float_settings(values.get("consistency", {}), FUNCTIONAL_ANNOTATION_CONSISTENCY_TYPES)
+    )
+    return FunctionalAnnotationConfig(**values)
 
 
 def read_config_data(config_path: Path) -> dict[str, Any]:

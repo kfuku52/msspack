@@ -15,7 +15,7 @@ from .config import MSSPackConfig
 from .config_models import OrganelleConfig
 from .pipeline_plot_models import EventCount
 from .pipeline_plot_render import write_event_counts_pdf, write_event_counts_svg
-from .utils import MSSPackError, expand_path, write_text
+from .utils import MSSPackError, expand_path, file_digest, write_text
 
 STATES = {
     "complete": ("Complete models", "#059669"),
@@ -75,12 +75,13 @@ def _load_external(
         return None
     path = expand_path(item.assessment_json, config.base_dir)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        contents = path.read_bytes()
+        data = json.loads(contents.decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise MSSPackError(f"Could not read organelle assessment: {path}") from exc
     _require(isinstance(data, dict) and type(data.get("schema_version")) is int and data["schema_version"] == 1, "unsupported schema")
     _require(data.get("name") == item.name and data.get("organelle") == item.organelle, "input identity differs")
-    expected = sorted(hashlib.sha256(expand_path(source, config.base_dir).read_bytes()).hexdigest()
+    expected = sorted(file_digest(expand_path(source, config.base_dir))
                       for source in (item.genbank, item.fasta, item.gff) if source)
     _require(data.get("input_sha256") == expected, "source annotation changed; regenerate external assessment")
     _require(data.get("sequence_sha256") == {r["input_id"]: r["sequence_sha256"] for r in records},
@@ -136,7 +137,7 @@ def _load_external(
     for note in data.get("limitations", []):
         _text(note, "limitation")
     _validate_swissprot(data.get("swissprot"), identities)
-    return {**data, "assessment_file": str(path), "assessment_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    return {**data, "assessment_file": str(path), "assessment_sha256": hashlib.sha256(contents).hexdigest()}
 
 
 def _status_chart(svg: Path, pdf: Path, title: str, message: str) -> None:

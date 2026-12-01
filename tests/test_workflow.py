@@ -33,6 +33,28 @@ class WorkflowTests(unittest.TestCase):
             manifest = json.loads(artifacts.pipeline.manifest_path.read_text())
             self.assertEqual(manifest["run"]["status"], "completed")
 
+    def test_shared_database_snapshots_belong_to_each_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            shared = base / "shared-db"
+            configs = [write_demo_dataset(base / name) / "config.toml" for name in ("a", "b")]
+            def run(config: Path) -> dict:
+                artifacts = run_all(config, database_dir=str(shared), run_busco=False, validate=False)
+                return json.loads(artifacts.pipeline.manifest_path.read_text())["databases"]
+            first = run(configs[0])
+            self.assertEqual(first["mode"], "shared")
+            self.assertTrue(first["resources"])
+            legacy = shared / "manifest.json"
+            self.assertFalse(legacy.exists())
+            shared.mkdir(exist_ok=True)
+            legacy.write_text("{}")
+            configs[1].write_text(configs[1].read_text() + '\n[busco]\nrun_cds=false\nrun_genome=false\n')
+            second = run(configs[1])
+            self.assertNotEqual(first["resources"], second["resources"])
+            self.assertEqual(json.loads(legacy.read_text())["resources"], second["resources"])
+            first_manifest = configs[0].parent / "build/MSSPackDemo/build-manifest.json"
+            self.assertEqual(json.loads(first_manifest.read_text())["databases"], first)
+
     def test_run_all_orders_full_workflow_and_preserves_databases_on_force(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -149,6 +171,10 @@ class WorkflowTests(unittest.TestCase):
                     protected_paths=(root / "project",),
                 )
 
+            with self.assertRaises(MSSPackError):
+                _invalidate_compute_cache(
+                    root / "project", protected_paths=(), protected_trees=(root,),
+                )
             self.assertTrue(cache_dir.is_dir())
 
     def test_force_compute_refuses_system_temporary_root(self) -> None:

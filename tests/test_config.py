@@ -1,9 +1,12 @@
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 from msspack.config import ConfigError, load_config
+from msspack.workflow import database_directory_override
 
 
 class ConfigTests(unittest.TestCase):
@@ -51,6 +54,29 @@ class ConfigTests(unittest.TestCase):
         with patch.dict("os.environ", {"MSSPACK_DB_DIR": str(shared_root)}):
             self.assertEqual(config.database_dir, shared_root)
             self.assertEqual(config.busco_database_dir, shared_root / "busco")
+
+    def test_concurrent_database_overrides_are_isolated(self) -> None:
+        config = load_config(self.config_path)
+        barrier = Barrier(2, timeout=10)
+
+        def database_for(directory: str) -> Path:
+            with database_directory_override(directory):
+                barrier.wait()
+                root = config.database_dir
+                barrier.wait()
+                return root
+
+        with patch.dict("os.environ", {"MSSPACK_DB_DIR": "shared"}), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(database_for, ["a", "b"])),
+                             [(self.base / name).resolve() for name in ("a", "b")])
+            self.assertEqual(config.database_dir, (self.base / "shared").resolve())
+
+    def test_default_output_accepts_nested_project_names(self) -> None:
+        self.config_path.write_text(self.original.replace(
+            'name = "Fixture"\noutput_dir = "build/Fixture"', 'name = "group/Fixture"'
+        ))
+        self.assertEqual(load_config(self.config_path).output_dir,
+                         (self.base / "build/group/Fixture").resolve())
 
     def test_load_config_preserves_explicit_settings(self) -> None:
         text = self.original.replace('locus_tag = "Fix"', 'locus_tag = "Test_123-demo.v1"')
@@ -114,6 +140,8 @@ distant_specificity_identity = 55.0
 
     def test_load_config_rejects_invalid_settings(self) -> None:
         cases = (
+            ('name = "Fixture"\noutput_dir = "build/Fixture"', 'name = "../other"', "project.name"),
+            ("", '\n[[organelles]]\nname = "pt"\nfasta = "pt.fa"\n', "organelle"),
             (
                 '[project]\nname = "Fixture"\noutput_dir = "build/Fixture"',
                 'project = "oops"',

@@ -62,25 +62,17 @@ def repair_attributes(attribute_string: str) -> tuple[str, bool, bool]:
     trailing_semicolons_removed = trimmed_attr != attribute_string
     parts = trimmed_attr.split(";")
     new_attributes: list[str] = []
-    current_key: str | None = None
-    current_value: list[str] = []
     semicolon_value_fixed = False
     for chunk in parts:
         if "=" in chunk:
-            if current_key is not None:
-                new_attributes.append(f"{current_key}={'.'.join(current_value)}")
-            key, value = chunk.split("=", 1)
-            current_key = key
-            current_value = [value]
-        else:
-            if current_key is None or not current_value:
-                raise MSSPackError(
-                    f"Cannot repair GFF3 attribute fragment without a preceding key: {chunk!r}"
-                )
-            current_value[-1] = current_value[-1] + "." + chunk
+            new_attributes.append(chunk)
+        elif new_attributes:
+            new_attributes[-1] += "." + chunk
             semicolon_value_fixed = True
-    if current_key is not None:
-        new_attributes.append(f"{current_key}={'.'.join(current_value)}")
+        else:
+            raise MSSPackError(
+                f"Cannot repair GFF3 attribute fragment without a preceding key: {chunk!r}"
+            )
     return ";".join(new_attributes), semicolon_value_fixed, trailing_semicolons_removed
 
 
@@ -270,15 +262,6 @@ def descendant_removals(
 
 def attribute(record: GFFRecord, key: str, default: str = "") -> str:
     return record.attributes.get(key, default)
-
-
-def iter_records_by_type(
-    records: Iterable[GFFRecord],
-    feature_type: str,
-) -> Iterator[GFFRecord]:
-    for record in records:
-        if record.type == feature_type:
-            yield record
 
 
 def _sort_same_start_block(entries: Sequence[_SortEntry]) -> list[str]:

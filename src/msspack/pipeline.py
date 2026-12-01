@@ -17,6 +17,14 @@ from .annotation_taxonomy import (
 )
 from .build_manifest import ManifestRecorder
 from .config import MSSPackConfig, load_config
+from .databases import (
+    CDD_DATA_FILES,
+    DatabaseStatus,
+    cdd_data_file,
+    cdd_index_files,
+    collect_database_status,
+    require_cdd_prefix,
+)
 from .ddbj_tools import describe_installation, list_installed
 from .execution import command_fingerprint, module_origin, path_list, run_if_needed
 from .functional_annotation import (
@@ -34,8 +42,8 @@ from .gff_cleanup import (
     fix_gff_semicolons_file,
     trim_gff_to_fasta_bounds,
 )
-from .organelles import prepare_organelles
-from .output_state import locked_output, publish_submission
+from .organelles import _prepare_organelle_submission
+from .output_state import locked_output, publication_state, publish_submission
 from .padding_tools import write_padding_log_for_gff
 from .pipeline_actions import (
     copy_input_fasta,
@@ -78,6 +86,7 @@ class PipelineOutputs:
     ann_path: Path
     fasta_path: Path
     manifest_path: Path
+    database_status: DatabaseStatus | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +133,7 @@ class PipelineContext:
         dependencies: object,
         action: Callable[[], object],
         settings: dict[str, object] | None = None,
+        commands: tuple[str, ...] = (),
     ) -> bool:
         output_paths = path_list(outputs)
         dependency_paths = path_list(dependencies)
@@ -135,15 +145,7 @@ class PipelineContext:
             cache_key={
                 "msspack_version": __version__, "step": name,
                 "settings": settings,
-                "commands": [command_fingerprint(command) for command in (
-                    self.config.tools.java,
-                    self.config.tools.gff3sort or "",
-                    self.config.functional_annotation.diamond_command,
-                    self.config.functional_annotation.hmmscan_command,
-                    self.config.functional_annotation.hmmpress_command,
-                    self.config.functional_annotation.rpsblast_command,
-                    self.config.functional_annotation.rpsbproc_command,
-                ) if command],
+                "commands": [command_fingerprint(command) for command in commands],
             },
         )
         self.manifest.record_stage(
@@ -223,7 +225,7 @@ def _build_outputs(config: MSSPackConfig, *, staged: bool = False) -> PipelineOu
 
 def _initialize_pipeline(
     config_file: str | Path, *, staged: bool = False,
-) -> tuple[MSSPackConfig, Path, PipelineOutputs, ModulePaths, PipelineContext]:
+) -> PipelineContext:
     config_path = Path(config_file).expanduser().resolve()
     config = load_config(config_file)
     outputs = _build_outputs(config, staged=staged)
@@ -235,28 +237,18 @@ def _initialize_pipeline(
         ann_path=outputs.ann_path,
         fasta_path=outputs.fasta_path,
     )
-    return (
-        config,
-        config_path,
-        outputs,
-        modules,
-        PipelineContext(
-            config=config,
-            config_path=config_path,
-            outputs=outputs,
-            modules=modules,
-            manifest=manifest,
-        ),
+    return PipelineContext(
+        config=config, config_path=config_path, outputs=outputs, modules=modules, manifest=manifest,
     )
 
 
 @locked_output
 def prepare_pipeline_for_busco(config_file: str | Path) -> PipelineOutputs:
     """Prepare normalized FASTA/GFF artifacts required by BUSCO without annotation."""
-    _config, _config_path, outputs, _modules, ctx = _initialize_pipeline(config_file, staged=True)
+    ctx = _initialize_pipeline(config_file, staged=True)
     prepared_inputs = _prepare_inputs(ctx)
     _prepare_gff(ctx, prepared_inputs)
-    return outputs
+    return ctx.outputs
 
 
 def _prepare_inputs(ctx: PipelineContext) -> PreparedInputs:
@@ -646,6 +638,7 @@ def _build_annotation_artifacts(
 
     if config.functional_annotation.enabled:
         annotation_config = config.functional_annotation
+        database_settings: dict[str, object] = {"database_root": str(config.database_dir)}
         protein_fasta = intermediate / "14a.functional-annotation.proteins.fasta"
         protein_metrics = logs / "14a.functional-annotation-extract-proteins.metrics.json"
         ctx.run_step(
@@ -680,6 +673,7 @@ def _build_annotation_artifacts(
         )
         ctx.run_step(
             name="14a2.functional-annotation-resolve-taxonomy",
+            settings=database_settings if annotation_config.taxonomy.enabled else None,
             outputs=[
                 taxonomy_context,
                 logs / "14a2.functional-annotation-taxonomy.log",
@@ -713,11 +707,11 @@ def _build_annotation_artifacts(
             ctx.modules.functional_annotation,
             ctx.modules.annotation_taxonomy,
         ]
-        if annotation_config.swissprot_fasta:
+        if annotation_config.swissprot_enabled and annotation_config.swissprot_fasta.strip():
             diamond_dependencies.append(
                 expand_path(annotation_config.swissprot_fasta, config.base_dir)
             )
-        if annotation_config.reference_proteins:
+        if annotation_config.reference_proteins.strip():
             diamond_dependencies.append(
                 expand_path(annotation_config.reference_proteins, config.base_dir)
             )
@@ -726,6 +720,8 @@ def _build_annotation_artifacts(
         )
         ctx.run_step(
             name="14b.functional-annotation-primary-search",
+            settings=database_settings if has_diamond_source else None,
+            commands=(annotation_config.diamond_command,) if has_diamond_source else (),
             outputs=[
                 diamond_hits,
                 diamond_metadata,
@@ -778,12 +774,14 @@ def _build_annotation_artifacts(
             ctx.modules.functional_annotation,
             ctx.modules.annotation_taxonomy,
         ]
-        if annotation_config.uniref90_fasta:
+        if annotation_config.uniref90_enabled and annotation_config.uniref90_fasta.strip():
             uniref90_dependencies.append(
                 expand_path(annotation_config.uniref90_fasta, config.base_dir)
             )
         ctx.run_step(
             name="14c.functional-annotation-uniref90-search",
+            settings=database_settings if annotation_config.uniref90_enabled else None,
+            commands=(annotation_config.diamond_command,) if annotation_config.uniref90_enabled else (),
             outputs=[
                 uniref90_hits,
                 uniref90_metadata,
@@ -838,10 +836,13 @@ def _build_annotation_artifacts(
             ctx.config_path,
             ctx.modules.functional_annotation,
         ]
-        if annotation_config.pfam_hmm:
+        if annotation_config.pfam_enabled and annotation_config.pfam_hmm.strip():
             pfam_dependencies.append(expand_path(annotation_config.pfam_hmm, config.base_dir))
         ctx.run_step(
             name="14d.functional-annotation-pfam-search",
+            settings=database_settings if annotation_config.pfam_enabled else None,
+            commands=(annotation_config.hmmscan_command, annotation_config.hmmpress_command)
+            if annotation_config.pfam_enabled else (),
             outputs=[
                 pfam_hits,
                 pfam_metadata,
@@ -890,19 +891,17 @@ def _build_annotation_artifacts(
             ctx.config_path,
             ctx.modules.functional_annotation,
         ]
-        if annotation_config.cdd_database:
-            configured_cdd = expand_path(annotation_config.cdd_database, config.base_dir)
-            cdd_dependencies.append(
-                configured_cdd / "Cdd.aux"
-                if configured_cdd.is_dir()
-                else Path(str(configured_cdd) + ".aux")
-            )
-        if annotation_config.cdd_data_dir:
-            cdd_dependencies.append(
-                expand_path(annotation_config.cdd_data_dir, config.base_dir) / "cddid.tbl"
-            )
+        if annotation_config.cdd_enabled and annotation_config.cdd_database.strip():
+            prefix = require_cdd_prefix(expand_path(annotation_config.cdd_database, config.base_dir))
+            cdd_dependencies.extend(cdd_index_files(prefix))
+        if annotation_config.cdd_enabled and annotation_config.cdd_data_dir.strip():
+            data_dir = expand_path(annotation_config.cdd_data_dir, config.base_dir)
+            cdd_dependencies.extend(cdd_data_file(data_dir, name) for name in CDD_DATA_FILES)
         ctx.run_step(
             name="14e.functional-annotation-cdd-search",
+            settings=database_settings if annotation_config.cdd_enabled else None,
+            commands=(annotation_config.rpsblast_command, annotation_config.rpsbproc_command)
+            if annotation_config.cdd_enabled else (),
             outputs=[
                 cdd_hits,
                 cdd_metadata,
@@ -1022,6 +1021,7 @@ def _build_annotation_artifacts(
             )
             ctx.run_step(
                 name="14g.functional-annotation-family-search",
+                commands=(annotation_config.diamond_command,),
                 outputs=[
                     family_similarity,
                     family_provenance,
@@ -1165,8 +1165,9 @@ def _build_annotation_artifacts(
 
 @locked_output
 def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineOutputs:
-    config, config_path, outputs, modules, ctx = _initialize_pipeline(config_file, staged=True)
-    manifest = ctx.manifest
+    ctx = _initialize_pipeline(config_file, staged=True)
+    config, outputs, manifest = ctx.config, ctx.outputs, ctx.manifest
+    manifest.nuclear_status = "running"
     try:
         prepared_inputs = _prepare_inputs(ctx)
         prepared_gff = _prepare_gff(ctx, prepared_inputs)
@@ -1181,10 +1182,10 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
             ],
             dependencies=[
                 annotation_artifacts.postprocessed_gff2mss,
-                config_path,
-                modules.pipeline,
-                modules.submission_render,
-                modules.pipeline_actions,
+                ctx.config_path,
+                ctx.modules.pipeline,
+                ctx.modules.submission_render,
+                ctx.modules.pipeline_actions,
             ],
             action=lambda: render_final_annotation_with_log(
                 header=render_header(config),
@@ -1267,6 +1268,7 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
             final_files.update((validation_artifacts.transchecker_result,
                                 validation_artifacts.aa_fasta, validation_artifacts.nuc_fasta))
         published = publish_submission(outputs.root, sorted(final_files))
+        manifest.nuclear_status = "published"
         work_final = outputs.final
         outputs.final = published
         outputs.ann_path = published / outputs.ann_path.name
@@ -1279,16 +1281,36 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
                 for key, value in validation_outputs.items()
             }
         if config.organelles:
-            organelles = prepare_organelles(config_file, validate=validate,
-                                            nuclear_annotation=outputs.ann_path)
+            manifest.organelle_status = "running"
+            manifest.write(outputs.manifest_path)
+            previous = publication_state(outputs.root / "organelles", "running")
+            try:
+                organelles = _prepare_organelle_submission(config, validate=validate,
+                                                          nuclear_annotation=outputs.ann_path)
+            except Exception as exc:
+                current = publication_state(outputs.root / "organelles", "failed")
+                if current["path"] is None:
+                    detail = "no organelle generation has been published"
+                elif current["generation"] == previous["generation"]:
+                    detail = f"previous organelle generation retained at {current['path']}"
+                else:
+                    detail = f"current organelle generation at {current['path']}"
+                raise MSSPackError(f"Nuclear submission published at {published.resolve()}; "
+                                   f"organelle preparation failed ({detail}): {exc}") from exc
+            manifest.organelle_status = "published"
             manifest.organelles = {
                 "annotation": str(organelles.ann_path), "fasta": str(organelles.fasta_path),
                 "summary": str(organelles.summary_path), "report": str(organelles.report_path),
             }
+        outputs.database_status = collect_database_status(config)
         manifest.mark_completed()
         return outputs
     except BaseException as exc:
+        if manifest.nuclear_status == "running":
+            manifest.nuclear_status = "failed"
+        if manifest.organelle_status == "running":
+            manifest.organelle_status = "failed"
         manifest.mark_failed(exc)
         raise
     finally:
-        manifest.write(outputs.manifest_path)
+        manifest.write(outputs.manifest_path, database_status=outputs.database_status)

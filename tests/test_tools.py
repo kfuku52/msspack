@@ -13,7 +13,6 @@ from msspack.ddbj_tools import (
     ToolInstallation,
     _download,
     _installation_tree_sha256,
-    _sha256_file,
     _unpack,
     describe_installation,
     install_component,
@@ -110,7 +109,7 @@ class ToolResolutionTests(unittest.TestCase):
                         "component": "parser",
                         "version": "6.80",
                         "archive_name": "Parser_V6.80.tar.gz",
-                        "executable_sha256": _sha256_file(executable),
+                        "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
                         "installation_tree_sha256": _installation_tree_sha256(root),
                     }
                 ),

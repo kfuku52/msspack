@@ -18,8 +18,12 @@ from .utils import MSSPackError, expand_path
 
 GFF_FEATURES = {
     "gene", "CDS", "mRNA", "tRNA", "rRNA", "ncRNA", "misc_RNA", "misc_feature",
-    "exon", "intron", "repeat_region", "regulatory", "pseudogene",
+    "exon", "intron", "repeat_region", "regulatory", "pseudogene", "source",
 }
+
+
+class GffParentId(str):
+    """Model identity derived from an explicit GFF Parent chain."""
 
 
 def _qualifiers(row: GFFRecord) -> dict[str, list[str]]:
@@ -49,19 +53,25 @@ def _attach_gff(records: list[SeqRecord], path: Path) -> None:
     for row in rows:
         if row.seqid not in lookup or not 1 <= row.start <= row.end <= len(lookup[row.seqid]):
             raise MSSPackError(f"Organelle GFF coordinate/sequence mismatch: {row.to_line()}")
-        if row.type == "source":
-            continue
         if row.type not in GFF_FEATURES:
             raise MSSPackError(f"Unsupported organelle GFF feature {row.type!r}; use annotated GenBank")
         identifier = row.attributes.get("ID", "")
         if identifier:
             previous = ids.get(identifier)
-            if previous and (previous.type != row.type or previous.seqid != row.seqid):
+            if previous and (
+                previous.type != row.type or previous.seqid != row.seqid
+                or child_ids(previous.attributes.get("Parent")) != child_ids(row.attributes.get("Parent"))
+            ):
                 raise MSSPackError(f"Ambiguous organelle GFF ID: {identifier}")
             ids[identifier] = row
     groups: dict[tuple[str, str, str], list[GFFRecord]] = defaultdict(list)
     for index, row in enumerate(rows):
         if row.type == "source":
+            record = lookup[row.seqid]
+            if row.start != 1 or row.end != len(record) or row.attributes.get("Parent"):
+                raise MSSPackError(f"Organelle GFF source must cover its complete record: {row.seqid}")
+            record.features.append(SeqFeature(SimpleLocation(0, len(record)), type="source",
+                                              qualifiers=_qualifiers(row)))
             continue
         parents = child_ids(row.attributes.get("Parent"))
         if len(parents) > 1:
@@ -69,6 +79,8 @@ def _attach_gff(records: list[SeqRecord], path: Path) -> None:
         for parent_key in parents:
             if parent_key not in ids:
                 raise MSSPackError(f"Missing organelle GFF parent: {parent_key}")
+            if ids[parent_key].seqid != row.seqid:
+                raise MSSPackError(f"Organelle GFF parent on another sequence: {parent_key}")
         key = row.attributes.get("ID", f"row{index}")
         if row.type == "CDS" and parents:
             # GFF3 CDS rows sharing a transcript form one ordered coding feature.
@@ -91,13 +103,17 @@ def _attach_gff(records: list[SeqRecord], path: Path) -> None:
         parent_id = child_ids(parts[0].attributes.get("Parent"))
         visited: set[str] = set()
         gene_id = key
+        gene_ancestor = None
         while parent_id:
             parent_key = parent_id[0]
             if parent_key in visited:
                 raise MSSPackError(f"Cycle in organelle GFF parents: {key}")
             visited.add(parent_key)
             parent = ids[parent_key]
-            gene_id = parent_key
+            if parent.type != "source":
+                gene_id = parent_key
+            if gene_ancestor is None and parent.type in {"gene", "pseudogene"}:
+                gene_ancestor = parent_key
             if "gene" not in qualifiers:
                 gene_name = parent.attributes.get("gene") or (
                     parent.attributes.get("Name") if parent.type in {"gene", "pseudogene"} else None
@@ -120,7 +136,10 @@ def _attach_gff(records: list[SeqRecord], path: Path) -> None:
         if feature_type == "pseudogene":
             feature_type = "gene"
             qualifiers.setdefault("pseudogene", ["unknown"])
-        feature = SeqFeature(location, type=feature_type, id=gene_id, qualifiers=qualifiers)
+        identity = key if feature_type == "gene" else gene_ancestor or gene_id
+        if parts[0].attributes.get("Parent"):
+            identity = GffParentId(identity)
+        feature = SeqFeature(location, type=feature_type, id=identity, qualifiers=qualifiers)
         lookup[seqid].features.append(feature)
 
 
@@ -142,11 +161,6 @@ def load_organelle_records(item: OrganelleConfig, base: Path) -> list[SeqRecord]
         sequence = str(record.seq)
         if not sequence or set(sequence.upper()) - set("ACGTRYSWKMBDHVN"):
             raise MSSPackError(f"Invalid/empty organelle DNA sequence: {identifier}")
-        for feature in record.features:
-            if feature.type == "source":
-                values = feature.qualifiers.get("organelle", [])
-                if values and values != [item.organelle]:
-                    raise MSSPackError(f"Organelle source conflicts with configuration: {identifier}")
     for name, metadata in (
         ("topology", item.topology), ("completeness", item.completeness),
         ("ff_definition", item.ff_definition),

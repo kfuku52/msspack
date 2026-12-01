@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import cache
 from pathlib import Path
 
-from .utils import MSSPackError, which, write_text
+from .utils import MSSPackError, file_digest, which, write_text
 
 NamedJob = tuple[str, Callable[[], object]]
 CACHE_SCHEMA_VERSION = 3
@@ -39,14 +39,6 @@ def path_list(*items: object) -> list[Path]:
     return paths
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _fingerprint(path: Path) -> dict[str, object] | None:
     if not path.exists():
         return None
@@ -65,7 +57,7 @@ def _fingerprint(path: Path) -> dict[str, object] | None:
         result: dict[str, object] = {
             "kind": "file",
             "size": stat.st_size,
-            "sha256": _sha256_file(resolved),
+            "sha256": file_digest(resolved),
         }
         _FILE_FINGERPRINT_CACHE[cache_identity] = result
         return result
@@ -77,7 +69,7 @@ def _fingerprint(path: Path) -> dict[str, object] | None:
                 {
                     "path": str(child.relative_to(resolved)),
                     "size": stat.st_size,
-                    "sha256": _sha256_file(child),
+                    "sha256": file_digest(child),
                 }
             )
         return {"kind": "directory", "entries": entries}
@@ -168,19 +160,15 @@ def is_up_to_date(
 
 def _write_cache_state(
     outputs: list[Path],
-    dependencies: list[Path],
+    dependency_fingerprints: dict[str, dict[str, object]],
     *,
     cache_key: object | None,
-    implementation: str | None = None,
+    implementation: str,
 ) -> None:
     output_fingerprints = _fingerprints(outputs)
-    dependency_fingerprints = _fingerprints(dependencies)
     if output_fingerprints is None:
         missing = [str(path) for path in outputs if not path.exists()]
         raise MSSPackError("Action did not create all declared outputs: " + ", ".join(missing))
-    if dependency_fingerprints is None:
-        missing = [str(path) for path in dependencies if not path.exists()]
-        raise MSSPackError("Action dependencies disappeared: " + ", ".join(missing))
     payload = {
         "schema_version": CACHE_SCHEMA_VERSION,
         "outputs": output_fingerprints,
@@ -202,9 +190,7 @@ def run_if_needed(
         raise MSSPackError("Cached actions must declare at least one output")
     if is_up_to_date(outputs, dependencies, cache_key=cache_key):
         return False
-    state_path = _cache_state_path(outputs) if outputs else None
-    if state_path is not None:
-        state_path.unlink(missing_ok=True)
+    _cache_state_path(outputs).unlink(missing_ok=True)
     dependency_fingerprints_before = _fingerprints(dependencies)
     if dependency_fingerprints_before is None:
         missing = [str(path) for path in dependencies if not path.exists()]
@@ -218,7 +204,7 @@ def run_if_needed(
     if dependency_fingerprints_before != dependency_fingerprints_after:
         raise MSSPackError("Action dependencies changed while the step was running; rerun the step")
     _write_cache_state(
-        outputs, dependencies, cache_key=cache_key, implementation=implementation_after,
+        outputs, dependency_fingerprints_before, cache_key=cache_key, implementation=implementation_after,
     )
     return True
 
