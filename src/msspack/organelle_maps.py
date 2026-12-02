@@ -167,11 +167,11 @@ def _drawing(
         anchors = [_point(cx, cy, radius + 20, turn)[1] for turn, _, _ in entries]
         positions = _label_positions(anchors, 55, height - 77)
         for (turn, strand, feature), y in zip(entries, positions, strict=True):
-            start = _point(cx, cy, radius + strand * 10, turn)
+            anchor = _point(cx, cy, radius + strand * 10, turn)
             elbow = _point(cx, cy, radius + 22, turn)
             end_x = cx + side * (radius + 69)
             # The outer part of each leader ends at its own label row.
-            drawing.add(PolyLine((*start, *elbow, end_x, y), strokeColor=_LEADER, strokeWidth=0.55))
+            drawing.add(PolyLine((*anchor, *elbow, end_x, y), strokeColor=_LEADER, strokeWidth=0.55))
             drawing.add(String(end_x + side * 4, y - 2.5, feature.label,
                                textAnchor="start" if side > 0 else "end", fontSize=_LABEL_SIZE,
                                fontName=pdf_italic_font() if feature.is_gene_symbol else "Helvetica",
@@ -182,7 +182,7 @@ def _drawing(
         for start, end, strand in feature.parts:
             track = radius - 63 if feature.kind == _REPEAT else radius + strand * 10
             drawing.add(_arc(cx, cy, track, start / length, end / length, _COLORS[feature.kind]))
-    x = 25
+    x = 25.0
     for kind, color in _COLORS.items():
         if kind in active:
             drawing.add(Rect(x, 21, 11, 8, fillColor=HexColor(color), strokeColor=None))

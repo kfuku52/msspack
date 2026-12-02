@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.23 - 2026-12-02
+
+- Make circular gene map coordinates compatible with the minimum supported
+  mypy version (1.19.1).
+
 ## 0.8.22 - 2026-12-02
 
 - Add circular gene maps to organelle and project reports. The maps show
