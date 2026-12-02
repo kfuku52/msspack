@@ -125,6 +125,7 @@ can be omitted. Under the configured output directory, `organelles/final/` conta
 | `ddbj-validation-summary.json` | Actual Parser/transChecker status |
 | `submission-review.tsv` | Advisory warnings, including tRNA gene/product mismatches |
 | `index.html`, `sequences.svg`, `sequences.pdf` | Self-contained review and sequence-length plot |
+| `organelle-<entry>-gene-map.svg` / `.pdf` | Circular gene map for each annotated circular entry |
 | `organelle-<name>-gene-flow.sankey.svg` / `.pdf`, `.tsv` | Supplied CDS/RNA features retained in MSS, one flow per organelle input |
 | `organelle-<name>-functions.svg` / `.pdf` | Externally supplied functional classes, counted per CDS feature |
 | `organelle-<name>-gene-content.svg` / `.pdf`, `.tsv` | Reference-gene model recovery, with complete/fragmented/not-detected/not-assessed states |
@@ -140,6 +141,15 @@ panels. Source-only inputs show an explicit annotation-missing message.
 `msspack plot` and `report` can render existing prepared organelle results without
 repeating conversion, validation or scientific analysis; changed inputs require
 organelle preparation again.
+
+Circular maps use the prepared MSS coordinates, with forward-strand features on
+the outer track and reverse-strand features on the inner track. Each map PDF is
+7.2 inches wide, with close margins and a height fitted to its labels and legend. CDS, RNA and
+annotated inverted repeats are distinguished by color. Scientific names and gene
+symbols appear in italics. Locus-tag labels and the legend use upright text. Compound locations show
+their parts individually, including at the coordinate origin. Reports label
+assembly completeness separately from the configured topology. Linear and
+source-only entries remain listed in the report without circular maps.
 
 ## External functional and gene-content assessments
 

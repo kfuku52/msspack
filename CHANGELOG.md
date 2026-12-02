@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.8.22 - 2026-12-02
+
+- Add circular gene maps to organelle and project reports. The maps show
+  annotated genes by strand and mark inverted repeats. Each map is available
+  as an SVG and a 7.2-inch-wide PDF.
+
 ## 0.8.21 - 2026-12-02
 
 - Scope BUSCO staging cleanup to the locked project and protect live or

@@ -14,6 +14,7 @@ from typing import Any, cast
 from .config import MSSPackConfig
 from .execution import run_if_needed
 from .organelle_assessment import write_organelle_assessment
+from .organelle_maps import OrganelleGeneMap, write_organelle_gene_maps
 from .pipeline_plot_models import SankeyLink, SankeyNode
 from .pipeline_plot_render import write_gene_flow_tsv, write_sankey_pdf, write_sankey_svg
 from .utils import MSSPackError, ensure_dir, expand_path, file_digest, write_text
@@ -114,6 +115,10 @@ def write_organelle_gene_flows(
                       cache_key=data, action=partial(_write_flow_charts, stages, nodes, links,
                                                     svg, pdf, tsv, title, subtitle))
         data["assessment"] = assessment
+        data["gene_maps"] = write_organelle_gene_maps(
+            group, audit or [], name=item.name, organism=config.sample.scientific_name,
+            destination=destination, dependencies=dependencies or [], force=force,
+        )
         flows.append(data)
     write_text(destination / "organelle-gene-flows.json", json.dumps(flows, indent=2) + "\n")
     return flows
@@ -146,6 +151,11 @@ def prepare_organelle_gene_flows(config: MSSPackConfig, *, force: bool = False) 
         assessment = dict(cast(dict[str, Any], flow["assessment"]))
         for key in ("functional_svg", "functional_pdf", "gene_content_svg", "gene_content_pdf", "gene_content_tsv", "swissprot_tsv"):
             assessment[key] = str(destination / assessment[key])
+        maps = cast(list[OrganelleGeneMap], flow["gene_maps"])
         result.append({**flow, **{key: str(destination / str(flow[key])) for key in ("svg", "pdf", "tsv")},
-                       "assessment": assessment})
+                       "assessment": assessment,
+                       "gene_maps": [
+                           {"title": item["title"], "svg": str(destination / item["svg"]),
+                            "pdf": str(destination / item["pdf"])} for item in maps
+                       ]})
     return result

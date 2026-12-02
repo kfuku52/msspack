@@ -85,6 +85,10 @@ completeness = { ctg1 = "complete" }
         flows = json.loads((result.final / "organelle-gene-flows.json").read_text())
         self.assertEqual(flows[0]["total"], 1)
         self.assertTrue((result.final / flows[0]["svg"]).is_file())
+        [gene_map] = flows[0]["gene_maps"]
+        self.assertIn("abc", (result.final / gene_map["svg"]).read_text())
+        self.assertTrue((result.final / gene_map["pdf"]).read_bytes().startswith(b"%PDF"))
+        self.assertIn("Circular gene maps", result.report_path.read_text())
 
     def test_same_sequence_names_in_different_organelles_are_namespaced(self) -> None:
         self.genbank()
@@ -103,6 +107,8 @@ genbank = "linear.gb"
         self.assertEqual(annotation.count("\tTOPOLOGY\t"), 1)
         self.assertIn("pt_ctg1\tsource\t", annotation)
         self.assertEqual(len(json.loads(result.summary_path.read_text())["records"]), 2)
+        self.assertTrue((result.final / "organelle-mt_ctg1-gene-map.svg").is_file())
+        self.assertFalse((result.final / "organelle-pt_ctg1-gene-map.svg").exists())
 
     def test_per_organelle_st_comment_definition_and_feature_omissions(self) -> None:
         mito = self.genbank(topology="linear")

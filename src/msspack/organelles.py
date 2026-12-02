@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import tempfile
+from base64 import b64encode
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -22,6 +23,7 @@ from .fasta import write_wrapped_sequence
 from .mss_converter.render import render_source_feature
 from .organelle_assessment import render_assessment_html
 from .organelle_inputs import GffParentId, feature_qualifiers, load_organelle_records
+from .organelle_maps import OrganelleGeneMap
 from .organelle_plots import write_organelle_gene_flows
 from .output_state import locked_output, publication_state, publish_submission
 from .submission_render import render_header, render_st_comment
@@ -342,13 +344,23 @@ def _write_report(
         + (work / str(flow["svg"])).read_text(encoding="utf-8")
         + render_assessment_html(cast(dict[str, Any], flow["assessment"]), work) + "</section>" for flow in flows
     )
+    maps_html = "".join(
+        f'<section><h3>{html.escape(item["title"])}</h3>'
+        f'<p><a href="{html.escape(item["svg"])}">SVG</a> | '
+        f'<a href="{html.escape(item["pdf"])}">PDF</a></p>'
+        f'<img src="data:image/svg+xml;base64,{b64encode((work / item["svg"]).read_bytes()).decode("ascii")}"'
+        f' alt="{html.escape(item["title"])}"></section>'
+        for flow in flows for item in cast(list[OrganelleGeneMap], flow.get("gene_maps", []))
+    )
+    if maps_html:
+        maps_html = "<h2>Circular gene maps</h2>" + maps_html
     write_text(work / "index.html", "<!doctype html><meta charset='utf-8'><title>Organelle MSS review</title>"
                "<style>body{font:16px system-ui;margin:32px;max-width:1200px}"
                "table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:8px}"
-               "svg{max-width:100%;height:auto}</style><h1>Organelle MSS candidate review</h1>"
+               "svg,img{max-width:100%;height:auto}</style><h1>Organelle MSS candidate review</h1>"
                "<p>MISC submission; nuclear analysis is separate. No external submission performed.</p>"
                + svg + "<table><tr>" + "".join(f"<th>{c}</th>" for c in columns) + "</tr>"
-               + rows + "</table>" + flow_html + "<h2>Official DDBJ validation</h2><table>"
+               + rows + "</table>" + maps_html + flow_html + "<h2>Official DDBJ validation</h2><table>"
                "<tr><th>Tool</th><th>Status</th><th>Errors</th><th>Warnings</th><th>Record counts</th></tr>"
                + checks_html + "</table><h2>Review notes</h2><ul>" + notes + "</ul>")
 

@@ -25,7 +25,10 @@ class ReportTests(unittest.TestCase):
         html = _render_pipeline_plots(Path("/tmp/report"), {"plots": {"pipeline": {
             "gene_flow_svg": "/tmp/plots/nuclear.svg", "event_counts_svg": "/tmp/plots/events.svg",
             "organelle_gene_flows": [
-                {"title": "Mitochondrion (mt)", "svg": "/tmp/plots/mt.svg"},
+                {"title": "Mitochondrion (mt)", "svg": "/tmp/plots/mt.svg", "gene_maps": [
+                    {"title": "Mitochondrion gene map", "svg": "/tmp/plots/mt-map.svg",
+                     "pdf": "/tmp/plots/mt-map.pdf"},
+                ]},
                 {"title": "Plastid (pt)", "svg": "/tmp/plots/pt.svg"},
             ],
         }}})
@@ -34,6 +37,8 @@ class ReportTests(unittest.TestCase):
         self.assertLess(html.index("Mitochondrion (mt)"), html.index("Plastid (pt)"))
         self.assertLess(html.index("Plastid (pt)"), html.index("Pipeline event counts"))
         self.assertIn("Each panel uses its own scale", html)
+        self.assertIn("Circular organelle gene maps", html)
+        self.assertIn('src="../plots/mt-map.svg"', html)
 
     def test_validation_section_uses_newest_available_summary(self) -> None:
         from msspack.report import _render_validation_section

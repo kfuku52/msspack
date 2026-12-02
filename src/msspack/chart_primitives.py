@@ -53,6 +53,14 @@ def pdf_embedded_text_width(text: str, *, size: float, bold: bool = False) -> fl
     return float(pdfmetrics.stringWidth(text, bold_font if bold else regular_font, size))
 
 
+@cache
+def pdf_italic_font() -> str:
+    name = "MSSPackVeraItalic"
+    path = Path(str(reportlab.__file__)).resolve().parent / "fonts" / "VeraIt.ttf"
+    pdfmetrics.registerFont(TTFont(name, path))
+    return name
+
+
 def pdf_helvetica_text_width(text: str, *, size: float, bold: bool = False) -> float:
     """Backward-compatible alias for the embedded PDF font width."""
     return pdf_embedded_text_width(text, size=size, bold=bold)

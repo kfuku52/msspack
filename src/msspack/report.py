@@ -441,6 +441,12 @@ def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
             pipeline.get("event_counts_tsv"),
         ),
     ]
+    maps = "".join(
+        _render_plot_block(report_root, item["title"], item["svg"], item["pdf"], None)
+        for flow in organelles for item in flow.get("gene_maps", [])
+    )
+    if maps:
+        blocks.append('<section><h3>Circular organelle gene maps</h3>' + maps + '</section>')
     coordinate_duplicates = pipeline.get("coordinate_duplicates")
     if isinstance(coordinate_duplicates, dict):
         blocks.append(
