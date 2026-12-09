@@ -125,6 +125,11 @@ BUSCO or verify the contents of a lineage dataset.
 
 ## Submission review
 
+With `pipeline.feature_with_gap = "misc_feature"`, the final annotation retains
+the joined coding fragments and a note when a gap-adjusted mRNA and a coding
+replacement identify the same transcript and locus. An independently annotated
+mRNA or a locus with multiple feature candidates is retained for review.
+
 The review lists the coordinates and locus tags of short CDS introns and
 same-strand introns shared by distinct loci. The historical
 `pipeline.min_artificial_intron_size` setting controls the short-intron reporting

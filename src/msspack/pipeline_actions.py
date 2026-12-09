@@ -28,7 +28,7 @@ from .step_logging import (
     write_step_metrics,
 )
 from .submission_render import render_final_annotation
-from .submission_review import omit_redundant_mrna
+from .submission_review import consolidate_gap_mrna, omit_redundant_mrna
 from .transcript_selection import select_one_mrna_per_gene
 from .utils import MSSPackError, atomic_text_writer, copy_or_decompress, link_or_copy, write_text
 
@@ -845,6 +845,7 @@ def render_final_annotation_with_log(
     log_path: Path,
     metrics_path: Path | None = None,
     omit_redundant_mrna_features: bool = False,
+    consolidate_gap_mrna_features: bool = False,
 ) -> None:
     started_at = datetime.now()
     body = body_path.read_text(encoding="utf-8")
@@ -853,6 +854,9 @@ def render_final_annotation_with_log(
     omitted = 0
     if omit_redundant_mrna_features:
         body, omitted = omit_redundant_mrna(body)
+    consolidated = 0
+    if consolidate_gap_mrna_features:
+        body, consolidated = consolidate_gap_mrna(body)
     final_text = render_final_annotation(header, body)
     write_text(output_path, final_text)
     header_rows = count_nonempty_lines(header)
@@ -872,6 +876,7 @@ def render_final_annotation_with_log(
             f"Body rows: {body_rows:,}",
             f"Normalized geo_loc_name rows: {normalized_rows:,}",
             f"Redundant mRNA features omitted: {omitted:,}",
+            f"Gap-affected mRNA features represented by misc_feature: {consolidated:,}",
         ],
     )
     if metrics_path is not None:
@@ -887,5 +892,6 @@ def render_final_annotation_with_log(
                 "body_rows": body_rows,
                 "normalized_geo_loc_name_rows": normalized_rows,
                 "omitted_redundant_mrna_features": omitted,
+                "consolidated_gap_mrna_features": consolidated,
             },
         )

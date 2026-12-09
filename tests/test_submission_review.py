@@ -3,7 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from msspack.submission_review import omit_redundant_mrna, write_submission_review
+from msspack.submission_review import (
+    consolidate_gap_mrna,
+    omit_redundant_mrna,
+    write_submission_review,
+)
 
 
 class SubmissionReviewTests(unittest.TestCase):
@@ -63,6 +67,29 @@ class SubmissionReviewTests(unittest.TestCase):
             },
         )
         self.assertIn("partial CDS", next(r["detail"] for r in rows if r["locus_tag"] == "Demo_4"))
+
+    def test_only_matching_gap_replacement_without_separate_rna_evidence_is_consolidated(self) -> None:
+        pair = (
+            "\tmRNA\tcomplement(join(1..40,60..120))\tlocus_tag\tA_1\n"
+            "\t\t\tnote\ttranscript_id:tx1\n"
+            "\t\t\tartificial_location\tlow-quality sequence region\n"
+            "\tmisc_feature\tcomplement(join(10..40,60..110))\tlocus_tag\tA_1\n"
+            "\t\t\tnote\ttranscript_id:tx1\n"
+        )
+        head = "ctg\tsource\t1..200\n"
+        result, count = consolidate_gap_mrna(head + pair)
+        self.assertEqual(count, 1)
+        self.assertNotIn("\tmRNA\t", result)
+        self.assertIn("\tmisc_feature\tcomplement(join(10..40,60..110))", result)
+        self.assertEqual(consolidate_gap_mrna(result), (result, 0))
+        for changed in (
+            pair.replace("\tnote\ttranscript_id:tx1\n", "\tnote\ttranscript_id:tx2\n", 1),
+            pair.replace("\t\t\tartificial_location", "\t\t\tnote\tRNA evidence\n\t\t\tartificial_location"),
+            pair.replace("10..40", "10..41"),
+            pair + "\tCDS\tcomplement(10..40)\tlocus_tag\tA_1\n",
+        ):
+            with self.subTest(ann=changed):
+                self.assertEqual(consolidate_gap_mrna(head + changed), (head + changed, 0))
 
     def test_short_and_shared_introns_report_loci_without_counting_trans_splicing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

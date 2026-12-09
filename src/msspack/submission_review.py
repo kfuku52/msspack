@@ -124,6 +124,59 @@ def omit_redundant_mrna(body: str) -> tuple[str, int]:
     return "".join(kept), omitted
 
 
+_GAP_CDS_NOTE = "Predicted coding region interrupted by ambiguous genomic sequence."
+
+
+def consolidate_gap_mrna(body: str) -> tuple[str, int]:
+    """Retain the coding-fragment misc_feature for an unambiguous gap replacement."""
+    if "\tartificial_location\tlow-quality sequence region" not in body:
+        return body, 0
+    output: list[str] = []
+    consolidated = 0
+    for _entry, blocks in _entries(body.splitlines(keepends=True)):
+        models: dict[str, list[_Block]] = defaultdict(list)
+        for block in blocks:
+            if block.feature in {"CDS", "mRNA", "misc_feature"} and (locus := block.value("locus_tag")):
+                models[locus].append(block)
+        omitted: set[int] = set()
+        for group in models.values():
+            if len(group) != 2:
+                continue
+            mrna, fragments = sorted(group, key=lambda item: item.feature)
+            if mrna.feature != "mRNA" or fragments.feature != "misc_feature":
+                continue
+            if mrna.qualifiers.get("artificial_location") != ["low-quality sequence region"]:
+                continue
+            if mrna.qualifiers.keys() - {"locus_tag", "note", "artificial_location"}:
+                continue
+            notes = mrna.qualifiers.get("note", [])
+            if (
+                len(notes) != 1 or not notes[0].startswith("transcript_id:")
+                or notes[0] not in fragments.qualifiers.get("note", [])
+                or _FEATURES_WITH_EXCEPTIONS.intersection(fragments.qualifiers)
+                or "artificial_location" in fragments.qualifiers
+            ):
+                continue
+            transcript, coding = _local_location(mrna.location), _local_location(fragments.location)
+            if transcript is None or coding is None or not all(
+                any(
+                    exon.strand == part.strand
+                    and int(exon.start) <= int(part.start) < int(part.end) <= int(exon.end)
+                    for exon in transcript.parts
+                )
+                for part in coding.parts
+            ):
+                continue
+            omitted.add(id(mrna))
+            if _GAP_CDS_NOTE not in fragments.qualifiers.get("note", []):
+                fragments.lines.append(f"\t\t\tnote\t{_GAP_CDS_NOTE}\n")
+        consolidated += len(omitted)
+        for block in blocks:
+            if id(block) not in omitted:
+                output.extend(block.lines)
+    return "".join(output), consolidated
+
+
 def _trna_mismatch(block: _Block) -> str:
     gene, product = block.value("gene"), block.value("product")
     amino_acids = trna_amino_acids(gene, product)

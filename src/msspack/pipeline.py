@@ -1194,6 +1194,7 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
                 log_path=outputs.logs / "17.render-final-annotation.log",
                 metrics_path=outputs.logs / "17.render-final-annotation.metrics.json",
                 omit_redundant_mrna_features=config.pipeline.omit_redundant_mrna,
+                consolidate_gap_mrna_features=config.pipeline.feature_with_gap == "misc_feature",
             ),
         )
 

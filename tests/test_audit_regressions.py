@@ -294,6 +294,8 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
         self.assertEqual([(r.start, r.end) for r in final_records if r.type == "CDS"], [(1, 15)])
         self.assertIn("\tmisc_feature\t", outputs.ann_path.read_text())
         self.assertIn("Fix_g1", outputs.ann_path.read_text())
+        self.assertNotIn("\tmRNA\t", outputs.ann_path.read_text())
+        self.assertIn("Predicted coding region interrupted by ambiguous genomic sequence.", outputs.ann_path.read_text())
         self.assertEqual(json.loads(outputs.manifest_path.read_text())["status"], "completed")
 
     def test_orphan_minus_padding_preserves_translation_and_completes_full_run(self) -> None:
