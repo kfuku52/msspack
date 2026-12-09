@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.25 - 2026-12-10
+
+- Consolidate linked, gap-disrupted coding models consistently during MSS
+  generation and submission review.
+
 ## 0.8.24 - 2026-12-09
 
 - Report short CDS introns and shared introns at distinct loci in the submission
