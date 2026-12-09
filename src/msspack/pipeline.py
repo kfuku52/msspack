@@ -1201,8 +1201,10 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
         ctx.run_step(
             name="18.review-submission",
             outputs=[review_path],
-            dependencies=[outputs.ann_path],
-            action=lambda: write_submission_review(outputs.ann_path, review_path),
+            dependencies=[outputs.ann_path, ctx.config_path],
+            action=lambda: write_submission_review(
+                outputs.ann_path, review_path, minimum_intron_size=config.pipeline.min_artificial_intron_size,
+            ),
         )
 
         validation_options = ValidationOptions.from_config(config)

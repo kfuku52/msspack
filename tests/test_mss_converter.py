@@ -584,10 +584,7 @@ class MssConverterTests(unittest.TestCase):
 
             text = output.read_text(encoding="utf-8")
             self.assertIn("\tCDS\tjoin(1..3,10,20..22)", text)
-            self.assertIn(
-                "\t\t\tartificial_location\tlow-quality sequence region",
-                text,
-            )
+            self.assertNotIn("artificial_location", text)
             self.assertEqual(summary.overall_counts["small_introns"], 1)
 
     def test_retains_mrna_without_cds(self) -> None:

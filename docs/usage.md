@@ -125,6 +125,13 @@ BUSCO or verify the contents of a lineage dataset.
 
 ## Submission review
 
+The review lists the coordinates and locus tags of short CDS introns and
+same-strand introns shared by distinct loci. The historical
+`pipeline.min_artificial_intron_size` setting controls the short-intron reporting
+threshold. A short intron alone does not justify `artificial_location`.
+Use the review and the available splice or assembly evidence to decide how to
+represent each flagged feature.
+
 `pack`, `run`, and `organelles` write `submission-review.tsv` beside the
 published ANN/FASTA files. The table reports missing WGS coverage, CDSs under
 93 coding bases (including the terminal codon, when present), one-base CDS

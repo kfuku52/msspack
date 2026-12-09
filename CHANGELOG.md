@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.24 - 2026-12-09
+
+- Report short CDS introns and shared introns at distinct loci in the submission
+  review. A short intron alone no longer sets `artificial_location`.
+
 ## 0.8.23 - 2026-12-02
 
 - Make circular gene map coordinates compatible with the minimum supported

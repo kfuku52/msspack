@@ -63,3 +63,25 @@ class SubmissionReviewTests(unittest.TestCase):
             },
         )
         self.assertIn("partial CDS", next(r["detail"] for r in rows if r["locus_tag"] == "Demo_4"))
+
+    def test_short_and_shared_introns_report_loci_without_counting_trans_splicing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ann = Path(directory) / "test.ann"
+            review = Path(directory) / "warnings.tsv"
+            ann.write_text(
+                "ctg\tsource\t1..1000\n"
+                "\tmRNA\tjoin(1..50,60..135)\tlocus_tag\tA_1\n"
+                "\tCDS\tjoin(15..50,60..135)\tlocus_tag\tA_1\n"
+                "\tmRNA\tjoin(20..50,60..150)\tlocus_tag\tA_2\n"
+                "\tCDS\tjoin(1..50,60..139)\tlocus_tag\tA_3\n"
+                "\t\t\ttrans_splicing\t\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(write_submission_review(ann, review), 2)
+            with review.open(newline="") as handle:
+                rows = list(csv.DictReader(handle, delimiter="\t"))
+            self.assertEqual(write_submission_review(ann, review, minimum_intron_size=9), 1)
+        self.assertEqual(
+            [(row["warning"], row["locus_tag"], row["location"]) for row in rows],
+            [("short_cds_intron", "A_1", "51..59"), ("shared_intron", "A_1,A_2", "51..59")],
+        )

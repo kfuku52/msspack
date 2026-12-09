@@ -138,16 +138,31 @@ def _location_label(start: int, end: int, strand: int | None) -> str:
 
 
 def _entry_warnings(
-    entry: str, blocks: list[_Block],
+    entry: str, blocks: list[_Block], minimum_intron_size: int,
 ) -> Iterator[tuple[str, str, str, str, str, str]]:
     exons: dict[tuple[int, int, int | None], set[str]] = defaultdict(set)
+    junctions: dict[tuple[int, int, int | None], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     for block in blocks:
         locus = block.value("locus_tag")
         if block.feature == "tRNA" and (detail := _trna_mismatch(block)):
             yield "trna_gene_product_mismatch", entry, "tRNA", locus, block.location, detail
-        if block.feature != "CDS":
+        if block.feature not in {"CDS", "mRNA"}:
             continue
         location = _local_location(block.location)
+        if location is not None and locus and not {"trans_splicing", "circular_RNA"}.intersection(block.qualifiers):
+            parts = sorted(location.parts, key=lambda part: part.start)
+            for left, right in zip(parts, parts[1:], strict=False):
+                start, end = int(left.end), int(right.start)
+                if end <= start or left.strand != right.strand:
+                    continue
+                if type(left.end) is not ExactPosition or type(right.start) is not ExactPosition:
+                    continue
+                junctions[start, end, left.strand][locus].add(block.feature)
+                if block.feature == "CDS" and end - start < minimum_intron_size:
+                    yield ("short_cds_intron", entry, "CDS", locus, _location_label(start, end, left.strand),
+                           f"{end - start} bp; verify the splice or review the predicted CDS")
+        if block.feature != "CDS":
+            continue
         if location is None:
             yield ("unreviewed_cds_location", entry, "CDS", locus, block.location,
                    "Review the CDS location with the DDBJ validators")
@@ -183,7 +198,15 @@ def _entry_warnings(
                    _location_label(start, end, strand), "Exact same-strand segment at distinct loci")
 
 
-def write_submission_review(annotation_path: Path, output_path: Path) -> int:
+    for (start, end, strand), loci in junctions.items():
+        if len(loci) > 1:
+            features = ",".join(sorted(set().union(*loci.values())))
+            detail = "; ".join(f"{locus} ({'/'.join(sorted(types))})" for locus, types in sorted(loci.items()))
+            yield ("shared_intron", entry, features, ",".join(sorted(loci)),
+                   _location_label(start, end, strand), detail)
+
+
+def write_submission_review(annotation_path: Path, output_path: Path, *, minimum_intron_size: int = 10) -> int:
     """Write an advisory TSV from an MSS annotation; return the warning count."""
     if annotation_path.resolve() == output_path.resolve():
         raise MSSPackError("The review output must differ from the annotation input")
@@ -208,7 +231,7 @@ def write_submission_review(annotation_path: Path, output_path: Path) -> int:
             entry_count += 1
             if is_wgs and not (common_coverage or coverage):
                 missing_coverage.append(entry)
-            for row in _entry_warnings(entry, blocks):
+            for row in _entry_warnings(entry, blocks, minimum_intron_size):
                 writer.writerow(row)
                 warnings += 1
         if missing_coverage and len(missing_coverage) == entry_count:

@@ -32,7 +32,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gel", default="known", choices=["known", "unknown"])
     parser.add_argument("--fwg", default="asis", choices=["asis", "misc_feature"])
     parser.add_argument("--retain-utr-features", action="store_true")
-    parser.add_argument("--mis", default=0, type=int)
+    parser.add_argument("--mis", default=0, type=int, help="Count CDS introns shorter than this many bases")
     return parser
 
 

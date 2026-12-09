@@ -74,6 +74,7 @@ infer_complete = true
 validate_in_parallel = true
 feature_with_gap = "misc_feature"
 min_assembly_gap = 50
+# Historical key: introns shorter than this value are listed for review.
 min_artificial_intron_size = 10
 # Resolve exact-coordinate gene collisions using translated CDS validity, completeness,
 # CDS length, then intron count. Alternatives: "first" and "keep_all".

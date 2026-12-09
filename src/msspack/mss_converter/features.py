@@ -318,8 +318,8 @@ def _apply_cds_gap_policy(
     has_gap: bool,
     feature_with_gap: str,
     event_counts: Counter[str],
-    artificial_location: bool = False,
 ) -> str:
+    artificial_location = False
     if has_gap:
         if feature_with_gap == "asis":
             event_counts["gap_artificial_location"] += 1
@@ -359,7 +359,6 @@ def build_mrna_text(
     reverse_incomplete_5 = False
     incomplete_3 = False
     reverse_incomplete_3 = False
-    artificial_location_flag = False
     codon_start = 1
     strand_prefix = ""
     strand_suffix = ""
@@ -457,11 +456,10 @@ def build_mrna_text(
     )
     if intron_sizes and min(intron_sizes) < minimum_intron_size_cutoff:
         event_counts["small_introns"] += 1
-        artificial_location_flag = True
 
     out = _apply_cds_gap_policy(
         out, has_gap=out_gap_flag, feature_with_gap=feature_with_gap,
-        event_counts=event_counts, artificial_location=artificial_location_flag,
+        event_counts=event_counts,
     )
     if protein_lookup:
         protein_id = protein_lookup.get(transcript_id)
