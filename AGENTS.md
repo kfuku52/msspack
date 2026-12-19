@@ -51,16 +51,14 @@ Use the matching skill in `.agents/skills/` for the work in scope.
 
 ## Git workflow
 
-- Work directly on `main` by default.
-- Do not create or switch to a feature branch unless the user explicitly asks for one.
-- When the user asks to commit or push changes, commit and push them directly to `main`.
-- After an explicitly requested branch is merged, delete it from both the local repository
-  and the remote.
+Use `main` unless the user explicitly requests a different branch. Deliver
+requested commits or pushes to the intended branch. Delete a merged branch only
+when authorized, checking local and remote state first.
 
 ## Start here
 
-- Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks by change, and delivery
-  checks. Read the relevant README workflow/configuration section for user behavior.
+- Use [CONTRIBUTING.md](CONTRIBUTING.md) for setup, check selection and delivery.
+  The README documents user-facing workflows and configuration.
 - Enter through `src/msspack/cli.py` (commands), `workflow.py` (`run`), and
   `pipeline.py` / `pipeline_actions.py` (stage graph/actions). Config definitions,
   loading, and validation live in `config_models.py`, `config_loading.py`, and
@@ -87,10 +85,9 @@ Use the matching skill in `.agents/skills/` for the work in scope.
   Copy fixtures/demo data to temporary directories for manual runs. The broad
   cleanup script also removes BUSCO downloads; it is not a prerequisite for tests.
 
-## Finish
+## Acceptance
 
-Run the applicable checks in CONTRIBUTING; before push run its delivery checks
-and follow RELEASE for version/changelog policy. Report changes, commands and
-Python version, passed/failed/skipped checks, and unmet external-data/tool needs.
-Distinguish local checks from CI and real DDBJ validation. Do not claim skipped
-external tests passed.
+Use CONTRIBUTING's affected checks and its delivery checks before push. Follow
+RELEASE for version and changelog policy. Include the Python version and
+distinguish fixture results, CI and real DDBJ validation. Identify any missing
+external data or tools.
