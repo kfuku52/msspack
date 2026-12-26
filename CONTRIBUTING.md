@@ -166,8 +166,14 @@ For repeatable offline sequence workloads and recorded comparisons, see
 `python scripts/benchmark_sequence_hotspots.py --help`.
 Additional assembly-memory, transcript, annotation, and cached-workflow workloads
 are available through `python scripts/benchmark_followup.py --help`.
-Benchmark cleanup flags remove configured analysis outputs; never use them on
-valuable results. `python scripts/clean_artifacts.py --dry-run` previews repository
+Use a disposable output directory and leave the config unchanged across repeats.
+`--clean-first` clears it once and `--clean-between-runs` clears it before every
+run, including the first. Both preserve the output lock and stop on a busy writer.
+Keep `--json-out` separate from the config, inputs, databases, tool caches and
+output tree. Reruns atomically replace an ordinary summary file. Avoid symlinks
+in either path, including parents. Standard macOS aliases such as `/tmp` work.
+
+`python scripts/clean_artifacts.py --dry-run` previews repository
 cleanup, including BUSCO downloads. Each listed directory includes its contents.
 Matching symlinks are unlinked without following them. Cleanup preserves
 `.venv`, `venv`, and directories containing `pyvenv.cfg`, even under `build/`.

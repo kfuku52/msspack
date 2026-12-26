@@ -1,4 +1,6 @@
 import io
+import json
+import os
 import runpy
 import shutil
 import stat
@@ -8,7 +10,9 @@ import unittest
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from msspack.utils import MSSPackError, try_file_lock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -226,50 +230,185 @@ class CleanupTests(unittest.TestCase):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def setUp(self) -> None:
+        script = runpy.run_path(str(SCRIPTS / "benchmark_pack.py"))
+        self.main = script["main"]
+        self.remove = script["remove_output_dir"]
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fixture = Path(__file__).parent / "fixtures/minimal_pack"
+        for name in ("config.toml", "input.fa", "input.gff3"):
+            shutil.copy(fixture / name, self.base)
+        self.config = self.base / "config.toml"
+        self.output = self.base / "build/Fixture"
+        self.enterContext(patch.dict(os.environ, MSSPACK_DB_DIR=""))
+        self.args = ["--config", str(self.config), "--no-validate", "--repeats", "2"]
+
+    def test_json_rejects_protected_paths_before_cleanup_or_pack(self) -> None:
+        self.config.write_text(self.config.read_text() + """
+cache_dir = "tools"
+[busco]
+download_path = "downloads"
+[functional_annotation]
+reference_proteins = "reference.faa"
+cdd_database = "cdd"
+[[organelles]]
+name = "mito"
+organelle = "mitochondrion"
+genbank = "mito.gb"
+assessment_json = "assessment.json"
+""")
+        self.output.mkdir(parents=True)
+        marker = self.output / "keep"
+        marker.write_text("original")
+        for directory in ("cdd", "msspack_db", "tools", "downloads"):
+            (self.base / directory).mkdir()
+        (self.base / "source.faa").touch()
+        (self.base / "reference.faa").symlink_to(self.base / "source.faa")
+        (self.base / "link").symlink_to(self.base / "input.fa")
+        (self.base / "dangling").symlink_to(self.base / "missing")
+        (self.base / "alias").symlink_to(self.base, target_is_directory=True)
+        (self.base / "hardlink").hardlink_to(self.base / "input.gff3")
+        pipeline = Mock()
+        for name in (
+            "config.toml", "input.fa", "input.gff3", "reference.faa", "source.faa", "cdd/db",
+            "mito.gb", "assessment.json", "msspack_db/db", "tools/file", "downloads/db",
+            "build/Fixture/build-manifest.json", "build/Fixture/.msspack-output.lock",
+            "build/Fixture/final/result", "link", "dangling", "alias/result", "hardlink",
+            "missing/../alias/result", "input.fa/result", "build",
+        ):
+            path = self.base / name
+            with self.subTest(name=name), patch.dict(self.main.__globals__, run_pipeline=pipeline):
+                before = path.read_bytes() if path.is_file() else None
+                with self.assertRaisesRegex(ValueError, "--json-out"):
+                    self.main([*self.args, "--clean-first", "--json-out", str(path)])
+                pipeline.assert_not_called()
+                self.assertEqual(marker.read_text(), "original")
+                self.assertEqual(path.read_bytes() if path.is_file() else None, before)
+        self.assertFalse((self.base / "missing").exists())
+
+    def test_json_rejects_future_output_and_case_aliases_before_pack(self) -> None:
+        paths = [self.output.parent, self.output / "build-manifest.json"]
+        if (self.base / "INPUT.fa").exists():
+            paths.extend([self.base / "INPUT.fa", self.base / "BUILD/fixture/build-manifest.json"])
+        pipeline = Mock()
+        with patch.dict(self.main.__globals__, run_pipeline=pipeline):
+            for path in paths:
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "--json-out"):
+                    self.main([*self.args, "--json-out", str(path)])
+            pipeline.assert_not_called()
+        self.assertFalse(self.output.parent.exists())
+
+    def test_json_rechecks_destination_after_pack(self) -> None:
+        summary = self.base / "result.json"
+        original = self.config.read_bytes()
+
+        def redirect(*args, **kwargs) -> None:
+            if not summary.is_symlink():
+                summary.symlink_to(self.config)
+
+        with patch.dict(self.main.__globals__, run_pipeline=redirect), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "--json-out"):
+                self.main([*self.args, "--json-out", str(summary)])
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertTrue(summary.is_symlink())
+
+    def test_json_replace_failure_preserves_previous_summary(self) -> None:
+        summary = self.base / "result.json"
+        summary.write_text("{}")
+        with (
+            patch.dict(self.main.__globals__, run_pipeline=Mock()),
+            patch("msspack.utils.os.replace", side_effect=OSError("replace failed")),
+            redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(OSError, "replace failed"),
+        ):
+            self.main([*self.args, "--json-out", str(summary)])
+        self.assertEqual(summary.read_text(), "{}")
+        self.assertEqual(list(self.base.glob(".result.json.*.tmp")), [])
+
+    def test_cleanup_rejects_redirected_parent_and_lock(self) -> None:
+        target = self.base / "data"
+        (target / "Fixture").mkdir(parents=True)
+        marker = target / "Fixture/keep"
+        marker.touch()
+        self.output.parent.symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.remove(self.config)
+        self.assertTrue(marker.exists())
+        self.output.parent.unlink()
+        self.output.mkdir(parents=True)
+        (self.output / ".msspack-output.lock").symlink_to(marker)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.remove(self.config)
+        self.assertTrue(marker.exists())
+
+    def test_cleanup_respects_writer_and_preserves_lock_across_repeats(self) -> None:
+        self.output.mkdir(parents=True)
+        marker = self.output / "old"
+        marker.touch()
+        lock = self.output / ".msspack-output.lock"
+        with try_file_lock(lock) as acquired:
+            self.assertTrue(acquired)
+            original = lock.stat()
+            with self.assertRaisesRegex(MSSPackError, "Another operation"):
+                self.main([*self.args, "--clean-first"])
+            self.assertTrue(marker.exists())
+            self.assertEqual(lock.stat().st_ino, original.st_ino)
+
+        summary = self.base / "result.json"
+        summary.write_text("{}")
+        for flag in ("--clean-first", "--clean-between-runs"):
+            with self.subTest(flag=flag), redirect_stdout(io.StringIO()):
+                self.assertEqual(self.main([*self.args, flag, "--json-out", str(summary)]), 0)
+                self.assertFalse(marker.exists())
+                self.assertEqual(lock.stat().st_ino, original.st_ino)
+                result = json.loads(summary.read_text())
+                self.assertEqual(result["config"], str(self.config.resolve()))
+                self.assertEqual(len(result["runs_seconds"]), 2)
+                self.assertEqual(result["clean_first"], flag == "--clean-first")
+                self.assertEqual(result["clean_between_runs"], flag == "--clean-between-runs")
+                manifest = json.loads((self.output / "build-manifest.json").read_text())
+                self.assertEqual(manifest["status"], "completed")
+                self.assertEqual(manifest["stage_summary"]["ran"] == 0, flag == "--clean-first")
+
+    def test_config_edit_cannot_redirect_cleanup_between_runs(self) -> None:
+        other = self.base / "other"
+        other.mkdir()
+        marker = other / "keep"
+        marker.touch()
+        new_config = self.config.read_text().replace("build/Fixture", "other")
+        pipeline = Mock(side_effect=lambda *a, **kw: self.config.write_text(new_config))
+        with patch.dict(self.main.__globals__, run_pipeline=pipeline), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(MSSPackError, "config.*changed"):
+                self.main([*self.args, "--clean-between-runs"])
+        pipeline.assert_called_once()
+        self.assertEqual(list(other.iterdir()), [marker])
+
     def test_benchmark_refuses_to_remove_config_directory(self) -> None:
-        namespace = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "benchmark_pack.py"))
-        remove_output_dir = namespace["remove_output_dir"]
-        fixture = Path(__file__).parent / "fixtures" / "minimal_pack"
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            base = Path(tmp_dir)
-            config_path = base / "config.toml"
-            config_path.write_text(
-                (fixture / "config.toml")
-                .read_text(encoding="utf-8")
-                .replace('output_dir = "build/Fixture"', 'output_dir = "."'),
-                encoding="utf-8",
-            )
-
-            with self.assertRaisesRegex(ValueError, "protected"):
-                remove_output_dir(config_path)
-
-            self.assertTrue(config_path.exists())
+        self.config.write_text(self.config.read_text().replace("build/Fixture", "."))
+        with self.assertRaisesRegex(ValueError, "protected"):
+            self.remove(self.config)
+        self.assertTrue(self.config.exists())
 
     def test_benchmark_preserves_symlink_target_and_configured_resources(self) -> None:
-        script = Path(__file__).parents[1] / "scripts" / "benchmark_pack.py"
-        remove_output_dir = runpy.run_path(str(script))["remove_output_dir"]
-        fixture = Path(__file__).parent / "fixtures/minimal_pack/config.toml"
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            data = base / "data"
-            data.mkdir()
-            sentinel = data / "reference.faa"
-            sentinel.touch()
-            (data / "volumes").mkdir()
-            (base / "alias").symlink_to(data, target_is_directory=True)
-            config = base / "config.toml"
-            for output, extra in [
-                ("alias", ""),
-                ("data", '[databases]\nroot = "data"'),
-                ("data", '[functional_annotation]\nreference_proteins = "data/reference.faa"'),
-                ("data/volumes", '[functional_annotation]\ncdd_database = "data"'),
-            ]:
-                with self.subTest(output=output, extra=extra):
-                    config.write_text(fixture.read_text().replace("build/Fixture", output) + "\n" + extra)
-                    with self.assertRaises(ValueError):
-                        remove_output_dir(config)
-                    self.assertTrue(sentinel.is_file())
-                    self.assertTrue((data / "volumes").is_dir())
+        data = self.base / "data"
+        data.mkdir()
+        sentinel = data / "reference.faa"
+        sentinel.touch()
+        (data / "volumes").mkdir()
+        (self.base / "alias").symlink_to(data, target_is_directory=True)
+        original = self.config.read_text()
+        for output, extra in [
+            ("alias", ""),
+            ("data", '[databases]\nroot = "data"'),
+            ("data", '[functional_annotation]\nreference_proteins = "data/reference.faa"'),
+            ("data/volumes", '[functional_annotation]\ncdd_database = "data"'),
+        ]:
+            with self.subTest(output=output, extra=extra):
+                self.config.write_text(original.replace("build/Fixture", output) + "\n" + extra)
+                with self.assertRaises(ValueError):
+                    self.remove(self.config)
+                self.assertTrue(sentinel.is_file())
+                self.assertTrue((data / "volumes").is_dir())
 
 
 if __name__ == "__main__":
