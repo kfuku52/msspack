@@ -20,6 +20,43 @@ from msspack.workflow import RunArtifacts
 
 
 class CliTests(unittest.TestCase):
+    def _help(self, *command: str) -> str:
+        stdout = io.StringIO()
+        with (
+            patch.dict(os.environ, COLUMNS="80", NO_COLOR="1"),
+            contextlib.redirect_stdout(stdout),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            main([*command, "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        return stdout.getvalue()
+
+    def test_root_help_lists_commands_without_a_long_usage_line(self) -> None:
+        help_text = self._help()
+        self.assertLessEqual(max(map(len, help_text.splitlines())), 80)
+        self.assertNotIn("{init,demo,", help_text)
+        for term in ("FASTA", "GFF3", "DDBJ MSS", "review-submission", "prepare-update"):
+            self.assertIn(term, help_text)
+
+    def test_root_and_demo_help_show_the_offline_workflow(self) -> None:
+        for command in ((), ("demo",)):
+            with self.subTest(command=command):
+                help_text = self._help(*command)
+                self.assertIn("msspack demo --output msspack-demo", help_text)
+                self.assertIn(
+                    "msspack run --config msspack-demo/config.toml --no-busco --no-validate",
+                    help_text,
+                )
+                self.assertIn("skips BUSCO and official DDBJ validation", help_text)
+                self.assertIn("never submit", help_text.lower())
+
+    def test_prepare_update_help_explains_mapping_output_and_retention(self) -> None:
+        help_text = " ".join(self._help("prepare-update").split())
+        self.assertIn("entry<TAB>accession<TAB>submitter_seqid", help_text)
+        self.assertIn("must not already exist", help_text)
+        self.assertIn("keep UTR features", help_text)
+        self.assertIn("same strand", help_text)
+
     def test_lightweight_commands_avoid_pipeline_imports(self) -> None:
         # Start fresh for each command because the test suite imports the workflow itself.
         probe = """

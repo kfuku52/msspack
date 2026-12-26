@@ -8,6 +8,16 @@ from . import __version__
 from .internal_cli import add_internal_parser, handle_internal
 from .utils import MSSPackError, atomic_text_writer, replaceable_file_exists
 
+_OFFLINE_DEMO = """\
+Offline demo (run in a fresh directory)
+  msspack demo --output msspack-demo &&
+  msspack run --config msspack-demo/config.toml --no-busco --no-validate
+
+Open msspack-demo/build/MSSPackDemo/report/index.html for results.
+This example skips BUSCO and official DDBJ validation.
+Never submit the fictional demo data or results.
+"""
+
 
 def _example_config_text() -> str:
     import importlib.resources
@@ -20,11 +30,19 @@ def _example_config_text() -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="msspack")
+    parser = argparse.ArgumentParser(
+        prog="msspack",
+        description="Build DDBJ MSS submission files from genome FASTA and GFF3 annotations.",
+        epilog=_OFFLINE_DEMO,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, title="commands", metavar="COMMAND",
+        help="use 'msspack COMMAND --help' for details",
+    )
 
-    init_parser = subparsers.add_parser("init", help="write a starter config")
+    init_parser = subparsers.add_parser("init", help="write a starter TOML config")
     init_parser.add_argument("output", help="path to the new TOML config")
     init_parser.add_argument(
         "--force",
@@ -34,7 +52,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     demo_parser = subparsers.add_parser(
         "demo",
-        help="write the bundled not-for-submission demonstration dataset",
+        help="copy the bundled offline demo",
+        description=(
+            "Copy the bundled inputs and configs without running the workflow.\n"
+            "The optional config.functional.toml requires DIAMOND."
+        ),
+        epilog=_OFFLINE_DEMO,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     demo_parser.add_argument(
         "--output",
@@ -44,7 +68,7 @@ def _build_parser() -> argparse.ArgumentParser:
     demo_parser.add_argument(
         "--force",
         action="store_true",
-        help="overwrite bundled demo files already present in the destination",
+        help="overwrite files with the same names as the demo files",
     )
 
     doctor_parser = subparsers.add_parser("doctor", help="check runtime dependencies")
@@ -64,27 +88,30 @@ def _build_parser() -> argparse.ArgumentParser:
         "--reinstall", action="store_true",
         help="download again and replace each installation after verification",
     )
-    tools_install.add_argument("--cache-dir")
+    cache_dir_help = "override the platform cache directory for DDBJ tools (ignores project config)"
+    tools_install.add_argument("--cache-dir", help=cache_dir_help)
 
     tools_list = tools_subparsers.add_parser("list", help="show installed DDBJ tools")
-    tools_list.add_argument("--cache-dir")
+    tools_list.add_argument("--cache-dir", help=cache_dir_help)
 
+    no_validate_help = "skip DDBJ validation (Parser/transChecker)"
     pack_parser = subparsers.add_parser("pack", help="build MSS submission files")
     pack_parser.add_argument("--config", required=True, help="config TOML")
-    pack_parser.add_argument("--no-validate", action="store_true")
+    pack_parser.add_argument("--no-validate", action="store_true", help=no_validate_help)
 
     organelle_parser = subparsers.add_parser(
-        "organelles", help="convert external organelle annotations into a separate MISC submission",
-        description="Convert externally annotated GenBank or FASTA/GFF inputs into MSS files and validate them. "
-        "Run and review organelle annotation tools separately; this command does not predict genes.",
+        "organelles", help="build a separate MISC submission for organelles",
+        description="Convert externally annotated GenBank or FASTA/GFF inputs into MSS files "
+        "and run configured DDBJ checks. Run and review organelle annotation tools separately. "
+        "This command does not predict genes.",
     )
     organelle_parser.add_argument("--config", required=True, help="config TOML with [[organelles]]")
-    organelle_parser.add_argument("--no-validate", action="store_true")
+    organelle_parser.add_argument("--no-validate", action="store_true", help=no_validate_help)
     organelle_parser.add_argument("--nuclear-annotation", help="check locus tags against an existing nuclear MSS file")
 
     run_parser = subparsers.add_parser(
         "run",
-        help="run BUSCO, MSS generation, validation, plots, and report",
+        help="build MSS with BUSCO, validation, plots and a report",
     )
     run_parser.add_argument("--config", required=True, help="config TOML")
     run_parser.add_argument(
@@ -98,11 +125,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="recompute analysis outputs while retaining downloaded databases",
     )
     run_parser.add_argument("--no-busco", action="store_true", help="skip BUSCO")
-    run_parser.add_argument(
-        "--no-validate",
-        action="store_true",
-        help="skip DDBJ Parser/transChecker",
-    )
+    run_parser.add_argument("--no-validate", action="store_true", help=no_validate_help)
     run_parser.add_argument(
         "--no-report",
         action="store_true",
@@ -124,21 +147,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     plot_parser = subparsers.add_parser(
         "plot",
-        help="render stage-wise pipeline Sankey and event-count plots from existing build logs",
+        help="plot pipeline flow and event counts from build logs",
     )
     plot_parser.add_argument("--config", required=True, help="config TOML")
     plot_parser.add_argument("--force", action="store_true", help="rerender plot outputs")
 
     report_parser = subparsers.add_parser(
         "report",
-        help="render an HTML summary report from an existing build, plots, validation, and BUSCO outputs",
+        help="write an HTML report from an existing build",
     )
     report_parser.add_argument("--config", required=True, help="config TOML")
     report_parser.add_argument("--force", action="store_true", help="rerender plot outputs before writing the report")
 
     busco_parser = subparsers.add_parser(
         "busco",
-        help="run BUSCO on genome FASTA and GFF-derived CDS inputs/outputs and compare them",
+        help="compare BUSCO results for genome and CDS inputs/outputs",
     )
     busco_parser.add_argument("--config", required=True, help="config TOML")
     busco_parser.add_argument("--lineage-dataset", help="override BUSCO lineage dataset")
@@ -195,26 +218,46 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     validate_parser = subparsers.add_parser(
-        "validate", help="run Parser/transChecker on existing files"
+        "validate", help="run DDBJ Parser/transChecker on existing MSS files",
+        description="Run both DDBJ Parser and transChecker even if disabled in the config.",
     )
-    validate_parser.add_argument("--config", help="optional config TOML")
-    validate_parser.add_argument("--ann", required=True, help="annotation file")
-    validate_parser.add_argument("--fasta", required=True, help="sequence file")
+    validate_parser.add_argument(
+        "--config", help="optional TOML for Java, parallelism and tool cache settings"
+    )
+    ann_help = "existing MSS annotation file (.ann.txt)"
+    fasta_help = "matching MSS FASTA file"
+    validate_parser.add_argument("--ann", required=True, help=ann_help)
+    validate_parser.add_argument("--fasta", required=True, help=fasta_help)
 
     review_parser = subparsers.add_parser(
         "review-submission", help="write advisory warnings for an existing MSS annotation",
     )
-    review_parser.add_argument("--ann", required=True, type=Path)
-    review_parser.add_argument("--output", required=True, type=Path, help="warning TSV")
+    review_parser.add_argument("--ann", required=True, type=Path, help=ann_help)
+    review_parser.add_argument(
+        "--output", required=True, type=Path, help="write advisory warnings to a separate TSV file"
+    )
 
     update_parser = subparsers.add_parser(
-        "prepare-update", help="prepare existing MSS files for an annotation-only update"
+        "prepare-update", help="prepare an annotation-only update to existing MSS files",
+        description="Rename MSS entries to accessions while preserving sequence bases, CDS "
+        "locations and protein IDs. Verify the mapping against public records and run "
+        "msspack validate separately.",
     )
-    update_parser.add_argument("--ann", required=True)
-    update_parser.add_argument("--fasta", required=True)
-    update_parser.add_argument("--mapping", required=True)
-    update_parser.add_argument("--output-dir", required=True)
-    update_parser.add_argument("--retain-utr-features", action="store_true")
+    update_parser.add_argument("--ann", required=True, help=ann_help)
+    update_parser.add_argument("--fasta", required=True, help=fasta_help)
+    update_parser.add_argument(
+        "--mapping", required=True,
+        help="TSV with one row per entry and the exact header "
+        "entry<TAB>accession<TAB>submitter_seqid",
+    )
+    update_parser.add_argument(
+        "--output-dir", required=True,
+        help="directory for results (must not already exist)",
+    )
+    update_parser.add_argument(
+        "--retain-utr-features", action="store_true",
+        help="keep UTR features even when covered by an mRNA at the same locus on the same strand",
+    )
 
     add_internal_parser(subparsers)
 
