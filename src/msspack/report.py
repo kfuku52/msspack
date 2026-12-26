@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from .busco_state import busco_results_available
 from .config import MSSPackConfig, load_config
@@ -16,52 +14,21 @@ from .manifest_io import read_build_manifest, read_json_object, write_build_mani
 from .organelle_assessment import render_assessment_html
 from .output_state import locked_output
 from .pipeline_plots import run_pipeline_plots
+from .report_html import (
+    REPORT_LAYOUT_CSS,
+    _attachment_path,
+    _file_links,
+    _relative_href,
+    _render_table,
+)
 from .utils import MSSPackError, ensure_dir, write_text
 from .validation import load_validation_summary
-
-REPORT_LAYOUT_CSS = """
-body{overflow-wrap:anywhere}
-svg,img{max-width:100%;height:auto}
-.table-scroll{overflow-x:auto}
-.table-scroll:focus-visible{outline:3px solid #1d4ed8;outline-offset:2px}
-@media screen{
-  th[scope=col]{min-width:6rem;white-space:nowrap}
-  .stage-metrics th[scope=col]{min-width:auto}
-  .stage-metrics th:first-child,.stage-metrics th:nth-child(2){min-width:10rem}
-  .stage-metrics th,.stage-metrics td{padding:6px 8px}
-  .stage-metrics summary{cursor:pointer}
-}
-@media screen and (max-width:600px){
-  main{padding:16px}
-  .card,.summary-card{padding:12px}
-}
-@media print{
-  body{background:white;color:black}
-  main{padding:0}
-  .card,.summary-card{box-shadow:none;padding:4pt}
-  .table-scroll{overflow:visible}
-  table{width:100%}
-  th,td{font-size:9pt;padding:3pt}
-  tr,.figure,svg,img{break-inside:avoid}
-  details::details-content{content-visibility:visible}
-}
-"""
 
 
 @dataclass(frozen=True)
 class ReportArtifacts:
     root: Path
     index_html: Path
-
-
-def _relative_href(report_root: Path, target: object) -> str | None:
-    if not isinstance(target, str | Path) or not target:
-        return None
-    # Relative paths start at the output directory. Preserve published symlinks like final/.
-    path = report_root.parent / target
-    if not path.is_file():
-        return None
-    return quote(os.path.relpath(path, report_root).replace(os.sep, "/"))
 
 
 def _format_int(value: object) -> str:
@@ -82,28 +49,11 @@ def _format_seconds(value: object) -> str:
     return "n/a"
 
 
-def _file_links(report_root: Path, entries: Mapping[str, object]) -> list[str]:
-    return [
-        f'<a href="{escape(href)}">{escape(label)}</a>'
-        for label, path in entries.items()
-        if (href := _relative_href(report_root, path)) is not None
-    ]
-
-
 def _render_link_list(report_root: Path, entries: Mapping[str, object]) -> str:
     items = _file_links(report_root, entries)
     if not items:
         return "<p class='muted'>No files recorded.</p>"
     return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
-
-
-def _render_table(label: str, columns: tuple[str, ...], *row_groups: str) -> str:
-    bodies = "".join(f"<tbody>{rows}</tbody>" for rows in row_groups)
-    headings = "".join(f'<th scope="col">{escape(column)}</th>' for column in columns)
-    return (
-        f'<div class="table-scroll" role="region" aria-label="{escape(label)}" tabindex="0">'
-        f"<table><thead><tr>{headings}</tr></thead>{bodies}</table></div>"
-    )
 
 
 def _render_plot_files(report_root: Path, title: str, entries: Mapping[str, object]) -> str:
@@ -211,13 +161,13 @@ def _render_metric_cells(report_root: Path, path: Path, metrics: dict[str, Any])
         preview = f"<details><summary>{pairs[0]}</summary>{'<br>'.join(pairs[1:])}</details>"
     return (
         f"<td>{escape(str(metrics.get('step', '')))}</td>"
-        f"<td>{escape(str(metrics.get('count_unit', '')))}</td>"
+        f'<td class="metric-unit">{escape(str(metrics.get("count_unit", "")))}</td>'
         f"<td>{_format_int(metrics.get('input_total'))}</td>"
         f"<td>{_format_int(metrics.get('changed_total'))}</td>"
         f"<td>{_format_int(metrics.get('output_total'))}</td>"
         f"<td>{escape(str(metrics.get('status', '')))}</td>"
         f"<td>{preview}</td>"
-        f"<td>{' | '.join(links)}</td>"
+        f'<td class="metric-files">{" ".join(links)}</td>'
     )
 
 
@@ -484,6 +434,25 @@ def _render_summary_cards(report_root: Path, payload: dict[str, Any]) -> str:
     return "<section><h2>Pack summary</h2><div class='summary-grid'>" + body + "</div>" + output_links + "</section>"
 
 
+def _render_manifest_assessment(report_root: Path, assessment: dict[str, Any]) -> str:
+    # Keep assessment paths relative to index.html when valid. Plot manifests can
+    # also name attachments relative to the output directory, like other plots.
+    data = assessment.copy()
+    for key in (
+        "functional_svg", "functional_pdf", "gene_content_svg", "gene_content_pdf",
+        "gene_content_tsv", "swissprot_tsv",
+    ):
+        value = data.get(key)
+        if not isinstance(value, str | Path) or not value:
+            continue
+        path = Path(value)
+        if path.is_absolute() or ".." in path.parts:
+            continue
+        if _attachment_path(report_root, path) is None:
+            data[key] = report_root.parent.absolute() / path
+    return render_assessment_html(data, report_root)
+
+
 def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
     plots = payload.get("plots")
     if not isinstance(plots, dict):
@@ -505,7 +474,7 @@ def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
                 report_root, str(flow["title"]), flow.get("svg"), flow.get("pdf"), flow.get("tsv"),
             )
             if isinstance(flow.get("assessment"), dict):
-                gene_flow += render_assessment_html(flow["assessment"], report_root)
+                gene_flow += _render_manifest_assessment(report_root, flow["assessment"])
         gene_flow = ('<section class="pipeline-gene-flows"><h3>Pipeline gene flow</h3>'
                      '<p class="muted">Nuclear: genes. Organelles: supplied CDS/RNA features, '
                      'without double-counting gene rows. Each panel uses its own scale.</p>'

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 from Bio import SeqIO
 from Bio.Seq import Seq
@@ -65,6 +66,31 @@ class OrganelleTests(unittest.TestCase):
         validation = html.split("<h2>Official DDBJ validation</h2>")[1].split("<h2>Review notes</h2>")[0]
         self.assertIn("Validation was not run.", validation)
         self.assertNotIn("<table", validation)
+
+    def test_standalone_report_keeps_inline_figures_and_available_downloads(self) -> None:
+        record = {"entry": "pt", "organelle": "plastid", "length": 200, "topology": "circular",
+                  "completeness": "partial", "feature_counts": {}}
+        chart = self.root / "map #?%雪.svg"
+        chart.write_text("<svg><title>Local chart</title></svg>", encoding="utf-8")
+        table = self.root / "data #?%雪.tsv"
+        table.touch()
+        flow = {
+            "title": "Plastid", "svg": chart.name,
+            "gene_maps": [{"title": "Map & legend", "svg": chart.name, "pdf": "missing.pdf"}],
+            "assessment": {
+                "functional_svg": str(chart), "gene_content_tsv": table.name,
+                "complete_percent": None, "detected_percent": None, "markers": [],
+            },
+        }
+        _write_report(self.root, [record], [], None, [flow])
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('alt="Map &amp; legend"', html)
+        self.assertIn("data:image/svg+xml;base64,", html)
+        self.assertIn(f'href="{quote(chart.name)}"', html)
+        self.assertIn(f'href="{quote(table.name)}"', html)
+        self.assertNotIn("missing.pdf", html)
+        self.assertIn("Reference gene-set recovery figure unavailable", html)
+        self.assertEqual(html.count("<title>Local chart</title>"), 2)
 
     def test_genbank_preserves_sequences_features_and_separates_misc(self) -> None:
         self.genbank()

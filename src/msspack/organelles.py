@@ -27,7 +27,7 @@ from .organelle_inputs import GffParentId, feature_qualifiers, load_organelle_re
 from .organelle_maps import OrganelleGeneMap
 from .organelle_plots import write_organelle_gene_flows
 from .output_state import locked_output, publication_state, publish_submission
-from .report import REPORT_LAYOUT_CSS, _render_table
+from .report_html import REPORT_LAYOUT_CSS, _render_downloads, _render_table
 from .submission_render import render_header, render_st_comment
 from .submission_review import SUBMISSION_REVIEW_NAME, write_submission_review
 from .utils import MSSPackError, ensure_dir, expand_path, file_digest, write_text
@@ -359,9 +359,8 @@ def _write_report(
     )
     maps_html = "".join(
         f'<section><h3>{html.escape(item["title"])}</h3>'
-        f'<p><a href="{html.escape(item["svg"])}">SVG</a> | '
-        f'<a href="{html.escape(item["pdf"])}">PDF</a></p>'
-        f'<img src="data:image/svg+xml;base64,{b64encode((work / item["svg"]).read_bytes()).decode("ascii")}"'
+        + _render_downloads(work, {"SVG": item["svg"], "PDF": item.get("pdf")})
+        + f'<img src="data:image/svg+xml;base64,{b64encode((work / item["svg"]).read_bytes()).decode("ascii")}"'
         f' alt="{html.escape(item["title"])}"></section>'
         for flow in flows for item in cast(list[OrganelleGeneMap], flow.get("gene_maps", []))
     )

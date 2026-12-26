@@ -196,8 +196,10 @@ class ReportTests(unittest.TestCase):
             root = Path(tmp_dir)
             identifier = "sample" * 50
             (root / "01.stage.metrics.json").write_text(
-                json.dumps({"details": {"id": identifier + "<end>"}}), encoding="utf-8"
+                json.dumps({"count_unit": "sequences", "details": {"id": identifier + "<end>"}}),
+                encoding="utf-8",
             )
+            (root / "01.stage.log").touch()
             payload = {
                 "project": identifier + "&run",
                 "busco": {"enabled": True, "comparisons": {"cds": {"metrics": {}}}},
@@ -206,6 +208,11 @@ class ReportTests(unittest.TestCase):
 
         self.assertIn(f"<h1>{identifier}&amp;run packaging report</h1>", html)
         self.assertIn(f"<td>id={identifier}&lt;end&gt;</td>", html)
+        stage = html.split('aria-label="Stage metrics"')[1].split("</table>")[0]
+        self.assertIn(">sequences<", stage)
+        self.assertIn(">metrics</a>", stage)
+        self.assertIn(">log</a>", stage)
+        self.assertNotIn("|", stage)
         self.assertIn("overflow-wrap:anywhere", html)
         self.assertIn("max-width:100%;height:auto", html)
         self.assertIn(".table-scroll{overflow-x:auto", html)
@@ -265,17 +272,35 @@ class ReportTests(unittest.TestCase):
             annotation = root / f"{name}.txt"
             validation = root / f"{name}.log"
             svg = plots / f"{name}.svg"
+            functions = plots / f"{name}.pdf"
+            evidence = plots / f"{name}.tsv"
+            genes = report / f"{name}.pdf"
+            swissprot = plots / "Swiss-Prot #1.tsv"
             comparison = report / f"{name}.svg"
             taxonomy = root / f"{name}.json"
             metrics = logs / f"{name}.metrics.json"
             log = logs / f"{name}.log"
-            for path in (annotation, validation, svg, comparison, taxonomy, metrics, log):
+            files = (annotation, validation, svg, functions, evidence, genes, swissprot,
+                     comparison, taxonomy, metrics, log)
+            for path in files:
                 path.write_text("{}", encoding="utf-8")
+            chart = plots / "chart #?雪.svg"
+            chart.write_text("<svg><title>Functional classes</title></svg>", encoding="utf-8")
 
             payload = {
                 "outputs": {"annotation": {"path": annotation.name}},
                 "validation": {"outputs": {"a & b": str(validation)}},
-                "plots": {"pipeline": {"gene_flow_svg": str(svg.relative_to(root))}},
+                "plots": {"pipeline": {
+                    "gene_flow_svg": str(svg.relative_to(root)),
+                    "organelle_gene_flows": [{"title": "Plastid", "assessment": {
+                        "functional_svg": str(chart), "functional_pdf": str(functions),
+                        "gene_content_svg": str(plots / "missing.svg"),
+                        "gene_content_pdf": genes.name,
+                        "gene_content_tsv": str(evidence.relative_to(root)),
+                        "swissprot_tsv": os.path.relpath(swissprot, report),
+                        "complete_percent": None, "detected_percent": None, "markers": [],
+                    }}],
+                }},
                 "busco": {
                     "enabled": True,
                     "taxonomy_crosscheck": taxonomy.name,
@@ -284,6 +309,8 @@ class ReportTests(unittest.TestCase):
             }
             html = _render_html(report, payload, logs)
             self.assertIn("a &amp; b</a>", html)
+            self.assertIn("<title>Functional classes</title>", html)
+            self.assertIn("Reference gene-set recovery figure unavailable", html)
             index_url = (report / "index.html").as_uri()
             targets = []
             for attr, url in _ReportLinks(html).urls:
@@ -297,7 +324,6 @@ class ReportTests(unittest.TestCase):
                     target = Path(unquote(resolved.path))
                     self.assertTrue(target.is_file(), target)
                     targets.append((attr, target))
-            files = (annotation, validation, svg, comparison, taxonomy, metrics, log)
             self.assertCountEqual(
                 targets,
                 [("href", path) for path in files] + [("src", svg), ("src", comparison)],
