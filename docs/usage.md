@@ -84,8 +84,12 @@ root or your home directory, including through a symlink. They stop before
 creating a lock or writing any files. A subdirectory such as `~/build/demo` is valid.
 
 `doctor --config` reports unsafe targets and checks that the project output
-path or its nearest existing ancestor is a writable, searchable directory.
-The check creates no directories or test files, so success cannot guarantee later writes.
+and database directories or their nearest existing ancestors are writable and
+searchable. It checks the output directory's
+[`build-manifest.json`](execution-integrity.md#damaged-build-manifest) and the
+database root's [`manifest.json`](execution-integrity.md#database-root-snapshots)
+when present and reports problems with both in one pass. These read-only checks
+create no directories, locks or test files and cannot guarantee later writes.
 
 Database-root precedence, highest first:
 
@@ -97,8 +101,8 @@ Relative database-root overrides, including `--db-dir`, are also resolved from
 the config directory. An explicit `busco.download_path` independently overrides
 `<database-root>/busco`. There is no general environment-to-TOML override mapping.
 
-Use a dedicated database directory. If `run` reports an invalid or unrecognized
-`manifest.json` there, see [database root snapshot recovery](execution-integrity.md#database-root-snapshots).
+Use a dedicated database directory. If `manifest.json` belongs to another
+application, leave it in place and choose a different database root.
 
 `run --no-busco` skips BUSCO. Both `run` and `pack` accept `--no-validate` to
 skip configured DDBJ validation without editing the config. `run --no-report`

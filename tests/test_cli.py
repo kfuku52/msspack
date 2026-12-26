@@ -458,6 +458,7 @@ finally:
                 self.assertEqual(main(args), 0)
             self.assertIn(f"[OK] project output directory: {output}", stdout.getvalue())
             self.assertFalse(build.exists())
+            self.assertFalse((root / "msspack_db").exists())
 
             build.write_text("blocked")
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -465,6 +466,50 @@ finally:
             self.assertIn("[MISSING] project output directory:", stdout.getvalue())
             self.assertIn(f"parent is not a directory: {build}", stdout.getvalue())
             self.assertEqual(build.read_text(), "blocked")
+
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
+    def test_doctor_reports_both_manifest_errors_without_writing(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = write_demo_dataset(base / "demo")
+        config = root / "config.toml"
+        with config.open("a", encoding="utf-8") as handle:
+            handle.write("\n[busco]\nrun_cds = false\nrun_genome = false\n")
+        build = root / "build/MSSPackDemo/build-manifest.json"
+        database = base / "shared/manifest.json"
+        records = {
+            build: rb'{"run":{"status":"failed","sta\u0074us":"completed"}}',
+            database: b'{"owner":"another app"}',
+        }
+        for path, data in records.items():
+            path.parent.mkdir(parents=True)
+            path.write_bytes(data)
+
+        with (
+            patch.dict(
+                os.environ,
+                HOME=str(base),
+                USERPROFILE=str(base),
+                XDG_CACHE_HOME=str(base / "cache"),
+                LOCALAPPDATA=str(base / "cache"),
+                MSSPACK_DB_DIR=str(database.parent),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(main(["doctor", "--config", str(config)]), 1)
+        self.assertEqual(stderr.getvalue(), "")
+        report = stdout.getvalue()
+        self.assertIn("[MISSING] build manifest:", report)
+        self.assertIn("Duplicate JSON key 'status'", report)
+        self.assertIn("Restore", report)
+        self.assertIn("[MISSING] database manifest:", report)
+        self.assertIn("--db-dir", report)
+        self.assertIn("[OK] GFF/FASTA seqids:", report)
+        for path, data in records.items():
+            self.assertIn(str(path), report)
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertFalse((root / "msspack_db").exists())
 
     def test_main_pack_dispatches_to_pipeline(self) -> None:
         outputs = SimpleNamespace(

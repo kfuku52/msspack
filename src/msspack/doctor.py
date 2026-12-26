@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import MSSPackConfig
-from .databases import cdd_data_directory_ready, require_cdd_prefix
+from .databases import cdd_data_directory_ready, check_database_manifest, require_cdd_prefix
 from .ddbj_tools import list_installed
 from .fasta import iter_fasta
 from .gff import GFFRecord, repair_attributes
+from .manifest_io import read_build_manifest
 from .utils import (
     MSSPackError,
     default_cache_dir,
@@ -141,7 +142,11 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
     return checks
 
 
-def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
+def run_doctor(
+    config: MSSPackConfig | None = None,
+    *,
+    check_manifests: bool = True,
+) -> list[Check]:
     checks: list[Check] = []
 
     java_cmd = config.tools.java if config else "java"
@@ -264,15 +269,23 @@ def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
         checks.append(Check(name, item is not None, detail, required=required))
 
     if config is not None:
-        output_ok, output_detail = _directory_target_check(config.output_dir)
+        output_dir = config.output_dir
+        output_ok, output_detail = _directory_target_check(output_dir)
         checks.append(Check("project output directory", output_ok, output_detail))
+        if check_manifests and output_ok:
+            try:
+                read_build_manifest(output_dir / "build-manifest.json")
+            except MSSPackError as exc:
+                checks.append(Check("build manifest", False, str(exc)))
+
+        database_dir = config.database_dir
         try:
-            config.database_dir.relative_to(config.base_dir)
+            database_dir.relative_to(config.base_dir)
         except ValueError:
             database_mode = "shared"
         else:
             database_mode = "project"
-        database_ok, database_detail = _directory_target_check(config.database_dir)
+        database_ok, database_detail = _directory_target_check(database_dir)
         checks.append(
             Check(
                 "database root",
@@ -280,6 +293,12 @@ def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
                 f"{database_detail} ({database_mode})",
             )
         )
+        if check_manifests and database_ok:
+            try:
+                check_database_manifest(database_dir / "manifest.json")
+            except MSSPackError as exc:
+                checks.append(Check("database manifest", False, str(exc)))
+
         busco_database_ok, busco_database_detail = _directory_target_check(
             config.busco_database_dir
         )

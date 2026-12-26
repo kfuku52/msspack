@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from msspack.busco import BuscoArtifacts
 from msspack.cli import main
+from msspack.config import load_config
 from msspack.databases import DatabaseStatus
 from msspack.demo import write_demo_dataset
 from msspack.execution import append_job_if_needed, run_if_needed, run_named_jobs
@@ -20,7 +21,7 @@ from msspack.pipeline import PipelineOutputs
 from msspack.pipeline_plots import PipelinePlotArtifacts, run_pipeline_plots
 from msspack.report import ReportArtifacts
 from msspack.utils import MSSPackError
-from msspack.workflow import _check_force_compute_root, run_all
+from msspack.workflow import _check_force_compute_root, _preflight, run_all
 
 
 @patch.dict("os.environ", MSSPACK_DB_DIR="")
@@ -290,6 +291,20 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(refreshed["resources"], moved["resources"])
             first_manifest = configs[0].parent / "build/MSSPackDemo/build-manifest.json"
             self.assertEqual(json.loads(first_manifest.read_text())["databases"], first)
+
+    def test_preflight_does_not_reread_manifests_checked_by_run(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = write_demo_dataset(base / "demo")
+        config = load_config(root / "config.toml")
+        config.tools.cache_dir = "tool-cache"
+        with (
+            patch.dict("os.environ", HOME=str(base), USERPROFILE=str(base)),
+            patch("msspack.doctor.read_build_manifest") as read_build,
+            patch("msspack.doctor.check_database_manifest") as check_database,
+        ):
+            _preflight(config, validate=False, run_busco=False)
+            read_build.assert_not_called()
+            check_database.assert_not_called()
 
     def test_invalid_database_manifest_stops_run_before_pack_even_on_force(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

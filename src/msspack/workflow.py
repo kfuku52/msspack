@@ -100,7 +100,8 @@ def _preflight(
     validate: bool,
     run_busco: bool,
 ) -> None:
-    checks = run_doctor(config)
+    # run_all already checked both manifests before entering preflight.
+    checks = run_doctor(config, check_manifests=False)
     if not validate:
         validation_names = {
             "DDBJ validation platform",
