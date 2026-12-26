@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,6 +52,47 @@ class CliTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["init", str(output), "--force"]), 0)
             self.assertEqual(output.read_text(encoding="utf-8"), expected)
+
+    def test_init_force_replaces_only_the_named_link(self) -> None:
+        for dangling in (False, True):
+            with self.subTest(dangling=dangling), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                parent = root / "configs"
+                parent.mkdir()
+                alias = root / "alias"
+                alias.symlink_to(parent, target_is_directory=True)
+                target = root / "unrelated"
+                if not dangling:
+                    target.write_bytes(b"keep me")
+                output = alias / "new.toml"
+                output.symlink_to(target)
+                args = ["init", str(output)]
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertEqual(main(args), 1)
+                self.assertIn(str(parent / output.name), stderr.getvalue())
+                self.assertEqual(output.readlink(), target)
+
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(main([*args, "--force"]), 0)
+                self.assertEqual(stdout.getvalue().strip(), str(parent / output.name))
+                self.assertTrue(alias.is_symlink())
+                self.assertFalse(output.is_symlink())
+                self.assertIn("[project]", output.read_text(encoding="utf-8"))
+                if dangling:
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), b"keep me")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFOs")
+    def test_init_force_refuses_fifo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "new.toml"
+            os.mkfifo(output)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["init", str(output), "--force"]), 1)
+            self.assertTrue(output.is_fifo())
 
     def test_main_demo_writes_bundled_dataset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

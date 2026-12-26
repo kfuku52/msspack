@@ -19,7 +19,7 @@ from .pipeline_plots import run_pipeline_plots, summarize_pipeline_plots
 from .report import run_html_report
 from .submission_review import write_submission_review
 from .submission_update import prepare_update
-from .utils import MSSPackError, write_text
+from .utils import MSSPackError, atomic_text_writer, replaceable_file_exists
 from .validation import validate_existing
 from .workflow import database_directory_override, run_all
 
@@ -232,12 +232,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _handle_init(args: argparse.Namespace) -> int:
-    output_path = Path(args.output).expanduser().resolve()
-    if output_path.exists() and not args.force:
+    output = Path(args.output).expanduser()
+    output_path = output.parent.resolve() / output.name
+    if replaceable_file_exists(output_path) and not args.force:
         raise MSSPackError(
             f"Refusing to overwrite existing config: {output_path}. Pass --force to replace it."
         )
-    write_text(output_path, _example_config_text())
+    text = _example_config_text()
+    with atomic_text_writer(output_path, overwrite="files" if args.force else "never") as handle:
+        handle.write(text)
     print(output_path)
     return 0
 

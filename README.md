@@ -66,8 +66,14 @@ Create and edit a starter config:
 msspack init my_submission.toml
 ```
 
-`msspack init` refuses to replace an existing file. Pass `--force` only when you
-intentionally want to overwrite it.
+Both `init` and `demo` refuse to overwrite existing files, including dangling
+symlinks. With `--force`, they can replace a regular file or a symlink at an
+output filename without following the link. Parent directories may be symlinks.
+Neither command replaces directories or special files such as FIFOs.
+
+Without `--force`, both commands stop if another process creates a destination
+file after the initial check. On filesystems without hard links, they still
+create files exclusively, but readers may see a partial file during the copy.
 
 To try the complete core workflow without preparing input data:
 
@@ -81,6 +87,9 @@ msspack demo --output msspack-demo
 
 The subshell keeps subsequent commands in your original directory. Outputs are
 under `msspack-demo/build/MSSPackDemo/`; see the [output guide](docs/usage.md#outputs-and-interpretation).
+
+`demo` checks all destination filenames and reads the entire bundle before
+writing. It replaces only the bundled filenames, one file at a time.
 
 The bundled demo uses a fictional organism, fictional sequence and locus IDs, and
 deliberately invalid BioProject, BioSample, and SRA accessions. It is suitable for

@@ -7,13 +7,14 @@ import os
 import platform
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import BinaryIO, TextIO
+from typing import BinaryIO, Literal, TextIO
 
 
 class MSSPackError(RuntimeError):
@@ -178,9 +179,78 @@ def write_text(path: Path, text: str) -> Path:
     return path
 
 
+# "files" restricts replacement to regular files and links. "never" requires a new name.
+_Overwrite = Literal["always", "files", "never"]
+
+
+def _target_mode(path: Path, *, files_only: bool) -> int | None:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(mode):
+        return 0o644
+    if files_only and not stat.S_ISREG(mode):
+        raise MSSPackError(f"Refusing to replace {path}: expected a regular file or symlink.")
+    return mode & 0o777
+
+
+def replaceable_file_exists(path: Path) -> bool:
+    """Count links, including dangling ones, and reject directories and special files."""
+    return _target_mode(path, files_only=True) is not None
+
+
+def _link_or_copy_exclusive(temporary: Path, path: Path) -> None:
+    """Publish a finished file without replacing an entry created after preflight."""
+    try:
+        path.hardlink_to(temporary)
+        return
+    except NotImplementedError:
+        pass
+    except OSError as exc:
+        # Linux can report EPERM, Windows ERROR_INVALID_FUNCTION or ERROR_NOT_SUPPORTED.
+        if (
+            exc.errno not in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+            and getattr(exc, "winerror", None) not in (1, 50)
+        ):
+            raise
+
+    # Exclusive creation still protects the name, but readers can see the copy in progress.
+    created = None
+    try:
+        with temporary.open("rb") as source, path.open("xb") as destination:
+            created = os.fstat(destination.fileno())
+            shutil.copyfileobj(source, destination)
+            destination.flush()
+            os.fsync(destination.fileno())
+    except BaseException:
+        # The name may have been replaced while we were writing.
+        if created is not None and created.st_ino:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(created, path.lstat()):
+                    path.unlink()
+        raise
+
+
+def _publish_temporary_file(temporary: Path, path: Path, *, overwrite: _Overwrite) -> None:
+    if overwrite == "never":
+        temporary.chmod(0o644)
+        try:
+            _link_or_copy_exclusive(temporary, path)
+        except FileExistsError as exc:
+            raise MSSPackError(f"Refusing to overwrite existing file: {path}") from exc
+        temporary.unlink()
+        return
+
+    # A target can change between preflight and publication.
+    mode = _target_mode(path, files_only=overwrite == "files")
+    temporary.chmod(0o644 if mode is None else mode)
+    os.replace(temporary, path)
+
+
 @contextmanager
-def atomic_text_writer(path: Path) -> Iterator[TextIO]:
-    """Write text to a sibling temporary file and replace the target on success."""
+def atomic_text_writer(path: Path, *, overwrite: _Overwrite = "always") -> Iterator[TextIO]:
+    """Write text to a sibling temporary file and publish the target on success."""
     ensure_dir(path.parent)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -194,19 +264,15 @@ def atomic_text_writer(path: Path) -> Iterator[TextIO]:
             yield handle
             handle.flush()
             os.fsync(handle.fileno())
-        if path.exists() and not path.is_symlink():
-            temporary_path.chmod(path.stat().st_mode & 0o777)
-        else:
-            temporary_path.chmod(0o644)
-        os.replace(temporary_path, path)
+        _publish_temporary_file(temporary_path, path, overwrite=overwrite)
     except BaseException:
         temporary_path.unlink(missing_ok=True)
         raise
 
 
 @contextmanager
-def atomic_binary_writer(path: Path) -> Iterator[BinaryIO]:
-    """Write bytes to a sibling temporary file and replace the target on success."""
+def atomic_binary_writer(path: Path, *, overwrite: _Overwrite = "always") -> Iterator[BinaryIO]:
+    """Write bytes to a sibling temporary file and publish the target on success."""
     ensure_dir(path.parent)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -219,11 +285,7 @@ def atomic_binary_writer(path: Path) -> Iterator[BinaryIO]:
             yield handle
             handle.flush()
             os.fsync(handle.fileno())
-        if path.exists() and not path.is_symlink():
-            temporary_path.chmod(path.stat().st_mode & 0o777)
-        else:
-            temporary_path.chmod(0o644)
-        os.replace(temporary_path, path)
+        _publish_temporary_file(temporary_path, path, overwrite=overwrite)
     except BaseException:
         temporary_path.unlink(missing_ok=True)
         raise

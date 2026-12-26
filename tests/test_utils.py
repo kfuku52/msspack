@@ -1,13 +1,109 @@
+import errno
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from msspack.utils import default_cache_dir, link_or_copy, which
+from msspack.utils import (
+    MSSPackError,
+    atomic_binary_writer,
+    atomic_text_writer,
+    default_cache_dir,
+    link_or_copy,
+    which,
+)
 
 
 class UtilsTests(unittest.TestCase):
+    def test_exclusive_writers_work_without_hard_links(self) -> None:
+        for writer, data, code in (
+            (atomic_text_writer, "café", errno.EPERM),
+            (atomic_binary_writer, b"\x00\xff\r\n", errno.EOPNOTSUPP),
+        ):
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                with patch.object(Path, "hardlink_to", side_effect=OSError(code, "no links")):
+                    with writer(output, overwrite="never") as handle:
+                        handle.write(data)
+                expected = data.encode() if isinstance(data, str) else data
+                self.assertEqual(output.read_bytes(), expected)
+                self.assertEqual(list(output.parent.iterdir()), [output])
+
+    def test_exclusive_copy_refuses_a_competing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+
+            def race(_source):
+                output.write_bytes(b"theirs")
+                raise OSError(errno.ENOTSUP, "no links")
+
+            with patch.object(Path, "hardlink_to", side_effect=race):
+                with self.assertRaisesRegex(MSSPackError, "Refusing to overwrite"):
+                    with atomic_binary_writer(output, overwrite="never") as handle:
+                        handle.write(b"ours")
+            self.assertEqual(output.read_bytes(), b"theirs")
+            self.assertEqual(list(output.parent.iterdir()), [output])
+
+    def test_failed_exclusive_copy_only_removes_its_own_file(self) -> None:
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+
+                def fail_copy(_source, destination, *, replace=replaced, target=output):
+                    destination.write(b"partial")
+                    if replace:
+                        other = target.with_name("other")
+                        other.write_bytes(b"theirs")
+                        other.replace(target)
+                    raise OSError(errno.ENOSPC, "out of space")
+
+                with (
+                    patch.object(Path, "hardlink_to", side_effect=OSError(errno.ENOTSUP, "no links")),
+                    patch("msspack.utils.shutil.copyfileobj", side_effect=fail_copy),
+                    self.assertRaisesRegex(OSError, "out of space"),
+                ):
+                    with atomic_binary_writer(output, overwrite="never") as handle:
+                        handle.write(b"ours")
+                if replaced:
+                    self.assertEqual(output.read_bytes(), b"theirs")
+                self.assertEqual(list(output.parent.iterdir()), [output] if replaced else [])
+
+    def test_exclusive_writer_propagates_other_link_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            with (
+                patch.object(Path, "hardlink_to", side_effect=OSError(errno.EIO, "I/O error")),
+                self.assertRaisesRegex(OSError, "I/O error"),
+            ):
+                with atomic_text_writer(output, overwrite="never") as handle:
+                    handle.write("ours")
+            self.assertEqual(list(output.parent.iterdir()), [])
+
+    def test_exclusive_writers_preserve_a_concurrently_created_file(self) -> None:
+        for writer, data in ((atomic_text_writer, "ours"), (atomic_binary_writer, b"ours")):
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                with self.assertRaisesRegex(MSSPackError, "Refusing to overwrite"):
+                    with writer(output, overwrite="never") as handle:
+                        handle.write(data)
+                        output.write_bytes(b"theirs")
+                self.assertEqual(output.read_bytes(), b"theirs")
+                self.assertEqual(list(output.parent.iterdir()), [output])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFOs")
+    def test_file_replacement_rechecks_the_target_before_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.write_bytes(b"previous")
+            with self.assertRaisesRegex(MSSPackError, "regular file"):
+                with atomic_text_writer(output, overwrite="files") as handle:
+                    handle.write("ours")
+                    output.unlink()
+                    os.mkfifo(output)
+            self.assertTrue(output.is_fifo())
+            self.assertEqual(list(output.parent.iterdir()), [output])
+
     def test_republishing_a_hard_link_leaves_no_temporary_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
