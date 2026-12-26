@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .busco_state import busco_results_available
 from .config import MSSPackConfig, load_config
@@ -33,18 +34,14 @@ def _read_manifest(path: Path) -> dict[str, Any]:
     return payload
 
 
-def _relative_href(report_root: Path, target: str | Path) -> str:
-    target_path = Path(target)
-    if not target_path.is_absolute():
-        target_path = (report_root.parent / target_path).resolve()
-    return os.path.relpath(target_path, report_root).replace(os.sep, "/")
-
-
-def _target_exists(report_root: Path, target: str | Path) -> bool:
-    target_path = Path(target)
-    if not target_path.is_absolute():
-        target_path = (report_root.parent / target_path).resolve()
-    return target_path.is_file()
+def _relative_href(report_root: Path, target: object) -> str | None:
+    if not isinstance(target, str | Path) or not target:
+        return None
+    # Relative paths start at the output directory. Preserve published symlinks like final/.
+    path = report_root.parent / target
+    if not path.is_file():
+        return None
+    return quote(os.path.relpath(path, report_root).replace(os.sep, "/"))
 
 
 def _format_int(value: object) -> str:
@@ -65,46 +62,45 @@ def _format_seconds(value: object) -> str:
     return "n/a"
 
 
-def _render_link_list(
-    report_root: Path,
-    entries: Mapping[str, object],
-    *,
-    existing_only: bool = False,
-) -> str:
-    items: list[str] = []
-    for label, raw_path in entries.items():
-        if not raw_path:
-            continue
-        if existing_only and not _target_exists(report_root, str(raw_path)):
-            continue
-        items.append(
-            f'<li><a href="{escape(_relative_href(report_root, str(raw_path)))}">{escape(label)}</a></li>'
-        )
+def _file_links(report_root: Path, entries: Mapping[str, object]) -> list[str]:
+    return [
+        f'<a href="{escape(href)}">{escape(label)}</a>'
+        for label, path in entries.items()
+        if (href := _relative_href(report_root, path)) is not None
+    ]
+
+
+def _render_link_list(report_root: Path, entries: Mapping[str, object]) -> str:
+    items = _file_links(report_root, entries)
     if not items:
         return "<p class='muted'>No files recorded.</p>"
-    return "<ul>" + "".join(items) + "</ul>"
+    return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
 
 
-def _render_plot_block(report_root: Path, title: str, svg_path: str | None, pdf_path: str | None, tsv_path: str | None) -> str:
-    if not svg_path and not pdf_path and not tsv_path:
-        return ""
-    links: list[str] = []
-    if svg_path:
-        links.append(f'<a href="{escape(_relative_href(report_root, svg_path))}">SVG</a>')
-    if pdf_path:
-        links.append(f'<a href="{escape(_relative_href(report_root, pdf_path))}">PDF</a>')
-    if tsv_path:
-        links.append(f'<a href="{escape(_relative_href(report_root, tsv_path))}">TSV</a>')
+def _render_plot_files(report_root: Path, title: str, entries: Mapping[str, object]) -> str:
+    links = []
     image = ""
-    if svg_path:
-        image = f'<div class="figure"><img src="{escape(_relative_href(report_root, svg_path))}" alt="{escape(title)}"></div>'
-    return (
-        '<section class="card">'
-        f"<h3>{escape(title)}</h3>"
-        f"<p class='links'>{' | '.join(links)}</p>"
-        f"{image}"
-        "</section>"
+    for label, path in entries.items():
+        href = _relative_href(report_root, path)
+        if href is None:
+            continue
+        links.append(f'<a href="{escape(href)}">{escape(label)}</a>')
+        if label == "SVG":
+            image = f'<div class="figure"><img src="{escape(href)}" alt="{escape(title)}"></div>'
+    if not links:
+        return ""
+    return f"<p class='links'>{' | '.join(links)}</p>{image}"
+
+
+def _render_plot_block(
+    report_root: Path, title: str, svg_path: str | None, pdf_path: str | None, tsv_path: str | None,
+) -> str:
+    files = _render_plot_files(
+        report_root, title, {"SVG": svg_path, "PDF": pdf_path, "TSV": tsv_path}
     )
+    if not files:
+        return ""
+    return f'<section class="card"><h3>{escape(title)}</h3>{files}</section>'
 
 
 def _stage_sort_key(path: Path) -> tuple[int, str]:
@@ -117,6 +113,8 @@ def _stage_sort_key(path: Path) -> tuple[int, str]:
 def _load_stage_metrics(logs_dir: Path) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for metrics_path in sorted(logs_dir.glob("*.metrics.json"), key=_stage_sort_key):
+        if not metrics_path.is_file():
+            continue
         payload = json.loads(metrics_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             continue
@@ -143,23 +141,19 @@ def _load_stage_metrics(logs_dir: Path) -> list[dict[str, object]]:
                 "output_total": payload.get("output_total"),
                 "detail_preview": detail_preview,
                 "metrics_path": metrics_path,
-                "log_path": log_path if log_path.exists() else None,
+                "log_path": log_path,
             }
         )
     return rows
 
 
 def _render_stage_table(report_root: Path, logs_dir: Path) -> str:
-    rows = _load_stage_metrics(logs_dir)
+    rows = _load_stage_metrics(logs_dir.absolute())
     if not rows:
         return "<section class='card'><h2>Stage metrics</h2><p class='muted'>No stage metrics were found.</p></section>"
     body_rows: list[str] = []
     for row in rows:
-        links = [f'<a href="{escape(_relative_href(report_root, str(row["metrics_path"])))}">metrics</a>']
-        if row["log_path"] is not None:
-            links.append(
-                f'<a href="{escape(_relative_href(report_root, str(row["log_path"])))}">log</a>'
-            )
+        links = _file_links(report_root, {"metrics": row["metrics_path"], "log": row["log_path"]})
         body_rows.append(
             "<tr>"
             f"<td>{escape(str(row['stage_file']))}</td>"
@@ -194,12 +188,12 @@ def _render_busco_section(report_root: Path, payload: dict[str, Any]) -> str:
     if not isinstance(comparisons, dict):
         return ""
     blocks: list[str] = []
-    taxonomy_crosscheck = busco.get("taxonomy_crosscheck")
+    taxonomy_crosscheck = _relative_href(report_root, busco.get("taxonomy_crosscheck"))
     if taxonomy_crosscheck:
         blocks.append(
             "<section class='card'>"
             "<h3>BUSCO taxonomy cross-check</h3>"
-            f"<p class='links'><a href='{escape(_relative_href(report_root, str(taxonomy_crosscheck)))}'>JSON</a></p>"
+            f"<p class='links'><a href='{escape(taxonomy_crosscheck)}'>JSON</a></p>"
             "</section>"
         )
     for name in ("cds", "genome"):
@@ -237,14 +231,20 @@ def _render_busco_section(report_root: Path, payload: dict[str, Any]) -> str:
                 f"processed={escape(json.dumps(counts.get('processed', {}), sort_keys=True))}"
                 "</p>"
             )
+        files = _render_plot_files(
+            report_root,
+            f"BUSCO {name}",
+            {
+                "TSV": comparison.get("comparison_tsv"),
+                "SVG": comparison.get("comparison_svg"),
+                "PDF": comparison.get("comparison_pdf"),
+            },
+        )
         blocks.append(
             "<section class='card'>"
             f"<h3>BUSCO {escape(name)}</h3>"
             f"<p>Lineage: <strong>{escape(str(comparison.get('lineage_dataset', 'n/a')))}</strong> | Mode: {escape(str(comparison.get('mode', 'n/a')))}</p>"
-            f"<p class='links'><a href='{escape(_relative_href(report_root, str(comparison.get('comparison_tsv', ''))))}'>TSV</a> | "
-            f"<a href='{escape(_relative_href(report_root, str(comparison.get('comparison_svg', ''))))}'>SVG</a> | "
-            f"<a href='{escape(_relative_href(report_root, str(comparison.get('comparison_pdf', ''))))}'>PDF</a></p>"
-            f"<div class='figure'><img src='{escape(_relative_href(report_root, str(comparison.get('comparison_svg', ''))))}' alt='BUSCO {escape(name)}'></div>"
+            f"{files}"
             f"{table_html}"
             f"{count_html}"
             "</section>"
@@ -291,9 +291,7 @@ def _render_validation_section(report_root: Path, payload: dict[str, Any]) -> st
     summary = None
     summary_candidates: list[Path] = []
     for value in dict.fromkeys(summary_path_values):
-        path = Path(value)
-        if not path.is_absolute():
-            path = (report_root.parent / path).resolve()
+        path = (report_root.parent / value).absolute()
         if path.is_file():
             summary_candidates.append(path)
     for path in sorted(
@@ -341,7 +339,7 @@ def _render_validation_section(report_root: Path, payload: dict[str, Any]) -> st
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
     if current_outputs:
-        parts.append(_render_link_list(report_root, current_outputs, existing_only=True))
+        parts.append(_render_link_list(report_root, current_outputs))
     parts.append("</section>")
     return "".join(parts)
 
@@ -442,7 +440,7 @@ def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
         ),
     ]
     maps = "".join(
-        _render_plot_block(report_root, item["title"], item["svg"], item["pdf"], None)
+        _render_plot_block(report_root, item["title"], item.get("svg"), item.get("pdf"), None)
         for flow in organelles for item in flow.get("gene_maps", [])
     )
     if maps:
@@ -564,7 +562,7 @@ def _write_html_report(config: MSSPackConfig) -> ReportArtifacts:
         index_html=output_root / "report" / "index.html",
     )
     html = _render_html(artifacts.root, payload, logs_dir)
-    if config.organelles:
+    if config.organelles and (output_root / "organelles" / "final" / "index.html").is_file():
         html = html.replace(
             "</body>",
             '<section><h2>Organelle MISC submission</h2>'

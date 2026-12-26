@@ -2,10 +2,25 @@ import json
 import os
 import tempfile
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import unquote, urljoin, urlsplit
 
-from msspack.report import run_html_report
+from msspack.report import _render_html, _render_pipeline_plots, run_html_report
+
+
+class _ReportLinks(HTMLParser):
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.urls: list[tuple[str, str]] = []
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for key, value in attrs:
+            if key in ("href", "src"):
+                self.urls.append((key, value or ""))
 
 
 def _write_minimal_config(base: Path) -> Path:
@@ -19,19 +34,138 @@ def _write_minimal_config(base: Path) -> Path:
 
 
 class ReportTests(unittest.TestCase):
-    def test_gene_flow_stacks_nuclear_then_each_organelle_before_other_plots(self):
-        from msspack.report import _render_pipeline_plots
+    def test_local_urls_resolve_to_original_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            report = root / "report"
+            logs = root / "logs"
+            plots = root / "plots #1"
+            for directory in (report, logs, plots):
+                directory.mkdir()
+            name = "sample:雪 +%23#?&'\""
+            annotation = root / f"{name}.txt"
+            validation = root / f"{name}.log"
+            svg = plots / f"{name}.svg"
+            comparison = report / f"{name}.svg"
+            taxonomy = root / f"{name}.json"
+            metrics = logs / f"{name}.metrics.json"
+            log = logs / f"{name}.log"
+            for path in (annotation, validation, svg, comparison, taxonomy, metrics, log):
+                path.write_text("{}", encoding="utf-8")
 
-        html = _render_pipeline_plots(Path("/tmp/report"), {"plots": {"pipeline": {
-            "gene_flow_svg": "/tmp/plots/nuclear.svg", "event_counts_svg": "/tmp/plots/events.svg",
-            "organelle_gene_flows": [
-                {"title": "Mitochondrion (mt)", "svg": "/tmp/plots/mt.svg", "gene_maps": [
-                    {"title": "Mitochondrion gene map", "svg": "/tmp/plots/mt-map.svg",
-                     "pdf": "/tmp/plots/mt-map.pdf"},
-                ]},
-                {"title": "Plastid (pt)", "svg": "/tmp/plots/pt.svg"},
-            ],
-        }}})
+            payload = {
+                "outputs": {"annotation": {"path": annotation.name}},
+                "validation": {"outputs": {"a & b": str(validation)}},
+                "plots": {"pipeline": {"gene_flow_svg": str(svg.relative_to(root))}},
+                "busco": {
+                    "enabled": True,
+                    "taxonomy_crosscheck": taxonomy.name,
+                    "comparisons": {"cds": {"comparison_svg": str(comparison)}},
+                },
+            }
+            html = _render_html(report, payload, logs)
+            self.assertIn("a &amp; b</a>", html)
+            index_url = (report / "index.html").as_uri()
+            targets = []
+            for attr, url in _ReportLinks(html).urls:
+                with self.subTest(url=url):
+                    self.assertFalse(url.startswith("/"))
+                    self.assertTrue(url.isascii())
+                    self.assertNotRegex(url, r"""[:+ ?#'"&]""")
+                    resolved = urlsplit(urljoin(index_url, url))
+                    self.assertEqual(resolved.scheme, "file")
+                    self.assertFalse(resolved.query or resolved.fragment)
+                    target = Path(unquote(resolved.path))
+                    self.assertTrue(target.is_file(), target)
+                    targets.append((attr, target))
+            files = (annotation, validation, svg, comparison, taxonomy, metrics, log)
+            self.assertCountEqual(
+                targets,
+                [("href", path) for path in files] + [("src", svg), ("src", comparison)],
+            )
+
+    def test_missing_artifacts_preserve_available_files_and_comparison_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "stage.metrics.json").write_text("{}", encoding="utf-8")
+            (logs / "stage.log").mkdir()
+            (logs / "directory.metrics.json").mkdir()
+            for name in ("run.fasta", "flow.pdf", "comparison.tsv"):
+                (root / name).touch()
+            payload = {
+                "outputs": {
+                    "annotation": {"path": "missing.txt"},
+                    "fasta": {"path": "run.fasta"},
+                },
+                "validation": {"outputs": {"parser_log": "logs"}},
+                "plots": {"pipeline": {
+                    "gene_flow_svg": "missing.svg",
+                    "gene_flow_pdf": "flow.pdf",
+                    "gene_flow_tsv": "logs",
+                    "event_counts_svg": "missing.svg",
+                }},
+                "busco": {
+                    "enabled": True,
+                    "taxonomy_crosscheck": "missing.json",
+                    "comparisons": {
+                        "cds": {
+                            "comparison_tsv": "comparison.tsv",
+                            "comparison_svg": "logs",
+                            "comparison_pdf": None,
+                            "metrics": {"input": {"complete": 123}},
+                        },
+                        "genome": {"counts": {"processed": {"complete": 456}}},
+                    },
+                },
+            }
+            html = _render_html(root / "report", payload, logs)
+            self.assertCountEqual(
+                _ReportLinks(html).urls,
+                [
+                    ("href", "../run.fasta"),
+                    ("href", "../flow.pdf"),
+                    ("href", "../comparison.tsv"),
+                    ("href", "../logs/stage.metrics.json"),
+                ],
+            )
+            self.assertNotIn("<img", html)
+            self.assertNotIn("Pipeline event counts", html)
+            self.assertNotIn("BUSCO taxonomy cross-check", html)
+            self.assertIn("BUSCO cds", html)
+            self.assertIn("<td>123</td>", html)
+            self.assertIn("BUSCO genome", html)
+            self.assertIn("&quot;complete&quot;: 456", html)
+
+    def test_configured_organelle_requires_an_existing_report_to_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            config_path = _write_minimal_config(base)
+            with config_path.open("a", encoding="utf-8") as config:
+                config.write('\n[[organelles]]\nname = "pt"\norganelle = "plastid"\nfasta = "pt.fa"\n')
+            root = base / "build" / "Demo"
+            (root / "logs").mkdir(parents=True)
+            (root / "build-manifest.json").write_text("{}", encoding="utf-8")
+            with patch("msspack.report.run_pipeline_plots"):
+                report = run_html_report(config_path)
+            self.assertNotIn("organelles/final/index.html", report.index_html.read_text(encoding="utf-8"))
+
+    def test_gene_flow_stacks_nuclear_then_each_organelle_before_other_plots(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "plots").mkdir()
+            for name in ("nuclear", "events", "mt", "mt-map", "pt"):
+                (root / "plots" / f"{name}.svg").touch()
+            html = _render_pipeline_plots(root / "report", {"plots": {"pipeline": {
+                "gene_flow_svg": "plots/nuclear.svg", "event_counts_svg": "plots/events.svg",
+                "organelle_gene_flows": [
+                    {"title": "Mitochondrion (mt)", "svg": "plots/mt.svg", "gene_maps": [
+                        {"title": "Mitochondrion gene map", "svg": "plots/mt-map.svg"},
+                    ]},
+                    {"title": "Plastid (pt)", "svg": "plots/pt.svg"},
+                ],
+            }}})
         self.assertEqual(html.count("<h3>Pipeline gene flow</h3>"), 1)
         self.assertLess(html.index("Nuclear genome"), html.index("Mitochondrion (mt)"))
         self.assertLess(html.index("Mitochondrion (mt)"), html.index("Plastid (pt)"))
