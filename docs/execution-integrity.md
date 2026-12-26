@@ -97,10 +97,25 @@ new upstream database release: changing the configured source is still explicit.
 CDD support-file versions are checked against their expected content hashes and
 provenance before reuse; corrupt versions are rebuilt under the version lock.
 
-Use `run --force-compute` when deliberately recomputing analyses. Downloaded
-databases and published generations are retained. The atomic publication contract
-applies to the final submission files; analysis logs, plots and the top-level
-build manifest describe the latest attempted operation.
+`run --force-compute` keeps existing stage caches until preflight passes. When a
+stage runs, it invalidates only its own record in the `.msspack-cache` directory
+beside its first declared output. A successful stage writes a fresh record. For
+example, pack can reuse unchanged preparation completed by BUSCO earlier in the
+same forced run. A failure leaves unvisited records intact.
+
+The refresh applies to this run's output directory and includes parallel
+validation jobs and plots. It ends even if a job fails. Independent projects
+and subsequent ordinary runs still use the usual content checks for reuse.
+
+The workflow never searches the output tree for directories named
+`.msspack-cache`. It preserves unrelated files, nested project caches, downloaded
+databases and published generations. Force refuses unsafe broad roots, overlaps
+with managed database or tool directories, and links that redirect the configured
+output, active stage outputs or cache records, including links in their parents.
+The published `final/` pointer and standard macOS aliases such as `/tmp` for
+`/private/tmp` remain supported. Atomic publication applies to
+the final submission files. Analysis logs, plots and the top-level build manifest
+describe the latest attempted operation.
 
 A waiter may recover a shared database lock after confirming the local owner
 exited or its host rebooted. An expired heartbeat is diagnostic. At timeout,

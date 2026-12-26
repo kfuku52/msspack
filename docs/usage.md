@@ -211,8 +211,9 @@ standalone commands can retain earlier orchestration metadata, so also check
 timestamps. Final-file existence alone cannot establish that the latest run passed.
 
 Unchanged reruns reuse stage caches; reruns may publish another complete final
-generation. `--force-compute` invalidates analysis caches, retains databases and
-published generations, and reruns enabled work. It is not an output cleanup command.
+generation. After preflight passes, `--force-compute` reruns enabled analyses
+and refreshes their cache records. It retains databases, published generations
+and caches for skipped work.
 `init` and `demo` refuse to replace their files unless `--force` is passed; demo
 force replaces bundled files rather than clearing unrelated files or old results.
 `prepare-update` requires a new output directory. See

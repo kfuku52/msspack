@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import tempfile
 import time
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from .databases import (
     write_database_manifest,
 )
 from .doctor import doctor_succeeded, render_doctor_report, run_doctor
+from .execution import STAGE_CACHE_DIR, SYSTEM_ALIASES, check_force_path, recompute_stages
 from .output_state import output_directory_lock, publication_state
 from .pipeline import PipelineOutputs, run_pipeline
 from .pipeline_plots import PipelinePlotArtifacts, run_pipeline_plots
@@ -35,26 +35,29 @@ class RunArtifacts:
     duration_seconds: float
 
 
-def _invalidate_compute_cache(
+def _check_force_compute_root(
     output_root: Path,
     *,
     protected_paths: tuple[Path, ...],
     protected_trees: tuple[Path, ...] = (),
-) -> int:
-    resolved_root = output_root.expanduser().resolve()
+) -> None:
+    output_root = output_root.expanduser()
+    check_force_path(output_root)
+    resolved_root = output_root.resolve()
     filesystem_root = Path(resolved_root.anchor)
     unsafe_roots = {
         filesystem_root,
         Path.home().resolve(),
         Path(tempfile.gettempdir()).resolve(),
+        *SYSTEM_ALIASES.values(),
     }
-    if resolved_root in unsafe_roots or len(resolved_root.parts) <= 2:
+    if resolved_root in unsafe_roots or resolved_root.parent == filesystem_root:
         raise MSSPackError(
-            f"Refusing to recursively clear compute caches from an unsafe output root: "
+            f"Refusing to clear compute caches from an unsafe output root: "
             f"{resolved_root}"
         )
     for tree in protected_trees:
-        if resolved_root.is_relative_to(tree.resolve()):
+        if resolved_root.is_relative_to(tree.expanduser().resolve()):
             raise MSSPackError(f"Refusing to clear compute caches inside a protected directory: {tree}")
     for protected_path in (*protected_paths, *protected_trees):
         resolved_protected = protected_path.expanduser().resolve()
@@ -64,18 +67,30 @@ def _invalidate_compute_cache(
                 f"protected path: output={resolved_root}, protected={resolved_protected}"
             )
 
-    removed = 0
-    if not resolved_root.is_dir():
-        return removed
-    for cache_dir in sorted(resolved_root.rglob(".msspack-cache"), reverse=True):
-        if cache_dir.is_symlink():
-            cache_dir.unlink()
-        elif cache_dir.is_dir():
-            shutil.rmtree(cache_dir)
-        else:
-            continue
-        removed += 1
-    return removed
+
+def _check_force_compute_links(
+    config: MSSPackConfig, *, run_busco: bool, write_report: bool,
+) -> None:
+    # Fail before creating work areas, clearing BUSCO files or publishing.
+    # The cache layer also checks each actual record and all declared outputs.
+    root = config.output_dir
+    owners = [root / "intermediate", root / "logs", root / ".msspack-work/final", root / "plots"]
+    if run_busco:
+        for mode, enabled in (("cds", config.busco.run_cds), ("genome", config.busco.run_genome)):
+            if enabled:
+                group = root / "busco" / mode
+                owners.append(group)
+                check_force_path(group / "raw")
+                for stage in ("input", "processed"):
+                    check_force_path(group / "logs" / f"{stage}.log")
+    for owner in owners:
+        check_force_path(owner / STAGE_CACHE_DIR)
+    check_force_path(root / ".msspack-generations")
+    if config.organelles:
+        for directory in (".msspack-work", "logs", ".msspack-generations"):
+            check_force_path(root / "organelles" / directory)
+    if write_report:
+        check_force_path(root / "report")
 
 
 def _preflight(
@@ -170,6 +185,17 @@ def run_all(
     started = time.perf_counter()
     with database_directory_override(database_dir):
         config = load_config(config_file)
+        if force_compute:
+            # Relative and default outputs are already resolved by config.output_dir.
+            output = config.project.output_dir
+            path = Path(output).expanduser() if output else Path("build") / config.project.name
+            check_force_path(config.base_dir / path)
+            _check_force_compute_root(
+                config.output_dir,
+                protected_paths=(config.base_dir,),
+                protected_trees=(config.database_dir, config.busco_database_dir, config.cache_dir),
+            )
+            check_force_path(config.output_dir / ".msspack-output.lock")
         with output_directory_lock(config.output_dir):
             database_status = collect_database_status(config)
             manifest_path = config.output_dir / "build-manifest.json"
@@ -178,16 +204,6 @@ def run_all(
                 config.pipeline.validate_with_parser
                 or config.pipeline.validate_with_transchecker
             )
-            if force_compute:
-                _invalidate_compute_cache(
-                    config.output_dir,
-                    protected_paths=(config.base_dir,),
-                    protected_trees=(
-                        config.database_dir,
-                        config.busco_database_dir,
-                        config.cache_dir,
-                    ),
-                )
             _update_run_manifest(
                 manifest_path,
                 status="running",
@@ -205,17 +221,23 @@ def run_all(
                     validate=effective_validation,
                     run_busco=effective_busco,
                 )
-
-                busco_artifacts: BuscoArtifacts | None = None
-                if effective_busco:
-                    busco_artifacts = run_busco_comparison(
-                        config_file,
-                        force=force_compute,
-                        prepare_only=True,
+                if force_compute:
+                    _check_force_compute_links(
+                        config, run_busco=effective_busco, write_report=write_report,
                     )
 
-                pipeline_outputs = run_pipeline(config_file, validate=validate)
-                plot_artifacts = run_pipeline_plots(config_file, force=force_compute)
+                with recompute_stages(config.output_dir if force_compute else None):
+                    busco_artifacts: BuscoArtifacts | None = None
+                    if effective_busco:
+                        busco_artifacts = run_busco_comparison(
+                            config_file,
+                            force=force_compute,
+                            prepare_only=True,
+                        )
+
+                    pipeline_outputs = run_pipeline(config_file, validate=validate)
+                    # Stage refresh also covers plots, without unlinking them up front.
+                    plot_artifacts = run_pipeline_plots(config_file)
                 database_status = pipeline_outputs.database_status or collect_database_status(config)
                 # Refresh existing shared snapshots for the 0.8.x migration period.
                 if database_status.mode == "project" or (database_status.root / "manifest.json").is_file():

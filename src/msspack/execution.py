@@ -5,8 +5,11 @@ import importlib.metadata
 import importlib.util
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
@@ -14,7 +17,49 @@ from .utils import MSSPackError, file_digest, which, write_text
 
 NamedJob = tuple[str, Callable[[], object]]
 CACHE_SCHEMA_VERSION = 3
+STAGE_CACHE_DIR = ".msspack-cache"
+SYSTEM_ALIASES = {
+    Path("/") / name: Path("/private") / name for name in ("tmp", "var", "etc")
+} if sys.platform == "darwin" else {}
 _FILE_FINGERPRINT_CACHE: dict[tuple[str, int, int, int], dict[str, object]] = {}
+
+
+@dataclass
+class _StageRefresh:
+    root: Path | None
+    refreshed: set[Path]
+
+
+_refresh: ContextVar[_StageRefresh | None] = ContextVar("msspack_stage_refresh", default=None)
+
+
+@contextmanager
+def recompute_stages(root: Path | None) -> Iterator[None]:
+    """Refresh each output set once for this run. None selects ordinary reuse."""
+    run = _StageRefresh(root, set())
+    previous = _refresh.set(run)
+    try:
+        yield
+    finally:
+        run.root = None  # Expire the run in any surviving copies of this context too.
+        _refresh.reset(previous)
+
+
+def _refreshed_for(path: Path) -> set[Path] | None:
+    run = _refresh.get()
+    if run is not None and run.root is not None and path.is_relative_to(run.root):
+        return run.refreshed
+    return None
+
+
+def check_force_path(path: Path) -> None:
+    """Reject redirected writes, including through a dangling parent link."""
+    for part in (*reversed(path.parents), path):
+        if not part.is_symlink():
+            continue
+        if part in SYSTEM_ALIASES and part.resolve() == SYSTEM_ALIASES[part]:
+            continue
+        raise MSSPackError(f"Refusing to force compute through a symlink: {part}")
 
 
 @cache
@@ -119,9 +164,16 @@ def _normalized_cache_key(
 
 
 def _cache_state_path(outputs: list[Path]) -> Path:
+    forced = _refreshed_for(outputs[0]) is not None
+    if forced:
+        for output in outputs:
+            check_force_path(output)
     identity = "\0".join(str(path.resolve()) for path in outputs)
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-    return outputs[0].parent / ".msspack-cache" / f"{digest}.json"
+    path = outputs[0].parent / STAGE_CACHE_DIR / f"{digest}.json"
+    if forced:
+        check_force_path(path)
+    return path
 
 
 def _read_cache_state(path: Path) -> dict[str, object] | None:
@@ -144,7 +196,11 @@ def is_up_to_date(
 ) -> bool:
     if not outputs:
         return False
-    state = _read_cache_state(_cache_state_path(outputs))
+    state_path = _cache_state_path(outputs)
+    refreshed = _refreshed_for(state_path)
+    if refreshed is not None and state_path not in refreshed:
+        return False
+    state = _read_cache_state(state_path)
     if state is None:
         return False
     output_fingerprints = _fingerprints(outputs)
@@ -177,6 +233,9 @@ def _write_cache_state(
     }
     state_path = _cache_state_path(outputs)
     write_text(state_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    refreshed = _refreshed_for(state_path)
+    if refreshed is not None:
+        refreshed.add(state_path)
 
 
 def run_if_needed(
@@ -246,7 +305,8 @@ def run_named_jobs(jobs: list[NamedJob], *, parallel: bool) -> None:
         max_workers=len(jobs),
         thread_name_prefix="msspack-validate",
     ) as executor:
-        future_to_name = {executor.submit(action): name for name, action in jobs}
+        # Validation workers recheck the cache after the initial scheduling decision.
+        future_to_name = {executor.submit(copy_context().run, action): name for name, action in jobs}
         for future in as_completed(future_to_name):
             try:
                 future.result()

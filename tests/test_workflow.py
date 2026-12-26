@@ -2,8 +2,11 @@ import contextlib
 import gzip
 import io
 import json
+import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,14 +15,236 @@ from msspack.busco import BuscoArtifacts
 from msspack.cli import main
 from msspack.databases import DatabaseStatus
 from msspack.demo import write_demo_dataset
+from msspack.execution import append_job_if_needed, run_if_needed, run_named_jobs
 from msspack.pipeline import PipelineOutputs
 from msspack.pipeline_plots import PipelinePlotArtifacts, run_pipeline_plots
 from msspack.report import ReportArtifacts
 from msspack.utils import MSSPackError
-from msspack.workflow import _invalidate_compute_cache, run_all
+from msspack.workflow import _check_force_compute_root, run_all
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_force_compute_is_local_to_run_and_expires_on_parallel_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+            base = write_demo_dataset(Path(tmp) / "demo")
+            root = base / "build/MSSPackDemo"
+            logs = root / "logs"
+            logs.mkdir(parents=True)
+            other = Path(tmp) / "other"
+            untouched = logs / "untouched"
+
+            def stage(path: Path) -> bool:
+                return run_if_needed(outputs=[path], dependencies=[], action=lambda: path.write_text("ok"))
+
+            for path in (other, untouched, logs / "parser", logs / "transchecker"):
+                self.assertTrue(stage(path))
+            self.assertFalse(pool.submit(stage, untouched).result())
+            completed = []
+            contexts = []
+
+            def validate(*args, **kwargs):
+                contexts.append(copy_context())
+                self.assertFalse(pool.submit(stage, untouched).result())
+                self.assertFalse(stage(other))
+
+                def check(path: Path) -> None:
+                    completed.append(path.name)
+                    if path.name == "parser":
+                        raise MSSPackError("parser failed")
+                    path.write_text("ok")
+
+                jobs = []
+                for name in ("parser", "transchecker"):
+                    append_job_if_needed(
+                        jobs, name=name, outputs=[logs / name], dependencies=[],
+                        action=lambda path=logs / name: check(path),
+                    )
+                run_named_jobs(jobs, parallel=True)
+
+            with patch("msspack.workflow.run_pipeline", side_effect=validate), self.assertRaisesRegex(
+                MSSPackError, "parser failed"
+            ):
+                run_all(base / "config.toml", force_compute=True, run_busco=False, validate=False)
+            self.assertCountEqual(completed, ["parser", "transchecker"])
+            self.assertFalse(stage(untouched))
+            self.assertFalse(contexts[0].run(stage, untouched))
+            self.assertFalse(stage(logs / "transchecker"))
+            self.assertTrue(stage(logs / "parser"))
+
+    def test_force_checks_actual_stage_outputs_and_cache_before_mutation(self) -> None:
+        for relative in ("owner", "owner/.msspack-cache", "owner/secondary", "record"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as tmp:
+                base = write_demo_dataset(Path(tmp) / "demo")
+                root = base / "build/MSSPackDemo"
+                owner = root / "owner"
+                owner.mkdir(parents=True)
+                outputs = [owner / "primary", owner / "secondary"]
+                for output in outputs:
+                    output.write_text("keep")
+                run_if_needed(outputs=outputs, dependencies=[], action=lambda: None)
+                (record,) = (owner / ".msspack-cache").iterdir()
+                original = record.read_bytes()
+                link = record if relative == "record" else root / relative
+                target = link.rename(Path(tmp) / "target")
+                link.symlink_to(target, target_is_directory=target.is_dir())
+
+                def pack(*args, paths=outputs, **kwargs):
+                    run_if_needed(outputs=paths, dependencies=[], action=lambda: self.fail("unsafe write"))
+
+                with patch("msspack.workflow.run_pipeline", side_effect=pack), self.assertRaisesRegex(
+                    MSSPackError, "symlink"
+                ):
+                    run_all(base / "config.toml", force_compute=True, run_busco=False, validate=False)
+                self.assertEqual(record.read_bytes(), original)
+                self.assertTrue(link.is_symlink())
+
+    def test_force_preserves_linked_plot_and_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = write_demo_dataset(Path(tmp) / "demo")
+            config = base / "config.toml"
+            plot = run_all(config, run_busco=False, validate=False).plots.summary_json
+            target = plot.rename(Path(tmp) / "saved")
+            saved = target.read_bytes()
+            plot.symlink_to(target)
+            with self.assertRaisesRegex(MSSPackError, "symlink"):
+                run_all(config, force_compute=True, run_busco=False, validate=False)
+            self.assertTrue(plot.is_symlink())
+            self.assertEqual(target.read_bytes(), saved)
+
+    def test_force_checks_expanded_root_and_allows_inactive_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = write_demo_dataset(Path(tmp) / "demo")
+            config = base / "config.toml"
+            config.write_text(config.read_text().replace("build/MSSPackDemo", "~/build/demo"))
+            home = Path(tmp).resolve()
+            if sys.platform == "darwin" and home.is_relative_to("/private/tmp"):
+                home = Path("/tmp") / home.relative_to("/private/tmp")
+            target = Path(tmp) / "target"
+            target.mkdir()
+            with patch.dict("os.environ", HOME=str(home), USERPROFILE=str(home)):
+                self.assertEqual(Path("~").expanduser(), home)
+                parent = home / "build"
+                parent.symlink_to(target, target_is_directory=True)
+                with self.assertRaisesRegex(MSSPackError, "symlink"):
+                    run_all(config, force_compute=True, run_busco=False, validate=False)
+                self.assertEqual(list(target.iterdir()), [])
+                parent.unlink()
+                root = parent / "demo"
+                root.mkdir(parents=True)
+                (root / "report").symlink_to(target, target_is_directory=True)
+                (root / "busco").symlink_to(target, target_is_directory=True)
+                result = run_all(
+                    config, force_compute=True, run_busco=False, validate=False, write_report=False,
+                )
+                self.assertEqual(result.pipeline.root.resolve(), root.resolve())
+                self.assertEqual(list(target.iterdir()), [])
+
+    def test_force_checks_default_output_before_resolving_project_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = write_demo_dataset(Path(tmp) / "demo")
+            config = base / "config.toml"
+            target = base / "build/other"
+            target.mkdir(parents=True)
+            alias = base / "build/alias"
+            alias.symlink_to(target, target_is_directory=True)
+            config.write_text(config.read_text().replace(
+                'name = "MSSPackDemo"\noutput_dir = "build/MSSPackDemo"',
+                f'name = {json.dumps(str(alias))}',
+            ))
+            with self.assertRaisesRegex(MSSPackError, "symlink"):
+                run_all(config, force_compute=True, run_busco=False, validate=False)
+            self.assertEqual(list(target.iterdir()), [])
+
+    def test_force_compute_rebuilds_only_active_stages_and_preserves_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = write_demo_dataset(Path(tmp) / "demo")
+            config = base / "config.toml"
+            root = base / "build/MSSPackDemo"
+            # Even a real cache directory may contain files the workflow doesn't own.
+            genome = root / "intermediate/.msspack-cache/genome.fa"
+            genome.parent.mkdir(parents=True)
+            original = (base / "genome.fa").read_bytes()
+            genome.write_bytes(original)
+            config.write_text(config.read_text().replace('"genome.fa"', f'"{genome.relative_to(base)}"'))
+
+            def run(force: bool) -> dict:
+                result = run_all(config, run_busco=False, validate=False, force_compute=force)
+                return json.loads(result.pipeline.manifest_path.read_text())["stage_summary"]
+
+            first = run(False)
+            self.assertGreater(first["count"], 0)
+            generation = (root / "final").resolve()
+            published = {p: p.read_bytes() for p in generation.iterdir() if p.is_file()}
+            keep = [
+                parent / ".msspack-cache/other.json" for parent in (
+                    root / "nested/intermediate", root / "logs", root / "busco/cds",
+                    root / "organelles/logs/candidate-old", root / ".msspack-generations/old",
+                    root / ".msspack-work/final", root / "plots",
+                )
+            ]
+            for path in keep:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("keep")
+            link = root / "nested/.msspack-cache"
+            link.symlink_to(genome.parent, target_is_directory=True)
+
+            forced = run(True)
+            self.assertEqual(forced["ran"], first["count"])
+            self.assertEqual(forced["reused"], 0)
+            self.assertEqual(genome.read_bytes(), original)
+            self.assertTrue(link.is_symlink())
+            for path in keep:
+                self.assertEqual(path.read_text(), "keep")
+            for path, contents in published.items():
+                self.assertEqual(path.read_bytes(), contents)
+            normal = run(False)
+            self.assertEqual(normal["ran"], 0)
+            self.assertEqual(normal["reused"], first["count"])
+
+    def test_force_compute_keeps_good_cache_on_failed_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = write_demo_dataset(Path(tmp) / "demo")
+            config = base / "config.toml"
+            with config.open("a") as handle:
+                handle.write('\n[busco]\ncommand = "msspack-test-missing-busco"\n')
+            result = run_all(config, run_busco=False, validate=False)
+            records = list((result.pipeline.intermediate / ".msspack-cache").glob("*.json"))
+            self.assertTrue(records)
+            saved = {path: path.read_bytes() for path in records}
+            with self.assertRaisesRegex(MSSPackError, "Preflight checks failed"):
+                run_all(config, force_compute=True, validate=False)
+            manifest = json.loads(result.pipeline.manifest_path.read_text())
+            self.assertEqual(manifest["run"]["status"], "failed")
+            for path, contents in saved.items():
+                self.assertEqual(path.read_bytes(), contents)
+
+    def test_force_compute_rejects_linked_cache_directories_and_parents(self) -> None:
+        for relative in (
+            "..", ".", "intermediate/.msspack-cache", "logs", "logs/.msspack-cache", ".msspack-work",
+            ".msspack-work/final", ".msspack-generations", "plots", "report",
+            "busco", "busco/cds", "busco/cds/logs/input.log", "busco/genome/.msspack-cache",
+        ):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as tmp:
+                base = write_demo_dataset(Path(tmp) / "demo")
+                config = base / "config.toml"
+                with config.open("a") as handle:
+                    handle.write('\n[busco]\nrun_genome = true\ncommand = "msspack-test-missing-busco"\n')
+                root = base / "build/MSSPackDemo"
+                target = Path(tmp) / "other-project"
+                marker = target / ".msspack-cache/keep.json"
+                marker.parent.mkdir(parents=True)
+                marker.write_text("keep")
+                link = (root / relative).resolve()
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target, target_is_directory=True)
+                with patch("msspack.workflow._preflight"), patch(
+                    "msspack.workflow.run_busco_comparison", side_effect=AssertionError("unsafe path")
+                ), self.assertRaisesRegex(MSSPackError, "symlink"):
+                    run_all(config, force_compute=True, validate=False)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(marker.read_text(), "keep")
+                self.assertEqual(list(target.iterdir()), [marker.parent])
+
     def test_full_demo_reuses_prepared_plots_for_html_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             config = write_demo_dataset(Path(tmp) / "demo") / "config.toml"
@@ -60,9 +285,36 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             output_root = root / "build" / "Demo"
-            cache_dir = output_root / "intermediate" / ".msspack-cache"
-            cache_dir.mkdir(parents=True)
-            (cache_dir / "cached.json").write_text("{}\n", encoding="utf-8")
+            prepared = output_root / "intermediate" / "prepared"
+            prepared.parent.mkdir(parents=True)
+            log_dir = output_root / "logs"
+            log_dir.mkdir()
+
+            def prepare() -> bool:
+                return run_if_needed(outputs=[prepared], dependencies=[],
+                                     action=lambda: prepared.write_text("ready"))
+
+            validated = []
+
+            def check(path: Path) -> None:
+                validated.append(path.name)
+                path.write_text("done")
+
+            def validate() -> None:
+                jobs = []
+                for name in ("parser", "transchecker"):
+                    log = log_dir / name
+                    append_job_if_needed(
+                        jobs, name=name, outputs=[log], dependencies=[prepared],
+                        action=lambda path=log: check(path),
+                    )
+                run_named_jobs(jobs, parallel=True)
+
+            self.assertTrue(prepare())
+            validate()
+            self.assertCountEqual(validated, ["parser", "transchecker"])
+            validated.clear()
+            self.assertFalse(prepare())
             database_root = root / "shared-db"
             database_root.mkdir()
             (database_root / "keep.db").write_text("keep\n", encoding="utf-8")
@@ -106,10 +358,12 @@ class WorkflowTests(unittest.TestCase):
             status = DatabaseStatus(root=database_root, mode="shared", resources=())
             config = SimpleNamespace(
                 output_dir=output_root,
+                project=SimpleNamespace(output_dir="build/Demo"),
                 base_dir=root,
                 database_dir=database_root,
                 busco_database_dir=database_root / "busco",
                 cache_dir=root / "tools-cache",
+                organelles=[],
                 busco=SimpleNamespace(run_cds=True, run_genome=False),
                 pipeline=SimpleNamespace(
                     validate_with_parser=True,
@@ -118,14 +372,26 @@ class WorkflowTests(unittest.TestCase):
             )
             calls: list[str] = []
 
+            def run_busco(*args, **kwargs):
+                calls.append("busco")
+                self.assertTrue(prepare())
+                return busco
+
+            def pack(*args, **kwargs):
+                calls.append("pipeline")
+                self.assertFalse(prepare())
+                validate()
+                self.assertCountEqual(validated, ["parser", "transchecker"])
+                return pipeline
+
             with patch("msspack.workflow.load_config", return_value=config), patch(
                 "msspack.workflow._preflight",
             ), patch(
                 "msspack.workflow.run_busco_comparison",
-                side_effect=lambda *_args, **_kwargs: calls.append("busco") or busco,
+                side_effect=run_busco,
             ) as busco_mock, patch(
                 "msspack.workflow.run_pipeline",
-                side_effect=lambda *_args, **_kwargs: calls.append("pipeline") or pipeline,
+                side_effect=pack,
             ), patch(
                 "msspack.workflow.run_pipeline_plots",
                 side_effect=lambda *_args, **_kwargs: calls.append("plots") or plots,
@@ -150,7 +416,7 @@ class WorkflowTests(unittest.TestCase):
                 force=True,
                 prepare_only=True,
             )
-            self.assertFalse(cache_dir.exists())
+            self.assertFalse(prepare())
             self.assertEqual((database_root / "keep.db").read_text(encoding="utf-8"), "keep\n")
             self.assertEqual(artifacts.report, report)
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -167,20 +433,20 @@ class WorkflowTests(unittest.TestCase):
             (cache_dir / "cached.json").write_text("{}\n", encoding="utf-8")
 
             with self.assertRaises(MSSPackError):
-                _invalidate_compute_cache(
+                _check_force_compute_root(
                     root,
                     protected_paths=(root / "project",),
                 )
 
             with self.assertRaises(MSSPackError):
-                _invalidate_compute_cache(
+                _check_force_compute_root(
                     root / "project", protected_paths=(), protected_trees=(root,),
                 )
             self.assertTrue(cache_dir.is_dir())
 
     def test_force_compute_refuses_system_temporary_root(self) -> None:
         with self.assertRaises(MSSPackError):
-            _invalidate_compute_cache(
+            _check_force_compute_root(
                 Path(tempfile.gettempdir()),
                 protected_paths=(),
             )
