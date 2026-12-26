@@ -4,7 +4,7 @@ import argparse
 from collections.abc import Callable
 from typing import cast
 
-from .coordinate_duplicates import COORDINATE_DUPLICATE_POLICIES
+from .coordinate_policies import COORDINATE_DUPLICATE_POLICIES
 from .internal_cli_handlers import (
     drop_duplicate_coordinate_gene_handler,
     extract_cds_handler,

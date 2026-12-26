@@ -1,6 +1,8 @@
 import contextlib
 import io
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,13 +11,67 @@ from unittest.mock import patch
 
 from msspack import __version__
 from msspack.busco import BuscoArtifacts
-from msspack.cli import main
+from msspack.cli import _build_parser, main
+from msspack.coordinate_duplicates import COORDINATE_DUPLICATE_POLICIES
 from msspack.databases import DatabaseStatus
 from msspack.doctor import Check
 from msspack.workflow import RunArtifacts
 
 
 class CliTests(unittest.TestCase):
+    def test_lightweight_commands_avoid_pipeline_imports(self) -> None:
+        # Start fresh for each command because the test suite imports the workflow itself.
+        probe = """
+import sys
+from msspack.cli import main
+
+try:
+    raise SystemExit(main())
+finally:
+    for name in (
+        "Bio", "reportlab", "msspack.config", "msspack.config_models",
+        "msspack.pipeline", "msspack.pipeline_actions", "msspack.workflow",
+    ):
+        if name in sys.modules:
+            print(f"unexpected import: {name}", file=sys.stderr)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fasta = root / "input.fa"
+            fasta.write_text(">seq1\nACGTNN\n", encoding="utf-8")
+            output = root / "trimmed.fa"
+            for args in (
+                ["--version"],
+                ["--help"],
+                ["run", "--help"],
+                ["internal", "drop-duplicate-coordinate-gene", "--help"],
+                ["init", str(root / "config.toml")],
+                ["demo", "--output", str(root / "demo")],
+                ["tools", "list", "--cache-dir", tmp],
+                ["internal", "remove-trailing-ns", "--input", str(fasta), "--output", str(output)],
+            ):
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        [sys.executable, "-c", probe, *args], capture_output=True, text=True
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+            self.assertEqual(output.read_text(encoding="utf-8"), ">seq1\nACGT\n")
+
+    def test_internal_duplicate_policy_choices_match_pipeline(self) -> None:
+        parser = _build_parser()
+        args = [
+            "internal", "drop-duplicate-coordinate-gene",
+            "--input", "in.gff", "--fasta", "in.fa", "--output", "out.gff",
+        ]
+        self.assertEqual(parser.parse_args(args).policy, "longest_valid_cds")
+        for policy in COORDINATE_DUPLICATE_POLICIES:
+            with self.subTest(policy=policy):
+                self.assertEqual(parser.parse_args([*args, "--policy", policy]).policy, policy)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            parser.parse_args([*args, "--policy", "unsupported"])
+        self.assertEqual(raised.exception.code, 2)
+
     def test_main_version_prints_package_version(self) -> None:
         stdout = io.StringIO()
 
@@ -118,7 +174,7 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
         checks = [Check("required", False, "missing", required=True)]
         with (
-            patch("msspack.cli.run_doctor", return_value=checks),
+            patch("msspack.doctor.run_doctor", return_value=checks),
             contextlib.redirect_stdout(stdout),
         ):
             exit_code = main(["doctor"])
@@ -133,7 +189,7 @@ class CliTests(unittest.TestCase):
         )
         stdout = io.StringIO()
 
-        with patch("msspack.cli.run_pipeline", return_value=outputs) as mocked:
+        with patch("msspack.pipeline.run_pipeline", return_value=outputs) as mocked:
             with contextlib.redirect_stdout(stdout):
                 exit_code = main(["pack", "--config", "/tmp/demo.toml", "--no-validate"])
 
@@ -167,7 +223,7 @@ class CliTests(unittest.TestCase):
         )
         stdout = io.StringIO()
 
-        with patch("msspack.cli.run_all", return_value=artifacts) as mocked:
+        with patch("msspack.workflow.run_all", return_value=artifacts) as mocked:
             with contextlib.redirect_stdout(stdout):
                 exit_code = main(
                     [
@@ -263,9 +319,9 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
 
         with (
-            patch("msspack.cli.run_busco_comparison", return_value=artifacts) as mocked,
+            patch("msspack.busco.run_busco_comparison", return_value=artifacts) as mocked,
             patch(
-                "msspack.cli.summarize_busco_artifacts",
+                "msspack.busco.summarize_busco_artifacts",
                 return_value=[
                     "cds\tlineage=eudicotyledons_odb12\tcomplete=95.3->95.2",
                     "genome\tlineage=eudicotyledons_odb12\tcomplete=98.0->98.0",
@@ -331,9 +387,9 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
 
         with (
-            patch("msspack.cli.run_busco_comparison", return_value=artifacts),
+            patch("msspack.busco.run_busco_comparison", return_value=artifacts),
             patch(
-                "msspack.cli.summarize_busco_artifacts",
+                "msspack.busco.summarize_busco_artifacts",
                 return_value=["cds\tlineage=eudicotyledons_odb12\tcomplete=95.3->95.2"],
             ),
         ):
@@ -361,7 +417,7 @@ class CliTests(unittest.TestCase):
         }
         stdout = io.StringIO()
 
-        with patch("msspack.cli.validate_existing", return_value=validation_outputs) as mocked:
+        with patch("msspack.validation.validate_existing", return_value=validation_outputs) as mocked:
             with contextlib.redirect_stdout(stdout):
                 exit_code = main(
                     [
@@ -391,7 +447,7 @@ class CliTests(unittest.TestCase):
         stderr = io.StringIO()
 
         with patch(
-            "msspack.cli.install_component",
+            "msspack.ddbj_tools.install_component",
             side_effect=lambda component, **_kwargs: type(
                 "Install", (), {"component": component, "version": "1.0", "root": Path("/tmp")}
             )(),

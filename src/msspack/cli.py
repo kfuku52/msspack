@@ -1,30 +1,17 @@
 from __future__ import annotations
 
 import argparse
-import importlib.resources
 import sys
 from pathlib import Path
 
 from . import __version__
-from .busco import run_busco_comparison, summarize_busco_artifacts
-from .config import load_config
-from .databases import collect_database_status, render_database_status
-from .ddbj_tools import DDBJ_LICENSE_URL, install_component, list_installed
-from .demo import write_demo_dataset
-from .doctor import doctor_succeeded, render_doctor_report, run_doctor
 from .internal_cli import add_internal_parser, handle_internal
-from .organelles import prepare_organelles
-from .pipeline import run_pipeline
-from .pipeline_plots import run_pipeline_plots, summarize_pipeline_plots
-from .report import run_html_report
-from .submission_review import write_submission_review
-from .submission_update import prepare_update
 from .utils import MSSPackError, atomic_text_writer, replaceable_file_exists
-from .validation import validate_existing
-from .workflow import database_directory_override, run_all
 
 
 def _example_config_text() -> str:
+    import importlib.resources
+
     template = importlib.resources.files("msspack").joinpath("templates/msspack.example.toml")
     return (
         "# Replace the placeholder paths and submission metadata for your project.\n"
@@ -246,6 +233,8 @@ def _handle_init(args: argparse.Namespace) -> int:
 
 
 def _handle_demo(args: argparse.Namespace) -> int:
+    from .demo import write_demo_dataset
+
     output_root = write_demo_dataset(args.output, force=args.force)
     print(output_root)
     print(output_root / "config.toml")
@@ -254,6 +243,9 @@ def _handle_demo(args: argparse.Namespace) -> int:
 
 
 def _handle_doctor(args: argparse.Namespace) -> int:
+    from .config import load_config
+    from .doctor import doctor_succeeded, render_doctor_report, run_doctor
+
     config = load_config(args.config) if args.config else None
     checks = run_doctor(config)
     print(render_doctor_report(config, checks=checks))
@@ -261,6 +253,8 @@ def _handle_doctor(args: argparse.Namespace) -> int:
 
 
 def _handle_tools(args: argparse.Namespace) -> int:
+    from .ddbj_tools import DDBJ_LICENSE_URL, install_component, list_installed
+
     if args.tools_command == "install":
         print(
             "DDBJ validation tools are separately licensed; downloading or using them "
@@ -285,6 +279,8 @@ def _handle_tools(args: argparse.Namespace) -> int:
 
 
 def _handle_pack(args: argparse.Namespace) -> int:
+    from .pipeline import run_pipeline
+
     outputs = run_pipeline(args.config, validate=not args.no_validate)
     print(outputs.ann_path)
     print(outputs.fasta_path)
@@ -292,6 +288,8 @@ def _handle_pack(args: argparse.Namespace) -> int:
 
 
 def _handle_organelles(args: argparse.Namespace) -> int:
+    from .organelles import prepare_organelles
+
     outputs = prepare_organelles(args.config, validate=not args.no_validate,
                                 nuclear_annotation=args.nuclear_annotation)
     print(outputs.ann_path)
@@ -302,6 +300,9 @@ def _handle_organelles(args: argparse.Namespace) -> int:
 
 
 def _handle_run(args: argparse.Namespace) -> int:
+    from .databases import render_database_status
+    from .workflow import run_all
+
     artifacts = run_all(
         args.config,
         database_dir=args.db_dir,
@@ -321,6 +322,10 @@ def _handle_run(args: argparse.Namespace) -> int:
 
 
 def _handle_db(args: argparse.Namespace) -> int:
+    from .config import load_config
+    from .config_models import database_directory_override
+    from .databases import collect_database_status, render_database_status
+
     if args.db_command == "status":
         with database_directory_override(args.db_dir):
             status = collect_database_status(load_config(args.config))
@@ -330,6 +335,8 @@ def _handle_db(args: argparse.Namespace) -> int:
 
 
 def _handle_plot(args: argparse.Namespace) -> int:
+    from .pipeline_plots import run_pipeline_plots, summarize_pipeline_plots
+
     artifacts = run_pipeline_plots(args.config, force=args.force)
     print(artifacts.root)
     print(artifacts.summary_tsv)
@@ -350,6 +357,8 @@ def _handle_plot(args: argparse.Namespace) -> int:
 
 
 def _handle_report(args: argparse.Namespace) -> int:
+    from .report import run_html_report
+
     artifacts = run_html_report(args.config, force=args.force)
     print(artifacts.root)
     print(artifacts.index_html)
@@ -357,6 +366,8 @@ def _handle_report(args: argparse.Namespace) -> int:
 
 
 def _handle_busco(args: argparse.Namespace) -> int:
+    from .busco import run_busco_comparison, summarize_busco_artifacts
+
     outputs = run_busco_comparison(
         args.config,
         lineage_dataset=args.lineage_dataset or "",
@@ -384,6 +395,8 @@ def _handle_busco(args: argparse.Namespace) -> int:
 
 
 def _handle_validate(args: argparse.Namespace) -> int:
+    from .validation import validate_existing
+
     outputs = validate_existing(
         config_file=args.config,
         ann_path=args.ann,
@@ -395,6 +408,8 @@ def _handle_validate(args: argparse.Namespace) -> int:
 
 
 def _handle_prepare_update(args: argparse.Namespace) -> int:
+    from .submission_update import prepare_update
+
     output = prepare_update(
         ann_path=Path(args.ann), fasta_path=Path(args.fasta),
         mapping_path=Path(args.mapping), output_dir=Path(args.output_dir),
@@ -406,6 +421,8 @@ def _handle_prepare_update(args: argparse.Namespace) -> int:
 
 
 def _handle_review_submission(args: argparse.Namespace) -> int:
+    from .submission_review import write_submission_review
+
     output = args.output.expanduser()
     count = write_submission_review(args.ann.expanduser(), output)
     print(f"{output}\t{count} warnings")
