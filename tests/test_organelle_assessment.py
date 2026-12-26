@@ -51,12 +51,27 @@ class OrganelleAssessmentTests(unittest.TestCase):
         self.assertTrue((self.root / result["functional_pdf"]).read_bytes().startswith(b"%PDF"))
         self.assertIn("1/1", render_assessment_html(result, self.root))
 
+    def test_offline_report_keeps_reference_evidence_readable(self):
+        evidence = "source" * 60
+        self.payload["gene_content"]["markers"][0]["evidence"] = evidence + " & <note>"
+        result = self.run_payload(self.payload)
+        html = render_assessment_html(result, self.root)
+        details = html.split("<summary>Reference genes and evidence</summary>")[1].split("</details>")[0]
+        self.assertIn('role="region" aria-label="Reference genes and evidence" tabindex="0"><table>', details)
+        self.assertIn('<th scope="col">Matched loci</th>', details)
+        self.assertIn('<th scope="row">rpl2</th>', details)
+        self.assertIn(f"<td>L1, L2</td><td>{evidence} &amp; &lt;note&gt;</td>", details)
+        self.assertIn(f'href="{result["gene_content_tsv"]}"', html)
+
     def test_missing_assessment_is_unavailable_not_zero_percent(self):
         result = write_organelle_assessment(self.config, self.item, self.records, self.audit, self.root)
         self.assertIsNone(result["complete_percent"])
         self.assertIsNone(result["marker_count"])
         self.assertEqual(result["functional_counts"], {"Not classified": 2})
         self.assertIn("NOT ASSESSED", (self.root / result["gene_content_svg"]).read_text())
+        html = render_assessment_html(result, self.root)
+        self.assertIn("No reference genes were recorded.", html)
+        self.assertNotIn("<table", html)
 
     def test_unassessed_marker_does_not_yield_a_percent(self):
         payload = copy.deepcopy(self.payload)

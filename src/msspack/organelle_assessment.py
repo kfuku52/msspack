@@ -250,9 +250,19 @@ def render_assessment_html(data: dict[str, Any], root: Path) -> str:
                  if detected is not None else "Marker detection percentage is not assessed.")
     panel = data.get("marker_set")
     description: str = html.escape(panel["definition"] + " [" + panel["id"] + ", " + panel["version"] + "]") if panel else "No reference set supplied."
-    rows = "".join('<tr>' + ''.join('<td>' + html.escape(str(value)) + '</td>' for value in
-                   (marker["gene"], marker["status"], ', '.join(m["locus_tag"] for m in marker.get("matches", [])), marker["evidence"])) + '</tr>'
-                   for marker in data["markers"])
+    rows = "".join(
+        f'<tr><th scope="row">{html.escape(str(marker["gene"]))}</th>'
+        f'<td>{html.escape(str(marker["status"]))}</td>'
+        f'<td>{html.escape(", ".join(m["locus_tag"] for m in marker.get("matches", [])))}</td>'
+        f'<td>{html.escape(str(marker["evidence"]))}</td></tr>'
+        for marker in data["markers"]
+    )
+    evidence = (
+        '<div class="table-scroll" role="region" aria-label="Reference genes and evidence" tabindex="0">'
+        '<table><thead><tr><th scope="col">Gene</th><th scope="col">Status</th>'
+        '<th scope="col">Matched loci</th><th scope="col">Evidence</th></tr></thead>'
+        f'<tbody>{rows}</tbody></table></div>'
+    ) if rows else "<p>No reference genes were recorded.</p>"
     links = ' | '.join('<a href="' + html.escape(os.path.relpath(path(key), root)) + '">' + label + '</a>'
                        for key, label in [("functional_pdf", "Functions PDF"), ("gene_content_pdf", "Gene-content PDF"), ("gene_content_tsv", "Per-gene TSV")])
     swiss = data.get("swissprot", {})
@@ -274,5 +284,5 @@ def render_assessment_html(data: dict[str, Any], root: Path) -> str:
             + '<p>' + html.escape(detection) + '</p>'
             + '<p>' + html.escape(method) + '</p>'
             + ''.join('<p>' + html.escape(str(note)) + '</p>' for note in data.get("limitations", []))
-            + '<details><summary>Reference genes and evidence</summary><table><tr><th>Gene</th><th>Status</th><th>Matched loci</th><th>Evidence</th></tr>'
-            + rows + '</table></details></section>')
+            + '<details><summary>Reference genes and evidence</summary>'
+            + evidence + '</details></section>')

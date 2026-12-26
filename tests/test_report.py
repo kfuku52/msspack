@@ -34,6 +34,44 @@ def _write_minimal_config(base: Path) -> Path:
 
 
 class ReportTests(unittest.TestCase):
+    def test_offline_report_preserves_long_values_in_scrollable_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            identifier = "sample" * 50
+            (root / "01.stage.metrics.json").write_text(
+                json.dumps({"details": {"id": identifier + "<end>"}}), encoding="utf-8"
+            )
+            payload = {
+                "project": identifier + "&run",
+                "busco": {"enabled": True, "comparisons": {"cds": {"metrics": {}}}},
+            }
+            html = _render_html(root / "report", payload, root)
+
+        self.assertIn(f"<h1>{identifier}&amp;run packaging report</h1>", html)
+        self.assertIn(f"<td>id={identifier}&lt;end&gt;</td>", html)
+        self.assertIn("overflow-wrap:anywhere", html)
+        self.assertIn("max-width:100%;height:auto", html)
+        self.assertIn(".table-scroll{overflow-x:auto", html)
+        self.assertIn(".table-scroll:focus-visible", html)
+        self.assertIn("@media print", html)
+        self.assertIn("overflow:visible", html.split("@media print")[1])
+        for label in ("Stage metrics", "BUSCO cds"):
+            self.assertIn(f'role="region" aria-label="{label}" tabindex="0"><table>', html)
+        self.assertIn('<th scope="col">Details</th>', html)
+        self.assertIn('<th scope="row">01.stage</th>', html)
+        self.assertIn('<th scope="row">complete</th>', html)
+
+    def test_offline_report_distinguishes_disabled_and_missing_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            cases = ((False, "Validation was not run."), (True, "No validation summary is available."))
+            for enabled, message in cases:
+                with self.subTest(enabled=enabled):
+                    html = _render_html(root, {"validation": {"enabled": enabled}}, root)
+                    self.assertIn(message, html)
+                    self.assertNotIn("<table", html)
+                    self.assertNotIn("PASSED", html)
+
     def test_local_urls_resolve_to_original_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -246,6 +284,10 @@ class ReportTests(unittest.TestCase):
         self.assertIn("PASSED", html)
         self.assertIn("0 errors / 0 warnings", html)
         self.assertNotIn("FAILED", html)
+        self.assertNotIn("Validation was not run.", html)
+        self.assertIn('role="region" aria-label="Validation" tabindex="0"><table>', html)
+        self.assertIn('<th scope="col">Result</th>', html)
+        self.assertIn('<th scope="row">Parser</th>', html)
 
     def test_summary_cards_escape_project_html(self) -> None:
         from msspack.report import _render_summary_cards

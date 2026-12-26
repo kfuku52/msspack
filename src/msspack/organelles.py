@@ -26,6 +26,7 @@ from .organelle_inputs import GffParentId, feature_qualifiers, load_organelle_re
 from .organelle_maps import OrganelleGeneMap
 from .organelle_plots import write_organelle_gene_flows
 from .output_state import locked_output, publication_state, publish_submission
+from .report import REPORT_LAYOUT_CSS, _render_table
 from .submission_render import render_header, render_st_comment
 from .submission_review import SUBMISSION_REVIEW_NAME, write_submission_review
 from .utils import MSSPackError, ensure_dir, expand_path, file_digest, write_text
@@ -330,15 +331,26 @@ def _write_report(
     svg = "".join(svg_parts)
     write_text(work / "sequences.svg", svg)
     columns = ("entry", "organelle", "length", "topology", "completeness", "feature_counts")
-    rows = "".join("<tr>" + "".join(f"<td>{html.escape(str(row[k]))}</td>" for k in columns)
-                   + "</tr>" for row in records)
+    rows = "".join(
+        f'<tr><th scope="row">{html.escape(row["entry"])}</th>'
+        + "".join(f"<td>{html.escape(str(row[k]))}</td>" for k in columns[1:])
+        + "</tr>" for row in records
+    )
     notes = "".join(f"<li>{html.escape(note)}</li>" for note in warnings) or "<li>No annotation warnings.</li>"
-    checks_html = "".join(
-        f"<tr><td>{html.escape(check.label)}</td><td>{check.status}</td>"
-        f"<td>{check.error_count}</td><td>{check.warning_count}</td>"
-        f"<td>{html.escape(str(check.record_counts or {}))}</td></tr>"
-        for check in validation.checks
-    ) if validation else ""
+    validation_html = ""
+    if validation is None or validation.status == "not_run":
+        validation_html = "<p>Validation was not run.</p>"
+    if validation and validation.checks:
+        checks_html = "".join(
+            f'<tr><th scope="row">{html.escape(check.label)}</th><td>{check.status}</td>'
+            f"<td>{check.error_count}</td><td>{check.warning_count}</td>"
+            f"<td>{html.escape(str(check.record_counts or {}))}</td></tr>"
+            for check in validation.checks
+        )
+        validation_html += _render_table(
+            "Official DDBJ validation", ("Tool", "Status", "Errors", "Warnings", "Record counts"),
+            checks_html,
+        )
     flow_html = "<h2>Pipeline gene flow</h2>" + "".join(
         "<section><h3>" + html.escape(str(flow["title"])) + "</h3>"
         + (work / str(flow["svg"])).read_text(encoding="utf-8")
@@ -354,15 +366,19 @@ def _write_report(
     )
     if maps_html:
         maps_html = "<h2>Circular gene maps</h2>" + maps_html
-    write_text(work / "index.html", "<!doctype html><meta charset='utf-8'><title>Organelle MSS review</title>"
-               "<style>body{font:16px system-ui;margin:32px;max-width:1200px}"
-               "table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:8px}"
-               "svg,img{max-width:100%;height:auto}</style><h1>Organelle MSS candidate review</h1>"
-               "<p>MISC submission; nuclear analysis is separate. No external submission performed.</p>"
-               + svg + "<table><tr>" + "".join(f"<th>{c}</th>" for c in columns) + "</tr>"
-               + rows + "</table>" + maps_html + flow_html + "<h2>Official DDBJ validation</h2><table>"
-               "<tr><th>Tool</th><th>Status</th><th>Errors</th><th>Warnings</th><th>Record counts</th></tr>"
-               + checks_html + "</table><h2>Review notes</h2><ul>" + notes + "</ul>")
+    write_text(
+        work / "index.html",
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        "<title>Organelle MSS review</title>"
+        "<style>body{font:16px system-ui;margin:0}main{padding:32px;max-width:1200px}"
+        "table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:8px;text-align:left;vertical-align:top}"
+        f"{REPORT_LAYOUT_CSS}</style></head><body><main><h1>Organelle MSS candidate review</h1>"
+        "<p>MISC submission; nuclear analysis is separate. No external submission performed.</p>"
+        + svg + _render_table("Organelle sequences", columns, rows)
+        + maps_html + flow_html + "<h2>Official DDBJ validation</h2>" + validation_html
+        + "<h2>Review notes</h2><ul>" + notes + "</ul></main></body></html>",
+    )
 
 
 def _prepare_organelle_submission(

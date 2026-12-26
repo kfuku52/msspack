@@ -18,6 +18,30 @@ from .pipeline_plots import run_pipeline_plots
 from .utils import MSSPackError, ensure_dir, write_text
 from .validation import load_validation_summary
 
+REPORT_LAYOUT_CSS = """
+body{overflow-wrap:anywhere}
+svg,img{max-width:100%;height:auto}
+.table-scroll{overflow-x:auto}
+.table-scroll:focus-visible{outline:3px solid #1d4ed8;outline-offset:2px}
+@media screen{
+  th[scope=col]{min-width:6rem;white-space:nowrap}
+}
+@media screen and (max-width:600px){
+  main{padding:16px}
+  .card,.summary-card{padding:12px}
+}
+@media print{
+  body{background:white;color:black}
+  main{padding:0}
+  .card,.summary-card{box-shadow:none;padding:4pt}
+  .table-scroll{overflow:visible}
+  table{width:100%}
+  th,td{font-size:9pt;padding:3pt}
+  tr,.figure,svg,img{break-inside:avoid}
+  details::details-content{content-visibility:visible}
+}
+"""
+
 
 @dataclass(frozen=True)
 class ReportArtifacts:
@@ -75,6 +99,14 @@ def _render_link_list(report_root: Path, entries: Mapping[str, object]) -> str:
     if not items:
         return "<p class='muted'>No files recorded.</p>"
     return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
+
+
+def _render_table(label: str, columns: tuple[str, ...], rows_html: str) -> str:
+    headings = "".join(f'<th scope="col">{escape(column)}</th>' for column in columns)
+    return (
+        f'<div class="table-scroll" role="region" aria-label="{escape(label)}" tabindex="0">'
+        f"<table><thead><tr>{headings}</tr></thead><tbody>{rows_html}</tbody></table></div>"
+    )
 
 
 def _render_plot_files(report_root: Path, title: str, entries: Mapping[str, object]) -> str:
@@ -156,7 +188,7 @@ def _render_stage_table(report_root: Path, logs_dir: Path) -> str:
         links = _file_links(report_root, {"metrics": row["metrics_path"], "log": row["log_path"]})
         body_rows.append(
             "<tr>"
-            f"<td>{escape(str(row['stage_file']))}</td>"
+            f'<th scope="row">{escape(str(row["stage_file"]))}</th>'
             f"<td>{escape(str(row['step']))}</td>"
             f"<td>{escape(str(row['count_unit']))}</td>"
             f"<td>{_format_int(row['input_total'])}</td>"
@@ -167,15 +199,9 @@ def _render_stage_table(report_root: Path, logs_dir: Path) -> str:
             f"<td>{' | '.join(links)}</td>"
             "</tr>"
         )
-    return (
-        "<section class='card'>"
-        "<h2>Stage metrics</h2>"
-        "<table>"
-        "<thead><tr><th>Stage</th><th>Step</th><th>Unit</th><th>Input</th><th>Changed</th><th>Output</th><th>Status</th><th>Details</th><th>Files</th></tr></thead>"
-        f"<tbody>{''.join(body_rows)}</tbody>"
-        "</table>"
-        "</section>"
-    )
+    columns = ("Stage", "Step", "Unit", "Input", "Changed", "Output", "Status", "Details", "Files")
+    table = _render_table("Stage metrics", columns, "".join(body_rows))
+    return f"<section class='card'><h2>Stage metrics</h2>{table}</section>"
 
 
 def _render_busco_section(report_root: Path, payload: dict[str, Any]) -> str:
@@ -211,17 +237,14 @@ def _render_busco_section(report_root: Path, payload: dict[str, Any]) -> str:
             for metric_name in ("complete", "single_copy", "duplicated", "fragmented", "missing"):
                 rows.append(
                     "<tr>"
-                    f"<td>{escape(metric_name)}</td>"
+                    f'<th scope="row">{escape(metric_name)}</th>'
                     f"<td>{_format_int(input_metrics.get(metric_name))}</td>"
                     f"<td>{_format_int(processed_metrics.get(metric_name))}</td>"
                     f"<td>{_format_int(delta_metrics.get(metric_name))}</td>"
                     "</tr>"
                 )
-            table_html = (
-                "<table>"
-                "<thead><tr><th>Metric</th><th>Input</th><th>Processed</th><th>Delta</th></tr></thead>"
-                f"<tbody>{''.join(rows)}</tbody>"
-                "</table>"
+            table_html = _render_table(
+                f"BUSCO {name}", ("Metric", "Input", "Processed", "Delta"), "".join(rows)
             )
         count_html = ""
         if isinstance(counts, dict):
@@ -304,6 +327,11 @@ def _render_validation_section(report_root: Path, payload: dict[str, Any]) -> st
             break
 
     current_outputs: dict[str, object] = dict(outputs) if isinstance(outputs, dict) else {}
+    not_run = summary.status == "not_run" if summary is not None else validation.get("enabled") is False
+    if not_run:
+        parts.append("<p>Validation was not run.</p>")
+    elif summary is None:
+        parts.append("<p>No validation summary is available.</p>")
     if summary is not None:
         current_outputs["validation_summary"] = str(summary.path)
         rows: list[str] = []
@@ -327,17 +355,15 @@ def _render_validation_section(report_root: Path, payload: dict[str, Any]) -> st
                 )
             rows.append(
                 "<tr>"
-                f"<td>{escape(check.label)}</td>"
+                f'<th scope="row">{escape(check.label)}</th>'
                 f"<td>{escape(check.version or 'n/a')}</td>"
                 f"<td><strong>{escape(check.status.upper().replace('_', ' '))}</strong></td>"
                 f"<td>{escape(detail)}</td>"
                 "</tr>"
             )
-        parts.append(
-            "<table><thead><tr><th>Tool</th><th>Version</th>"
-            "<th>Result</th><th>Details</th></tr></thead>"
-            f"<tbody>{''.join(rows)}</tbody></table>"
-        )
+        if rows:
+            columns = ("Tool", "Version", "Result", "Details")
+            parts.append(_render_table("Validation", columns, "".join(rows)))
     if current_outputs:
         parts.append(_render_link_list(report_root, current_outputs))
     parts.append("</section>")
@@ -494,7 +520,7 @@ def _render_html(report_root: Path, payload: dict[str, Any], logs_dir: Path) -> 
             "h1,h2,h3{margin:0 0 12px}",
             "h1{font-size:32px} h2{font-size:22px;margin-top:28px} h3{font-size:18px}",
             "p{margin:0 0 12px} .muted{color:#475569}",
-            ".summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin-bottom:18px}",
+            ".summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:16px;margin-bottom:18px}",
             ".summary-card,.card{background:white;border:1px solid #dbe3ee;border-radius:14px;padding:18px;box-shadow:0 1px 2px rgba(15,23,42,.05)}",
             ".card{margin-bottom:18px}",
             "table{width:100%;border-collapse:collapse;font-size:14px;background:white}",
@@ -502,10 +528,11 @@ def _render_html(report_root: Path, payload: dict[str, Any], logs_dir: Path) -> 
             "th{background:#f1f5f9;font-size:13px;color:#334155}",
             ".links{font-size:14px;color:#1d4ed8}",
             ".figure{margin-top:12px;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;background:#fff}",
-            ".figure img{display:block;max-width:100%;height:auto}",
+            ".figure img{display:block}",
             "ul{margin:8px 0 0 18px;padding:0}",
             "code{background:#e2e8f0;padding:2px 6px;border-radius:6px}",
             "section{margin-bottom:20px}",
+            REPORT_LAYOUT_CSS,
             "</style>",
             "</head>",
             "<body>",
@@ -564,11 +591,11 @@ def _write_html_report(config: MSSPackConfig) -> ReportArtifacts:
     html = _render_html(artifacts.root, payload, logs_dir)
     if config.organelles and (output_root / "organelles" / "final" / "index.html").is_file():
         html = html.replace(
-            "</body>",
+            "</main>",
             '<section><h2>Organelle MISC submission</h2>'
             '<p><a href="../organelles/final/index.html">Organelle sequences, annotations, '
             'and DDBJ validation</a>. Prepared separately from the nuclear submission.</p>'
-            '</section></body>',
+            '</section></main>',
         )
     write_text(artifacts.index_html, html)
     _update_report_manifest(manifest_path, artifacts)
