@@ -6,8 +6,10 @@ import argparse
 import stat
 import tarfile
 import zipfile
+import zlib
 from pathlib import Path
 
+_ROOT = Path(__file__).resolve().parents[1]
 _LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 # Keep these guarantees even when scripts are copied without the source tree.
 _PACKAGE_FILES = (
@@ -37,6 +39,7 @@ _PACKAGE_FILES = (
 _SDIST_FILES = (
     "CHANGELOG.md",
     "CONTRIBUTING.md",
+    "README.md",
     "RELEASE.md",
     "docs/annotation-updates.md",
     "docs/execution-integrity.md",
@@ -45,6 +48,7 @@ _SDIST_FILES = (
     "docs/assets/sample-pipeline-gene-flow.sankey.pdf",
     "docs/assets/sample-pipeline-gene-flow.sankey.svg",
     "examples/msspack.example.toml",
+    "pyproject.toml",
     "scripts/check_distribution.py",
     "tests/test_annotation_consistency.py",
     "tests/test_annotation_taxonomy.py",
@@ -63,12 +67,12 @@ _SDIST_FILES = (
 )
 
 
-def _package_files() -> list[str]:
-    src = Path(__file__).resolve().parents[1] / "src"
-    files = set(_PACKAGE_FILES)
-    for module in (src / "msspack").rglob("*.py"):
-        if module.is_file():
-            files.add(module.relative_to(src).as_posix())
+def _required_files(root: Path, explicit: tuple[str, ...], *directories: str) -> list[str]:
+    files = set(explicit)
+    for directory in directories:
+        for module in (root / directory).rglob("*.py"):
+            if module.is_file():
+                files.add(module.relative_to(root).as_posix())
     return sorted(files)
 
 
@@ -106,11 +110,13 @@ def verify_distribution(path: Path) -> None:
         if not root.startswith("msspack-") or root == "msspack-":
             raise ValueError(f"Invalid msspack sdist name: {path}")
         members = _sdist_members(path)
-        required = [f"{root}/{name}" for name in (*_LICENSE_FILES, *_SDIST_FILES)]
+        sdist_files = _required_files(_ROOT, _SDIST_FILES, "tests", "scripts")
+        required = [f"{root}/{name}" for name in (*_LICENSE_FILES, *sdist_files)]
         package_prefix = f"{root}/src/"
     else:
         raise ValueError(f"Unsupported distribution file: {path}")
-    required.extend(package_prefix + name for name in _package_files())
+    package_files = _required_files(_ROOT / "src", _PACKAGE_FILES, "msspack")
+    required.extend(package_prefix + name for name in package_files)
     missing = [name for name in required if not members.get(name)]
     if missing:
         raise ValueError(f"{path} is missing required files: {', '.join(missing)}")
@@ -122,9 +128,15 @@ def main() -> int:
     args = parser.parse_args()
     paths = args.paths or sorted(Path("dist").glob("msspack-*"))
     if not paths:
-        raise ValueError("No distribution files were found")
+        raise SystemExit("error: No distribution files were found matching dist/msspack-*")
     for path in paths:
-        verify_distribution(path)
+        try:
+            verify_distribution(path)
+        except ValueError as exc:
+            raise SystemExit(f"error: {exc}") from None
+        except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as exc:
+            reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            raise SystemExit(f"error: cannot read {path}: {reason}") from None
         print(f"verified {path}")
     return 0
 

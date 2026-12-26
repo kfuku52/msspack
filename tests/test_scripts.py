@@ -29,8 +29,8 @@ class DistributionTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         scripts = root / "scripts"
         scripts.mkdir()
-        script = shutil.copy(SCRIPTS / "check_distribution.py", scripts)
-        checker = runpy.run_path(str(script))
+        self.script = shutil.copy(SCRIPTS / "check_distribution.py", scripts)
+        checker = runpy.run_path(str(self.script))
         self.verify = checker["verify_distribution"]
         self.package_files = set(checker["_PACKAGE_FILES"])
         self.sdist_files = checker["_SDIST_FILES"]
@@ -63,6 +63,69 @@ class DistributionTests(unittest.TestCase):
         self._write_sdist()
         self.verify(self.wheel)
         self.verify(self.sdist)
+
+    def test_standalone_checker_requires_sdist_metadata_and_explicit_sources(self) -> None:
+        for name in (
+            "pyproject.toml",
+            "README.md",
+            "scripts/check_distribution.py",
+            "tests/test_workflow.py",
+        ):
+            with self.subTest(name=name):
+                self._write_sdist(omit=name)
+                with self.assertRaisesRegex(ValueError, f"msspack-0.3.0/{name}"):
+                    self.verify(self.sdist)
+
+    def test_only_sdist_requires_checkout_tests_and_scripts(self) -> None:
+        modules = (
+            "tests/test_cli.py",
+            "tests/test_scripts.py",
+            "tests/test_report.py",
+            "tests/support/helper.py",
+            "scripts/benchmark_followup.py",
+            "scripts/benchmark_pack.py",
+            "scripts/clean_artifacts.py",
+            "scripts/nested/future.py",
+        )
+        for name in modules:
+            source = self.sdist.parent / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text("raise AssertionError('must not import')\n")
+        self.sdist_files = (*self.sdist_files, *modules)
+        self._write_wheel()
+        self._write_sdist()
+        self.verify(self.wheel)
+        self.verify(self.sdist)
+        for name in modules:
+            with self.subTest(name=name):
+                self._write_sdist(omit=name)
+                with self.assertRaisesRegex(ValueError, f"msspack-0.3.0/{name}"):
+                    self.verify(self.sdist)
+
+    def test_distribution_cli_reports_failures_without_tracebacks(self) -> None:
+        self._write_sdist(omit="README.md")
+        self.wheel.write_bytes(b"bad zip")
+        corrupt = self.sdist.with_name("msspack-1.tar.gz")
+        corrupt.write_bytes(b"bad gzip")
+        for args, expected in (
+            ([], "dist/msspack-*"),
+            (["invalid.whl"], "Invalid msspack wheel name"),
+            (["msspack-missing.tar.gz"], "msspack-missing.tar.gz"),
+            ([self.sdist], "msspack-0.3.0/README.md"),
+            ([self.wheel], self.wheel.name),
+            ([corrupt], corrupt.name),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, self.script, *args],
+                    cwd=self.sdist.parent,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
 
     def test_both_layouts_require_source_modules_and_runtime_files(self) -> None:
         modules = (

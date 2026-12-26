@@ -117,9 +117,16 @@ python -m twine check dist/*
 
 The audit queries vulnerability services; build isolation can download build
 requirements. All commands must exit zero; distribution verification prints each
-verified archive. Use the checker from a complete checkout or unpacked sdist.
-It requires every `.py` file under `src/msspack/` in both archive layouts,
-including untracked files. Without that tree it checks only the explicit file list.
+verified archive. With no arguments, the checker looks for `dist/msspack-*` in
+the working directory. It reports the first failure on stderr and exits nonzero.
+
+Run the checker from a complete checkout to detect omissions. It discovers
+Python files relative to the checker itself, including untracked files. Both
+archives must contain every `.py` file under `src/msspack/`. The sdist must also
+include `pyproject.toml`, `README.md`, and every `.py` file under `tests/` and
+`scripts/`. A copied checker still enforces its explicit file lists, but can
+only discover files present in its own source tree.
+
 Keep the original archive names so the checker can match the
 sdist root and wheel license directory to the package version. Use fresh
 packaging outputs so stale wheels are not checked.
