@@ -284,6 +284,36 @@ finally:
             ],
         )
 
+    def test_invalid_manifest_stops_standalone_writers_before_work(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = write_demo_dataset(Path(tmp) / "demo")
+            root = base / "build/MSSPackDemo"
+            (root / "logs").mkdir(parents=True)
+            old_plot = root / "plots/pipeline-gene-overlap.svg"
+            old_plot.parent.mkdir()
+            manifest = root / "build-manifest.json"
+            for command, flag, data in (
+                ("plot", "--force", b"{"),
+                ("report", "--force", b"\xff"),
+                ("organelles", "--no-validate", b"null"),
+                ("busco", "--clean-cache", b"[]"),
+            ):
+                with self.subTest(command=command):
+                    old_plot.write_text("keep")
+                    manifest.write_bytes(data)
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr), patch(
+                        "msspack.busco._prepare_busco_lineage_database",
+                        side_effect=AssertionError("BUSCO preparation started"),
+                    ):
+                        code = main([command, "--config", str(base / "config.toml"), flag])
+                    self.assertEqual(code, 1)
+                    self.assertIn(str(manifest.resolve()), stderr.getvalue())
+                    self.assertIn("move", stderr.getvalue())
+                    self.assertNotIn("Traceback", stderr.getvalue())
+                    self.assertEqual(manifest.read_bytes(), data)
+                    self.assertEqual(old_plot.read_text(), "keep")
+
     def test_main_reports_invalid_config_without_a_traceback(self) -> None:
         fixture = Path(__file__).parent / "fixtures" / "minimal_pack" / "config.toml"
         with tempfile.TemporaryDirectory() as tmp_dir:

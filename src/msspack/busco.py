@@ -36,6 +36,7 @@ from .config_validation import validate_busco_config
 from .database_lock import DatabaseLockSettings, acquire_database_lock, database_lock_path
 from .execution import module_origin, run_if_needed
 from .functional_annotation import write_translated_protein_fasta
+from .manifest_io import read_build_manifest, write_build_manifest
 from .output_state import locked_output, output_directory_lock
 from .padding_tools import write_spliced_cds_fasta
 from .pipeline import PipelineOutputs, prepare_pipeline_for_busco, run_pipeline
@@ -1248,11 +1249,7 @@ def _update_busco_manifest(
     taxonomy_crosscheck_path: Path | None = None,
     provenance_paths: Sequence[Path] = (),
 ) -> None:
-    payload: dict[str, object]
-    if manifest_path.exists():
-        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    else:
-        payload = {}
+    payload = read_build_manifest(manifest_path)
     comparisons: dict[str, object] = {}
     if artifacts.cds is not None:
         comparisons["cds"] = _comparison_manifest_entry(artifacts.cds)
@@ -1277,7 +1274,7 @@ def _update_busco_manifest(
     if taxonomy_crosscheck_path is not None:
         busco_payload["taxonomy_crosscheck"] = str(taxonomy_crosscheck_path)
     payload["busco"] = busco_payload
-    write_text(manifest_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    write_build_manifest(manifest_path, payload)
 
 
 @locked_output

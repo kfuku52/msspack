@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import tempfile
 import time
 from dataclasses import dataclass
@@ -18,11 +17,12 @@ from .databases import (
 )
 from .doctor import doctor_succeeded, render_doctor_report, run_doctor
 from .execution import STAGE_CACHE_DIR, SYSTEM_ALIASES, check_force_path, recompute_stages
+from .manifest_io import read_build_manifest, write_build_manifest
 from .output_state import output_directory_lock, publication_state
 from .pipeline import PipelineOutputs, run_pipeline
 from .pipeline_plots import PipelinePlotArtifacts, run_pipeline_plots
 from .report import ReportArtifacts, _write_html_report
-from .utils import MSSPackError, write_text
+from .utils import MSSPackError
 
 
 @dataclass(frozen=True)
@@ -134,12 +134,7 @@ def _update_run_manifest(
     force_compute: bool,
     error: str = "",
 ) -> None:
-    payload: dict[str, object]
-    if path.is_file():
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        payload = loaded if isinstance(loaded, dict) else {}
-    else:
-        payload = {}
+    payload = read_build_manifest(path)
     previous_databases = payload.get("databases")
     databases = dict(previous_databases) if isinstance(previous_databases, dict) else {}
     databases.update(database_manifest_data(database_status))
@@ -169,7 +164,7 @@ def _update_run_manifest(
         if isinstance(busco, dict):
             busco["enabled"] = False
             busco["status"] = "skipped"
-    write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    write_build_manifest(path, payload)
 
 
 def run_all(

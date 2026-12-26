@@ -89,7 +89,20 @@ A combined build publishes nuclear output first. If organelle preparation
 fails, the error identifies the published nuclear output and the active
 organelle generation. A standalone organelle command updates its own outcome.
 
+Commands that update `build-manifest.json` check it under the output lock before
+changing project artifacts. An existing path must point to a regular file
+containing a UTF-8 JSON object. A dangling link, a pipe, invalid JSON or a number
+that decodes to infinity or NaN (including `1e9999`) stops the command and leaves
+the manifest and published output intact. Restore a valid manifest from backup
+or move the file aside and rerun the command. A new manifest cannot recover
+previous metadata. Writers reject non-finite numbers before replacing the file.
+
 ## Cache identity and database integrity
+
+A non-regular file, an unreadable or invalid JSON object, or a non-finite number
+in a stage cache record or `.msspack-generation.json` prevents reuse. The next
+successful stage run writes a fresh record, and publication builds a fresh
+generation for an invalid stamp.
 
 Stage cache identity includes all Python sources in the installed msspack package,
 in addition to declared input/output content hashes and settings. Changing a

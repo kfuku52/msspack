@@ -22,6 +22,7 @@ from .chart_primitives import hex_to_rgb as _hex_to_rgb
 from .chart_primitives import pdf_helvetica_text_width as _pdf_helvetica_text_width
 from .chart_primitives import pdf_text_command as _pdf_text_command
 from .chart_primitives import pdf_top_to_bottom as _pdf_top_to_bottom
+from .manifest_io import read_build_manifest, write_build_manifest
 from .pipeline_plot_models import (
     SANKEY_COLORS,
     AnnotationConsistencySummary,
@@ -2693,10 +2694,7 @@ def update_plot_manifest(
     validation_summary: ValidationSummary | None = None,
     organelle_gene_flows: list[dict[str, object]] | None = None,
 ) -> None:
-    if manifest_path.exists():
-        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    else:
-        payload = {}
+    payload = read_build_manifest(manifest_path)
     existing_plots = payload.get("plots")
     plots = dict(existing_plots) if isinstance(existing_plots, dict) else {}
     pipeline_payload: dict[str, object] = {
@@ -2745,7 +2743,7 @@ def update_plot_manifest(
         pipeline_payload["organelle_gene_flows"] = organelle_gene_flows
     plots["pipeline"] = pipeline_payload
     payload["plots"] = plots
-    write_text(manifest_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    write_build_manifest(manifest_path, payload)
 
 
 def summarize_pipeline_plots(artifacts: PipelinePlotArtifacts) -> list[str]:

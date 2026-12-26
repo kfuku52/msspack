@@ -25,6 +25,7 @@ from msspack.functional_annotation import (
 )
 from msspack.gff import child_ids, iter_gff_records, parse_attributes
 from msspack.gff_cleanup import drop_duplicate_coordinate_genes
+from msspack.manifest_io import read_build_manifest, read_cached_object, write_build_manifest
 from msspack.output_state import output_directory_lock, publish_submission
 from msspack.padding_tools import write_spliced_cds_fasta
 from msspack.pipeline import run_pipeline
@@ -39,6 +40,7 @@ from msspack.utils import MSSPackError
 from msspack.workflow import run_all
 
 FIXTURE = Path(__file__).parent / "fixtures" / "minimal_pack"
+INVALID_RECORDS = (b'{"truncated":', b'{"bad":"\xff"}', b"[]", b'{"extra": NaN}', b'{"extra": [1e9999]}')
 
 
 class AuditRegressionTests(unittest.TestCase):
@@ -449,6 +451,77 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
                 self.assertEqual([(row.id, row.sequence) for row in iter_fasta(self.base / "protein.fa")],
                                  [("t,1", "MK")])
 
+    def test_invalid_manifest_blocks_pack_and_run_before_changing_outputs(self) -> None:
+        outputs = run_pipeline(self.config, validate=False)
+        generation = outputs.final.resolve()
+        prepared = outputs.intermediate / "00.input.genome.fasta"
+        files = (prepared, outputs.ann_path, outputs.fasta_path)
+        original = [path.read_bytes() for path in files]
+        manifest = json.loads(outputs.manifest_path.read_text())
+        (self.base / "input.fa").write_text(">ctg1\nATGAATTAA\n")
+        for data in INVALID_RECORDS:
+            for command in ("pack", "run"):
+                with self.subTest(data=data, command=command):
+                    outputs.manifest_path.write_bytes(data)
+                    with self.assertRaisesRegex(MSSPackError, "move the file aside") as error:
+                        if command == "pack":
+                            run_pipeline(self.config, validate=False)
+                        else:
+                            run_all(self.config, run_busco=False, validate=False, force_compute=True)
+                    self.assertIn(str(outputs.manifest_path), str(error.exception))
+                    self.assertEqual(outputs.manifest_path.read_bytes(), data)
+                    self.assertEqual(outputs.final.resolve(), generation)
+                    self.assertEqual([path.read_bytes() for path in files], original)
+
+        manifest["custom"] = {"notes": ["keep"]}
+        outputs.manifest_path.write_text(json.dumps(manifest))
+        run_all(self.config, run_busco=False, validate=False)
+        updated = json.loads(outputs.manifest_path.read_text())
+        self.assertEqual(updated["custom"], manifest["custom"])
+        self.assertEqual(updated["config"], manifest["config"])
+        self.assertEqual(updated["run"]["status"], "completed")
+        self.assertNotEqual(outputs.fasta_path.read_bytes(), original[-1])
+
+    def test_nonfinite_manifest_write_preserves_previous_bytes(self) -> None:
+        path = self.base / "build-manifest.json"
+        original = b'{"custom": [1e300]}\n'
+        path.write_bytes(original)
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(MSSPackError, "build-manifest.json") as error:
+                    write_build_manifest(path, {"custom": [value]})
+                self.assertIn(str(path), str(error.exception))
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_only_missing_manifest_can_be_initialized(self) -> None:
+        path = self.base / "build-manifest.json"
+        self.assertEqual(read_build_manifest(path), {})
+        with self.assertRaisesRegex(MSSPackError, "not found"):
+            read_build_manifest(path, required=True)
+        target = self.base / "target.json"
+        path.symlink_to(target)
+        with self.assertRaisesRegex(MSSPackError, "move the file aside"):
+            read_build_manifest(path)
+        self.assertEqual(path.readlink(), target)
+        target.write_bytes(b'{"custom": [-1.25e300]}')
+        self.assertEqual(read_build_manifest(path), {"custom": [-1.25e300]})
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFOs")
+    def test_state_readers_never_open_fifos(self) -> None:
+        fifo = self.base / "build-manifest.json"
+        os.mkfifo(fifo)
+        link = self.base / "link.json"
+        link.symlink_to(fifo)
+        # Fail immediately instead of blocking if the reader tries to open the pipe.
+        with patch("builtins.open", side_effect=AssertionError("opened FIFO")) as opened, patch(
+            "io.open", opened,
+        ):
+            for path in (fifo, link):
+                with self.subTest(path=path):
+                    self.assertIsNone(read_cached_object(path))
+                    with self.assertRaisesRegex(MSSPackError, "regular file"):
+                        read_build_manifest(path)
+
     def test_failed_rebuild_preserves_published_pair_including_validation_failure(self) -> None:
         outputs = run_pipeline(self.config, validate=False)
         original = (outputs.ann_path.read_bytes(), outputs.fasta_path.read_bytes())
@@ -776,6 +849,20 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
                 publish_submission(root, [source])
                 self.assertEqual(final.resolve(), generation)
 
+    def test_invalid_generation_stamp_is_rebuilt_then_reused(self) -> None:
+        source = self.base / "input.fa"
+        final = publish_submission(self.base, [source])
+        stamp = final / ".msspack-generation.json"
+        valid = stamp.read_bytes()
+        for data in INVALID_RECORDS:
+            with self.subTest(data=data):
+                stamp.write_bytes(data)
+                publish_submission(self.base, [source])
+                self.assertEqual(stamp.read_bytes(), valid)
+                generation = final.resolve()
+                publish_submission(self.base, [source])
+                self.assertEqual(final.resolve(), generation)
+
     def test_publication_rebuilds_generations_with_legacy_json_relocation(self) -> None:
         source = self.base / "input.fa"
         final = publish_submission(self.base, [source])
@@ -797,6 +884,48 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
         with self.assertRaisesRegex(MSSPackError, "Duplicate.*ctg1"):
             run_pipeline(self.config, validate=False)
         self.assertEqual(outputs.fasta_path.read_bytes(), original)
+
+    def test_invalid_stage_record_is_rebuilt_then_reused(self) -> None:
+        output = self.base / "output"
+
+        def run() -> bool:
+            return run_if_needed(
+                outputs=[output], dependencies=[], action=lambda: output.write_text("ok"),
+            )
+
+        self.assertTrue(run())
+        (record,) = (self.base / ".msspack-cache").glob("*.json")
+        for data in INVALID_RECORDS:
+            with self.subTest(data=data):
+                record.write_bytes(data)
+                self.assertIsNone(read_cached_object(record))
+                self.assertTrue(run())
+                self.assertFalse(run())
+
+    def test_nonfinite_cache_key_leaves_previous_record_and_output_alone(self) -> None:
+        output = self.base / "output"
+
+        def run(value: float) -> bool:
+            return run_if_needed(
+                outputs=[output], dependencies=[], cache_key={"value": value},
+                action=lambda: output.write_text(str(value)),
+            )
+
+        self.assertTrue(run(1.0))
+        (record,) = (self.base / ".msspack-cache").glob("*.json")
+        original = record.read_bytes()
+        output.write_text("changed")  # Force a miss before the key comparison.
+        with self.assertRaisesRegex(MSSPackError, "Cache key"):
+            run(float("inf"))
+        self.assertEqual(record.read_bytes(), original)
+        self.assertEqual(output.read_text(), "changed")
+
+    def test_invalid_manifest_excludes_retained_busco_results(self) -> None:
+        self.assertTrue(busco_results_available(self.base))
+        for data in INVALID_RECORDS:
+            with self.subTest(data=data):
+                (self.base / "build-manifest.json").write_bytes(data)
+                self.assertFalse(busco_results_available(self.base))
 
     def test_transitive_source_change_invalidates_cache_without_version_bump(self) -> None:
         package = self.base / "package"

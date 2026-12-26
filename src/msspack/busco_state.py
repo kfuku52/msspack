@@ -1,12 +1,12 @@
 """Determine whether retained BUSCO artifacts describe the current inputs."""
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .utils import file_digest
+from .manifest_io import read_build_manifest
+from .utils import MSSPackError, file_digest
 
 
 def busco_input_provenance(paths: Iterable[Path]) -> dict[str, str]:
@@ -18,14 +18,9 @@ def available_busco_comparisons(
 ) -> frozenset[str]:
     legacy_comparisons = frozenset({"cds", "genome"})
     if payload is None:
-        manifest = output_root / "build-manifest.json"
-        if not manifest.is_file():
-            return legacy_comparisons  # Standalone comparisons from older versions.
         try:
-            payload = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return frozenset()
-        if not isinstance(payload, dict):
+            payload = read_build_manifest(output_root / "build-manifest.json")
+        except MSSPackError:
             return frozenset()
     busco = payload.get("busco")
     run = payload.get("run")

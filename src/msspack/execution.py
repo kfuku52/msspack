@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from functools import cache, lru_cache
 from pathlib import Path
 
+from .manifest_io import read_cached_object
 from .utils import MSSPackError, file_digest, which, write_text
 
 NamedJob = tuple[str, Callable[[], object]]
@@ -152,11 +153,11 @@ def _normalized_cache_key(
         normalized: object = json.loads(json.dumps(
             {"implementation": (
                 implementation if implementation is not None else implementation_fingerprint()
-            ), "options": cache_key}, sort_keys=True,
+            ), "options": cache_key}, sort_keys=True, allow_nan=False,
         ))
         return normalized
     except (TypeError, ValueError) as exc:
-        raise MSSPackError(f"Cache key is not JSON serializable: {cache_key!r}") from exc
+        raise MSSPackError(f"Cache key is not JSON serializable: {exc}") from exc
 
 
 def _cache_state_path(outputs: list[Path]) -> Path:
@@ -172,18 +173,6 @@ def _cache_state_path(outputs: list[Path]) -> Path:
     return path
 
 
-def _read_cache_state(path: Path) -> dict[str, object] | None:
-    if not path.exists():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(payload, dict) or payload.get("schema_version") != CACHE_SCHEMA_VERSION:
-        return None
-    return payload
-
-
 def is_up_to_date(
     outputs: list[Path],
     dependencies: list[Path],
@@ -196,8 +185,8 @@ def is_up_to_date(
     refreshed = _refreshed_for(state_path)
     if refreshed is not None and state_path not in refreshed:
         return False
-    state = _read_cache_state(state_path)
-    if state is None:
+    state = read_cached_object(state_path)
+    if state is None or state.get("schema_version") != CACHE_SCHEMA_VERSION:
         return False
     output_fingerprints = _fingerprints(outputs)
     dependency_fingerprints = _fingerprints(dependencies)
@@ -214,8 +203,7 @@ def _write_cache_state(
     outputs: list[Path],
     dependency_fingerprints: dict[str, dict[str, object]],
     *,
-    cache_key: object | None,
-    implementation: str,
+    normalized_key: object,
 ) -> None:
     output_fingerprints = _fingerprints(outputs)
     if output_fingerprints is None:
@@ -225,7 +213,7 @@ def _write_cache_state(
         "schema_version": CACHE_SCHEMA_VERSION,
         "outputs": output_fingerprints,
         "dependencies": dependency_fingerprints,
-        "cache_key": _normalized_cache_key(cache_key, implementation=implementation),
+        "cache_key": normalized_key,
     }
     state_path = _cache_state_path(outputs)
     write_text(state_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -245,12 +233,14 @@ def run_if_needed(
         raise MSSPackError("Cached actions must declare at least one output")
     if is_up_to_date(outputs, dependencies, cache_key=cache_key):
         return False
+    # A cache miss can bypass the key comparison. Validate before invalidating the record.
+    implementation_before = implementation_fingerprint()
+    normalized_key = _normalized_cache_key(cache_key, implementation=implementation_before)
     _cache_state_path(outputs).unlink(missing_ok=True)
     dependency_fingerprints_before = _fingerprints(dependencies)
     if dependency_fingerprints_before is None:
         missing = [str(path) for path in dependencies if not path.exists()]
         raise MSSPackError("Action dependencies are missing: " + ", ".join(missing))
-    implementation_before = implementation_fingerprint()
     action()
     implementation_after = implementation_fingerprint()
     if implementation_before != implementation_after:
@@ -258,9 +248,7 @@ def run_if_needed(
     dependency_fingerprints_after = _fingerprints(dependencies)
     if dependency_fingerprints_before != dependency_fingerprints_after:
         raise MSSPackError("Action dependencies changed while the step was running; rerun the step")
-    _write_cache_state(
-        outputs, dependency_fingerprints_before, cache_key=cache_key, implementation=implementation_after,
-    )
+    _write_cache_state(outputs, dependency_fingerprints_before, normalized_key=normalized_key)
     return True
 
 

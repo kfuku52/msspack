@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from .busco_state import busco_results_available
 from .config import MSSPackConfig, load_config
+from .manifest_io import read_build_manifest, write_build_manifest
 from .organelle_assessment import render_assessment_html
 from .output_state import locked_output
 from .pipeline_plots import run_pipeline_plots
@@ -47,15 +48,6 @@ svg,img{max-width:100%;height:auto}
 class ReportArtifacts:
     root: Path
     index_html: Path
-
-
-def _read_manifest(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        raise MSSPackError(f"Build manifest not found: {path}. Run 'msspack pack' first.")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise MSSPackError(f"Invalid build manifest: {path}")
-    return payload
 
 
 def _relative_href(report_root: Path, target: object) -> str | None:
@@ -552,13 +544,13 @@ def _render_html(report_root: Path, payload: dict[str, Any], logs_dir: Path) -> 
 
 
 def _update_report_manifest(manifest_path: Path, artifacts: ReportArtifacts) -> None:
-    payload = _read_manifest(manifest_path)
+    payload = read_build_manifest(manifest_path, required=True)
     payload["report"] = {
         "enabled": True,
         "root": str(artifacts.root),
         "index_html": str(artifacts.index_html),
     }
-    write_text(manifest_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    write_build_manifest(manifest_path, payload)
 
 
 @locked_output
@@ -583,7 +575,7 @@ def _write_html_report(config: MSSPackConfig) -> ReportArtifacts:
     output_root = config.output_dir
     logs_dir = output_root / "logs"
     manifest_path = output_root / "build-manifest.json"
-    payload = _read_manifest(manifest_path)
+    payload = read_build_manifest(manifest_path, required=True)
     artifacts = ReportArtifacts(
         root=ensure_dir(output_root / "report"),
         index_html=output_root / "report" / "index.html",

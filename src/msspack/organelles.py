@@ -20,6 +20,7 @@ from . import __version__
 from .config import MSSPackConfig, OrganelleConfig, load_config
 from .execution import implementation_fingerprint
 from .fasta import write_wrapped_sequence
+from .manifest_io import read_build_manifest, write_build_manifest
 from .mss_converter.render import render_source_feature
 from .organelle_assessment import render_assessment_html
 from .organelle_inputs import GffParentId, feature_qualifiers, load_organelle_records
@@ -547,7 +548,7 @@ def prepare_organelles(
 ) -> OrganelleArtifacts:
     config = load_config(config_file)
     manifest = config.output_dir / "build-manifest.json"
-    payload = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+    payload = read_build_manifest(manifest)
     publications = payload.setdefault("publications", {})
     publications.setdefault("nuclear", publication_state(config.output_dir, "not_run"))
     root = config.output_dir / "organelles"
@@ -558,8 +559,8 @@ def prepare_organelles(
         )
     except BaseException:
         publications["organelles"] = publication_state(root, "failed")
-        write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        write_build_manifest(manifest, payload)
         raise
     publications["organelles"] = publication_state(root, "published")
-    write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    write_build_manifest(manifest, payload)
     return artifacts

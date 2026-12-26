@@ -17,6 +17,7 @@ from typing import ParamSpec, TypeVar
 
 from .config import load_config
 from .execution import _fingerprint
+from .manifest_io import read_build_manifest, read_cached_object
 from .utils import MSSPackError, ensure_dir, try_file_lock
 
 P = ParamSpec("P")
@@ -63,7 +64,10 @@ def locked_output(function: Callable[P, T]) -> Callable[P, T]:
         config_file = args[0] if args else kwargs.get("config_file")
         if not isinstance(config_file, str | Path):
             raise TypeError("Expected a config file path")
-        with output_directory_lock(load_config(config_file).output_dir):
+        root = load_config(config_file).output_dir
+        with output_directory_lock(root):
+            # Check before preparing workspaces, removing plots or publishing final/.
+            read_build_manifest(root / "build-manifest.json")
             return function(*args, **kwargs)
     return wrapped
 
@@ -187,11 +191,8 @@ def publish_submission(root: Path, files: list[Path]) -> Path:
     source_signatures = _source_signatures(files)
     stamp = final / _STAMP_NAME
     if _independent_file(stamp):
-        try:
-            previous = json.loads(stamp.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            previous = {}
-        if (isinstance(previous, dict) and previous.get("schema_version") == 1
+        previous = read_cached_object(stamp)
+        if (previous is not None and previous.get("schema_version") == 1
                 and previous.get("sources") == source_signatures):
             published_signatures = _published_signatures(final, source_signatures)
             if published_signatures is not None and previous.get("published") == published_signatures:
