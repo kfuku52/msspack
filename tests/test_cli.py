@@ -204,6 +204,30 @@ class CliTests(unittest.TestCase):
             ],
         )
 
+    def test_main_reports_invalid_config_without_a_traceback(self) -> None:
+        fixture = Path(__file__).parent / "fixtures" / "minimal_pack" / "config.toml"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config = Path(tmp_dir) / "bad.toml"
+            for data, detail in (
+                (b"# \xff", "UTF-8"),
+                (fixture.read_bytes() + b"\n[databases]\nlock_poll_seconds = " + b"9" * 350,
+                 "databases.lock_poll_seconds"),
+                (b'[project]\n"hidden\\nkey" = 1', "control characters"),
+            ):
+                with self.subTest(detail=detail):
+                    config.write_bytes(data)
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        code = main(["db", "status", "--config", str(config)])
+                    self.assertEqual(code, 1)
+                    self.assertEqual(stdout.getvalue(), "")
+                    message = stderr.getvalue()
+                    self.assertTrue(message.startswith("error: "))
+                    self.assertEqual(len(message.splitlines()), 1)
+                    self.assertIn(str(config.resolve()), message)
+                    self.assertIn(detail, message)
+                    self.assertNotIn("hidden", message)
+
     def test_main_db_status_uses_database_override(self) -> None:
         fixture = Path(__file__).parent / "fixtures" / "minimal_pack" / "config.toml"
         stdout = io.StringIO()

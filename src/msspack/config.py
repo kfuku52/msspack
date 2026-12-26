@@ -48,9 +48,10 @@ __all__ = [
 
 def load_config(path: str | Path) -> MSSPackConfig:
     config_path = Path(path).expanduser().resolve()
-    config = MSSPackConfig(
-        base_dir=config_path.parent,
-        **load_sections(read_config_data(config_path)),
-    )
-    validate_config(config)
+    data = read_config_data(config_path)
+    try:
+        config = MSSPackConfig(base_dir=config_path.parent, **load_sections(data))
+        validate_config(config)
+    except ConfigError as exc:
+        raise ConfigError(f"Invalid config in {config_path}: {exc}") from exc
     return config

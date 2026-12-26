@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -119,6 +120,7 @@ distant_specificity_identity = 55.0
         self.assertTrue(annotation.enabled)
         self.assertEqual(annotation.threads, 3)
         self.assertEqual(annotation.min_identity, 30.0)
+        self.assertIsInstance(annotation.min_identity, float)
         self.assertTrue(annotation.consistency.enabled)
         self.assertTrue(annotation.consistency.harmonize_safe_equivalents)
         self.assertFalse(annotation.consistency.auto_resolve_conflicts)
@@ -137,6 +139,103 @@ distant_specificity_identity = 55.0
             self.original.replace('hold_date = "20271231"\n', ""), encoding="utf-8",
         )
         self.assertEqual(load_config(self.config_path).submission.hold_date, "")
+
+    def _config_error(self) -> str:
+        with self.assertRaises(ConfigError) as raised:
+            load_config(self.config_path)
+        message = str(raised.exception)
+        self.assertIn(str(self.config_path.resolve()), message)
+        return message
+
+    def test_read_errors_identify_the_file_without_echoing_input(self) -> None:
+        depth = sys.getrecursionlimit() + 1
+        for payload, reason in (
+            (b"# hidden\xff", "UTF-8"),
+            (b'name = "hidden', "Invalid TOML"),
+            (b"hidden = " + b"[" * depth + b"]" * depth, "nesting"),
+        ):
+            with self.subTest(reason=reason):
+                self.config_path.write_bytes(payload)
+                message = self._config_error()
+                self.assertIn(reason, message)
+                self.assertNotIn("hidden", message)
+
+    def test_oversized_decimal_is_a_config_error_even_if_tomllib_rejects_it(self) -> None:
+        huge = "9" * 5000
+        self.config_path.write_text(
+            self.original + f"\n[databases]\nlock_poll_seconds = {huge}", encoding="utf-8",
+        )
+        message = self._config_error()
+        self.assertNotIn(huge, message)
+
+    def test_integer_overflow_identifies_the_float_setting(self) -> None:
+        huge = "9" * 350
+        for section, key in (
+            ("databases", "lock_poll_seconds"),
+            ("functional_annotation", "evalue"),
+            ("functional_annotation.taxonomy", "distant_specificity_identity"),
+            ("functional_annotation.consistency", "family_identity"),
+        ):
+            with self.subTest(section=section):
+                self.config_path.write_text(
+                    self.original + f"\n[{section}]\n{key} = {huge}\n", encoding="utf-8",
+                )
+                message = self._config_error()
+                self.assertIn(f"{section}.{key}", message)
+                self.assertIn("finite", message)
+                self.assertNotIn(huge, message)
+
+    def test_nested_setting_errors_identify_the_table_and_field(self) -> None:
+        organelles = """
+[[organelles]]
+name = "pt"
+organelle = "plastid"
+genbank = "pt.gb"
+[[organelles]]
+name = "mt"
+organelle = "mitochondrion"
+genbank = "mt.gb"
+"""
+        for setting, key, reason in (
+            ("st_comment.assembly_method = false", "st_comment.assembly_method", "str"),
+            (r'st_comment.assembly_name = "hidden\tdata"', "st_comment.assembly_name", "control"),
+            ('st_comment.genome_coverage = "hidden"', "st_comment.genome_coverage", "positive"),
+            (r'ff_definition.ctg = "hidden\u0000"', "ff_definition.ctg", "control"),
+            (r'topology."hidden\nid" = "linear"', "topology", "control"),
+            ('completeness.ctg = "hidden"', "completeness.ctg", "one of"),
+            ('omit_features = ["exon", true]', "omit_features[1]", "str"),
+            (r'omit_features = ["exon", "hidden\r"]', "omit_features[1]", "control"),
+            (r'trna_overrides."hidden\ntag" = {}', "trna_overrides", "control"),
+            (r'trna_overrides.t = {gene = "trnI", product = "hidden\t"}',
+             "trna_overrides.t.product", "control"),
+            ('trna_overrides.t = {gene = false, product = "hidden"}',
+             "trna_overrides.t.gene", "str"),
+            ('typo = "hidden"', "typo", "Unknown"),
+        ):
+            with self.subTest(key=key):
+                self.config_path.write_text(self.original + organelles + setting, encoding="utf-8")
+                message = self._config_error()
+                self.assertIn(f"organelles[1].{key}", message)
+                self.assertIn(reason, message)
+                self.assertNotIn("hidden", message)
+
+    def test_regex_errors_identify_the_pattern_without_echoing_it(self) -> None:
+        depth = sys.getrecursionlimit() + 1
+        for pattern, reason in (
+            ("hidden(", "position"),
+            ("(?P<hidden-name>x)", "position"),
+            ("hidden{4294967296}", "number"),
+            ("(" * depth + "hidden" + ")" * depth, "nesting"),
+        ):
+            with self.subTest(length=len(pattern)):
+                self.config_path.write_text(self.original.replace(
+                    "replace_product_patterns = []",
+                    f'replace_product_patterns = ["ok", "{pattern}"]',
+                ), encoding="utf-8")
+                message = self._config_error()
+                self.assertIn("pipeline.replace_product_patterns[1]", message)
+                self.assertIn(reason, message)
+                self.assertNotIn("hidden", message)
 
     def test_load_config_rejects_invalid_settings(self) -> None:
         cases = (
