@@ -128,6 +128,7 @@ class DemoDatasetTests(unittest.TestCase):
             self.assertIn("Msspackia fictitia", text)
             self.assertIn("NOT_FOR_SUBMISSION", text)
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_demo_core_pipeline_plot_and_report_match_expected_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             destination = write_demo_dataset(Path(tmp_dir) / "demo")
@@ -188,6 +189,7 @@ class DemoDatasetTests(unittest.TestCase):
                 outputs.ann_path.read_text(encoding="utf-8"),
             )
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_demo_report_groups_metrics_by_pack_stage_on_first_build_and_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             config = write_demo_dataset(Path(tmp_dir) / "demo") / "config.toml"

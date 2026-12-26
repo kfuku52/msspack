@@ -46,6 +46,11 @@ exact MSS/FASTA output and cache reuse/invalidation; the demo checks biological
 metrics, plots, and report generation. They copy data into temporary directories
 and clean up automatically. Do not run pack directly on the tracked fixture config.
 
+For offline tests that inspect or write databases, use
+`@patch.dict("os.environ", MSSPACK_DB_DIR="")` on the test method or class so
+the fixture uses its local database. Test shared roots inside a temporary
+directory with a nested override.
+
 For an inspectable CLI run, use a temporary copy (keep its printed path for review):
 
 ```bash

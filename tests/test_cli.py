@@ -227,7 +227,7 @@ finally:
     def test_tilde_paths_use_temporary_home(self) -> None:
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp),
+            patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp, MSSPACK_DB_DIR=""),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(main(["init", "~/starter.toml"]), 0)
@@ -315,6 +315,7 @@ finally:
         self.assertEqual(exit_code, 1)
         self.assertIn("[MISSING]", stdout.getvalue())
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_doctor_checks_default_output_without_creating_it(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = write_demo_dataset(Path(tmp_dir) / "demo")

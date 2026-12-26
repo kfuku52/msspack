@@ -46,6 +46,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "minimal_pack"
 INVALID_RECORDS = (b'{"truncated":', b'{"bad":"\xff"}', b"[]", b'{"extra": NaN}', b'{"extra": [1e9999]}')
 
 
+@patch.dict("os.environ", MSSPACK_DB_DIR="")
 class AuditRegressionTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()

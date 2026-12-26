@@ -370,6 +370,7 @@ topology = { ctg1 = "linear" }
         with self.assertRaisesRegex(MSSPackError, "pt_ctg1/organism.*Fixture organism.*Other species"):
             prepare_organelles(self.config, validate=False)
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_partial_pack_and_organelle_retry_record_active_generations(self) -> None:
         gb = self.genbank()
         self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
@@ -446,6 +447,7 @@ topology = { absent = "linear" }
         with self.assertRaisesRegex(MSSPackError, "Unknown sequence ID"):
             prepare_organelles(self.config, validate=False)
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_run_keeps_nuclear_pair_compatible_and_links_organelle_report(self) -> None:
         self.genbank()
         self.configure('''[[organelles]]

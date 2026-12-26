@@ -13,6 +13,7 @@ from msspack.pipeline_plots import run_pipeline_plots
 from msspack.utils import MSSPackError
 
 
+@patch.dict("os.environ", MSSPACK_DB_DIR="")
 class IntegrationPackTests(unittest.TestCase):
     def test_curator_options_apply_to_the_published_pair_and_invalidate_cached_inputs(self) -> None:
         fixture = Path(__file__).resolve().parent / "fixtures" / "minimal_pack"

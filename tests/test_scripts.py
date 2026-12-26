@@ -236,7 +236,10 @@ class CleanupTests(unittest.TestCase):
 
 class BenchmarkTests(unittest.TestCase):
     def setUp(self) -> None:
-        script = runpy.run_path(str(SCRIPTS / "benchmark_pack.py"))
+        self.enterContext(patch.dict(os.environ, MSSPACK_DB_DIR=""))
+        # The standalone script prepends its sibling src directory.
+        with patch.object(sys, "path", sys.path.copy()):
+            script = runpy.run_path(str(SCRIPTS / "benchmark_pack.py"))
         self.main = script["main"]
         self.remove = script["remove_output_dir"]
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -245,7 +248,6 @@ class BenchmarkTests(unittest.TestCase):
             shutil.copy(self.fixture / name, self.base)
         self.config = self.base / "config.toml"
         self.output = self.base / "build/Fixture"
-        self.enterContext(patch.dict(os.environ, MSSPACK_DB_DIR=""))
         self.args = ["--config", str(self.config), "--no-validate", "--repeats", "2"]
 
     def test_defaults_show_stage_reuse_and_effective_validation_without_hashing(self) -> None:

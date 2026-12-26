@@ -17,6 +17,7 @@ from msspack.functional_annotation import _prepare_pfam_database
 from msspack.utils import MSSPackError
 
 
+@patch.dict("os.environ", MSSPACK_DB_DIR="")
 class DatabaseStatusTests(unittest.TestCase):
     def test_detects_pfam_indexes_created_by_current_database_builder(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

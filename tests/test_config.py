@@ -20,6 +20,7 @@ class ConfigTests(unittest.TestCase):
         self.original = fixture.read_text(encoding="utf-8")
         self.config_path.write_text(self.original, encoding="utf-8")
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_load_config_populates_defaults_and_resolves_paths(self) -> None:
         self.config_path.write_text(
             self.original.replace("run_gapjust = false\n", "")

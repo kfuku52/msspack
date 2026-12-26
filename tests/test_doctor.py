@@ -10,6 +10,7 @@ from msspack.demo import write_demo_dataset
 from msspack.doctor import doctor_succeeded, run_doctor
 
 
+@patch.dict("os.environ", MSSPACK_DB_DIR="")
 class DoctorTests(unittest.TestCase):
     def test_damaged_tool_reports_recovery_and_respects_validation_settings(self) -> None:
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))

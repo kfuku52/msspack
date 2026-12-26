@@ -23,6 +23,7 @@ from msspack.utils import MSSPackError
 from msspack.workflow import _check_force_compute_root, run_all
 
 
+@patch.dict("os.environ", MSSPACK_DB_DIR="")
 class WorkflowTests(unittest.TestCase):
     def test_force_compute_is_local_to_run_and_expires_on_parallel_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
@@ -258,6 +259,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("pipeline-gene-flow.sankey.svg", artifacts.report.index_html.read_text())
             manifest = json.loads(artifacts.pipeline.manifest_path.read_text())
             self.assertEqual(manifest["run"]["status"], "completed")
+            self.assertEqual(manifest["databases"]["root"], str(config.parent / "msspack_db"))
 
     def test_shared_database_snapshots_belong_to_each_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -142,6 +142,7 @@ class PipelineCacheTests(unittest.TestCase):
             self.assertEqual(output.read_text(), "first")
             self.assertFalse(is_up_to_date([output], [source]))
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_manifest_write_preserves_out_of_band_sections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             base = Path(tmp_dir)
