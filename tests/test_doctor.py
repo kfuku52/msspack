@@ -2,6 +2,8 @@ import gzip
 import os
 import tempfile
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -57,59 +59,62 @@ class DoctorTests(unittest.TestCase):
                     self.assertIn(str(config.output_dir.resolve()), output.detail)
                     self.assertIn(reason, output.detail)
 
-    def _manifest_config(self) -> MSSPackConfig:
-        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, HOME=str(base), USERPROFILE=str(base)))
-        root = write_demo_dataset(base / "demo")
-        config = load_config(root / "config.toml")
-        config.tools.cache_dir = "tool-cache"
-        config.busco.run_cds = config.busco.run_genome = False
-        return config
+    @contextmanager
+    def _manifest_config(self) -> Iterator[MSSPackConfig]:
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            patch.dict(os.environ, HOME=tmp_dir, USERPROFILE=tmp_dir),
+        ):
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = load_config(root / "config.toml")
+            config.tools.cache_dir = "tool-cache"
+            config.busco.run_cds = config.busco.run_genome = False
+            yield config
 
     def test_run_doctor_checks_each_manifest_independently(self) -> None:
-        config = self._manifest_config()
-        build = config.output_dir / "build-manifest.json"
-        database = config.database_dir / "manifest.json"
-        build.parent.mkdir(parents=True)
-        database.parent.mkdir()
-        custom = b'{"custom":{"values":[1,2]}}'
-        moved = b'{"schema_version":1,"mode":"shared","root":"old","resources":[]}'
-        duplicate = moved.replace(b'"root":', b'"root":"first","root":')
-        for project, snapshot, failures in (
-            (b'{"run":', b'{}', ["build manifest"]),
-            (custom, duplicate, ["database manifest"]),
-            (custom, b'{}', []),
-            (custom, moved, []),
-        ):
-            with self.subTest(project=project, snapshot=snapshot):
-                build.write_bytes(project)
-                database.write_bytes(snapshot)
-                checks = run_doctor(config)
-                self.assertEqual([c.name for c in checks if c.required and not c.ok], failures)
-                self.assertEqual(build.read_bytes(), project)
-                self.assertEqual(database.read_bytes(), snapshot)
+        with self._manifest_config() as config:
+            build = config.output_dir / "build-manifest.json"
+            database = config.database_dir / "manifest.json"
+            build.parent.mkdir(parents=True)
+            database.parent.mkdir()
+            custom = b'{"custom":{"values":[1,2]}}'
+            moved = b'{"schema_version":1,"mode":"shared","root":"old","resources":[]}'
+            duplicate = moved.replace(b'"root":', b'"root":"first","root":')
+            for project, snapshot, failures in (
+                (b'{"run":', b'{}', ["build manifest"]),
+                (custom, duplicate, ["database manifest"]),
+                (custom, b'{}', []),
+                (custom, moved, []),
+            ):
+                with self.subTest(project=project, snapshot=snapshot):
+                    build.write_bytes(project)
+                    database.write_bytes(snapshot)
+                    checks = run_doctor(config)
+                    self.assertEqual([c.name for c in checks if c.required and not c.ok], failures)
+                    self.assertEqual(build.read_bytes(), project)
+                    self.assertEqual(database.read_bytes(), snapshot)
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFOs")
     def test_run_doctor_rejects_build_manifest_fifo_without_opening_it(self) -> None:
-        config = self._manifest_config()
-        metadata = config.cache_dir / "ddbj-tools/parser/6.80/.msspack-install.json"
-        metadata.parent.mkdir(parents=True)
-        metadata.write_text("{}", encoding="utf-8")
-        path = config.output_dir / "build-manifest.json"
-        path.parent.mkdir(parents=True)
-        os.mkfifo(path)
+        with self._manifest_config() as config:
+            metadata = config.cache_dir / "ddbj-tools/parser/6.80/.msspack-install.json"
+            metadata.parent.mkdir(parents=True)
+            metadata.write_text("{}", encoding="utf-8")
+            path = config.output_dir / "build-manifest.json"
+            path.parent.mkdir(parents=True)
+            os.mkfifo(path)
 
-        def open_except_fifo(file, *args, **kwargs):
-            self.assertNotEqual(Path(file), path, "opened FIFO")
-            return open(file, *args, **kwargs)
+            def open_except_fifo(file, *args, **kwargs):
+                self.assertNotEqual(Path(file), path, "opened FIFO")
+                return open(file, *args, **kwargs)
 
-        with patch("msspack.manifest_io.open", open_except_fifo):
-            checks = run_doctor(config)
-        self.assertFalse(doctor_succeeded(checks))
-        error = next(c for c in checks if c.name == "build manifest")
-        self.assertIn("regular file", error.detail)
-        self.assertIn(str(path), error.detail)
-        self.assertTrue(path.is_fifo())
+            with patch("msspack.manifest_io.open", open_except_fifo):
+                checks = run_doctor(config)
+            self.assertFalse(doctor_succeeded(checks))
+            error = next(c for c in checks if c.name == "build manifest")
+            self.assertIn("regular file", error.detail)
+            self.assertIn(str(path), error.detail)
+            self.assertTrue(path.is_fifo())
 
     def test_project_output_requires_write_and_search_access(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
