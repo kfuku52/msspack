@@ -6,7 +6,14 @@ from pathlib import Path
 
 from . import __version__
 from .internal_cli import add_internal_parser, handle_internal
-from .utils import MSSPackError, atomic_text_writer, replaceable_file_exists
+from .utils import (
+    MSSPackError,
+    atomic_text_writer,
+    check_symlink_loop,
+    expand_user_path,
+    replaceable_file_exists,
+    resolve_path,
+)
 
 _OFFLINE_DEMO = """\
 Offline demo (run in a fresh directory)
@@ -265,8 +272,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _handle_init(args: argparse.Namespace) -> int:
-    output = Path(args.output).expanduser()
-    output_path = output.parent.resolve() / output.name
+    output = expand_user_path(args.output)
+    output_path = resolve_path(output.parent) / output.name
     if replaceable_file_exists(output_path) and not args.force:
         raise MSSPackError(
             f"Refusing to overwrite existing config: {output_path}. Pass --force to replace it."
@@ -470,8 +477,11 @@ def _handle_prepare_update(args: argparse.Namespace) -> int:
 def _handle_review_submission(args: argparse.Namespace) -> int:
     from .submission_review import write_submission_review
 
-    output = args.output.expanduser()
-    count = write_submission_review(args.ann.expanduser(), output)
+    output = expand_user_path(args.output)
+    annotation = expand_user_path(args.ann)
+    check_symlink_loop(annotation)
+    check_symlink_loop(output)
+    count = write_submission_review(annotation, output)
     print(f"{output}\t{count} warnings")
     return 0
 

@@ -25,7 +25,14 @@ from .execution import (
 )
 from .manifest_io import read_json_object
 from .step_logging import count_fasta_records
-from .utils import CommandExecutionError, MSSPackError, ensure_dir, write_text
+from .utils import (
+    CommandExecutionError,
+    MSSPackError,
+    ensure_dir,
+    expand_user_path,
+    resolve_path,
+    write_text,
+)
 
 ValidationStatus = Literal["passed", "failed", "not_run"]
 VALIDATION_COMPONENTS = ("parser", "transchecker")
@@ -763,10 +770,10 @@ def run_validation(
 
 
 def _validation_input(value: str | Path) -> Path:
-    path = Path(value).expanduser()
+    path = expand_user_path(value)
     if not path.is_file():
         raise MSSPackError(f"Expected a regular validation input file: {path}")
-    return path.resolve()
+    return resolve_path(path)
 
 
 def _check_standalone_outputs(artifacts: ValidationArtifacts, config_path: Path | None) -> None:

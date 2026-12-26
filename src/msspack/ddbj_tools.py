@@ -25,6 +25,7 @@ from .utils import (
     ensure_dir,
     file_digest,
     link_or_copy,
+    resolve_user_path,
     run_command,
     try_file_lock,
     write_text,
@@ -107,7 +108,7 @@ def resolve_latest_archives(html: str) -> dict[str, tuple[str, str]]:
 def cache_root(path: str | Path | None = None) -> Path:
     if path is None:
         return default_cache_dir()
-    return Path(path).expanduser().resolve()
+    return resolve_user_path(path)
 
 
 def _installation_tree_sha256(root: Path) -> str:
@@ -385,6 +386,7 @@ def install_component(
         )
     component = normalize_component(component)
 
+    cache = cache_root(cache_dir)
     resolved = resolve_latest_archives(fetch_index_html())
     if component not in resolved:
         raise MSSPackError(f"Could not resolve a download for {component}")
@@ -396,7 +398,6 @@ def install_component(
             f"DDBJ archive {archive_name} has no trusted checksum in this msspack release. "
             "Upgrade msspack after the new tool release has been reviewed."
         )
-    cache = cache_root(cache_dir)
     parent = ensure_dir(cache / "ddbj-tools" / component)
     root = parent / version
     with try_file_lock(parent / ".install.lock") as acquired:
@@ -505,7 +506,7 @@ def _run_with_java(
     env = dict(os.environ)
     if extra_env is not None:
         env.update(extra_env)
-    resolved = shutil.which(java_cmd) if "/" not in java_cmd else str(Path(java_cmd).expanduser().resolve())
+    resolved = shutil.which(java_cmd) if "/" not in java_cmd else str(resolve_user_path(java_cmd))
     if resolved and Path(resolved).name == "java":
         env["PATH"] = str(Path(resolved).parent) + os.pathsep + env.get("PATH", "")
         run_command(command, cwd=cwd, log_path=log_path, env=env)

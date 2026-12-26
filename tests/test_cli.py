@@ -20,6 +20,18 @@ from msspack.workflow import RunArtifacts
 
 
 class CliTests(unittest.TestCase):
+    def _assert_path_error(self, args: list[str], path: str) -> str:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = main(args)
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        message = stderr.getvalue()
+        self.assertTrue(message.startswith("error: "), message)
+        self.assertEqual(len(message.splitlines()), 1)
+        self.assertIn(path, message)
+        return message
+
     def _help(self, *command: str) -> str:
         stdout = io.StringIO()
         with (
@@ -146,6 +158,89 @@ finally:
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["init", str(output), "--force"]), 0)
             self.assertEqual(output.read_text(encoding="utf-8"), expected)
+
+    def test_unexpandable_paths_fail_before_writing(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.chdir(tmp),
+            patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp, USERNAME="fixture"),
+        ):
+            bad = f"~msspack-missing-{Path(tmp).name}/file"
+            Path("input").touch()
+            for args in (
+                ["init", bad],
+                ["demo", "--output", bad],
+                ["doctor", "--config", bad],
+                ["pack", "--config", bad, "--no-validate"],
+                ["tools", "list", "--cache-dir", bad],
+                ["validate", "--ann", bad, "--fasta", "input"],
+                ["validate", "--ann", "input", "--fasta", bad],
+                ["validate", "--ann", "input", "--fasta", "input", "--config", bad],
+                ["review-submission", "--ann", "input", "--output", bad],
+                ["internal", "remove-trailing-ns", "--input", bad, "--output", "out"],
+            ):
+                with self.subTest(args=args):
+                    self.assertIn("home directory", self._assert_path_error(args, bad))
+                    self.assertEqual(list(Path().iterdir()), [Path("input")])
+
+    def test_invalid_toml_paths_fail_before_creating_output(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp, USERNAME="fixture"),
+        ):
+            root = write_demo_dataset(Path(tmp) / "demo")
+            config = root / "config.toml"
+            original = config.read_text()
+            bad = f"~msspack-missing-{Path(tmp).name}/file"
+            for field, value in (
+                ("inputs.fasta", "genome.fa"),
+                ("inputs.gff", "annotation.gff3"),
+                ("project.output_dir", "build/MSSPackDemo"),
+            ):
+                with self.subTest(field=field):
+                    config.write_text(original.replace(value, bad))
+                    args = ["pack", "--config", str(config), "--no-validate"]
+                    message = self._assert_path_error(args, bad)
+                    self.assertIn(field, message)
+                    self.assertIn(str(config), message)
+                    self.assertFalse((root / "build").exists())
+                    self.assertFalse((root / bad).exists())
+
+    def test_symlink_loops_are_path_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = write_demo_dataset(Path(tmp) / "demo")
+            loop = root / "build"
+            loop.symlink_to(loop.name, target_is_directory=True)
+            config = root / "config.toml"
+            config.write_text(config.read_text().replace('output_dir = "build/MSSPackDemo"', ""))
+            for args in (
+                ["init", str(loop / "new.toml")],
+                ["demo", "--output", str(loop / "subdir")],
+                ["doctor", "--config", str(loop / "config.toml")],
+                ["pack", "--config", str(config), "--no-validate"],
+                ["tools", "list", "--cache-dir", str(loop)],
+            ):
+                with self.subTest(args=args):
+                    self._assert_path_error(args, str(loop))
+                    self.assertEqual(loop.readlink(), Path(loop.name))
+
+    def test_tilde_paths_use_temporary_home(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(main(["init", "~/starter.toml"]), 0)
+            self.assertTrue((Path(tmp) / "starter.toml").is_file())
+            self.assertEqual(main(["demo", "--output", "~/demo"]), 0)
+            self.assertEqual(main(["db", "status", "--config", "~/demo/config.toml"]), 0)
+
+    def test_unrelated_runtime_error_propagates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "msspack.cli._example_config_text", side_effect=RuntimeError("template bug")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "template bug"):
+                main(["init", str(Path(tmp) / "out.toml")])
 
     def test_init_force_replaces_only_the_named_link(self) -> None:
         for dangling in (False, True):

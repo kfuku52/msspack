@@ -22,7 +22,7 @@ from .output_state import output_directory_lock, publication_state
 from .pipeline import PipelineOutputs, run_pipeline
 from .pipeline_plots import PipelinePlotArtifacts, run_pipeline_plots
 from .report import ReportArtifacts, _write_html_report
-from .utils import MSSPackError
+from .utils import MSSPackError, expand_user_path, resolve_path, resolve_user_path
 
 
 @dataclass(frozen=True)
@@ -41,9 +41,9 @@ def _check_force_compute_root(
     protected_paths: tuple[Path, ...],
     protected_trees: tuple[Path, ...] = (),
 ) -> None:
-    output_root = output_root.expanduser()
+    output_root = expand_user_path(output_root)
     check_force_path(output_root)
-    resolved_root = output_root.resolve()
+    resolved_root = resolve_path(output_root)
     filesystem_root = Path(resolved_root.anchor)
     unsafe_roots = {
         filesystem_root,
@@ -57,10 +57,10 @@ def _check_force_compute_root(
             f"{resolved_root}"
         )
     for tree in protected_trees:
-        if resolved_root.is_relative_to(tree.expanduser().resolve()):
+        if resolved_root.is_relative_to(resolve_user_path(tree)):
             raise MSSPackError(f"Refusing to clear compute caches inside a protected directory: {tree}")
     for protected_path in (*protected_paths, *protected_trees):
-        resolved_protected = protected_path.expanduser().resolve()
+        resolved_protected = resolve_user_path(protected_path)
         if resolved_root == resolved_protected or resolved_root in resolved_protected.parents:
             raise MSSPackError(
                 "Refusing to clear compute caches because the output root contains a "
@@ -183,7 +183,7 @@ def run_all(
         if force_compute:
             # Relative and default outputs are already resolved by config.output_dir.
             output = config.project.output_dir
-            path = Path(output).expanduser() if output else Path("build") / config.project.name
+            path = expand_user_path(output) if output else Path("build") / config.project.name
             check_force_path(config.base_dir / path)
             _check_force_compute_root(
                 config.output_dir,

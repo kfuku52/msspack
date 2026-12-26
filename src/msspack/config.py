@@ -28,6 +28,7 @@ from .config_models import (
     ToolsConfig,
 )
 from .config_validation import validate_config
+from .utils import MSSPackError, expand_path, expand_user_path, resolve_path, resolve_user_path
 
 __all__ = [
     "ConfigError",
@@ -52,7 +53,7 @@ __all__ = [
 
 
 def load_config(path: str | Path) -> MSSPackConfig:
-    config, _ = _load_config(Path(path).expanduser().resolve())
+    config, _ = _load_config(resolve_user_path(path))
     return config
 
 
@@ -60,6 +61,17 @@ def _load_config(config_path: Path) -> tuple[MSSPackConfig, bytes]:
     data, raw = _read_config_data_with_bytes(config_path)
     try:
         config = MSSPackConfig(base_dir=config_path.parent, **load_sections(data))
+        # Check required paths before a writer can create a lock or manifest.
+        # Default output validation resolves build itself before the project name.
+        for key, value in (
+            ("project.output_dir", config.project.output_dir or "build"),
+            ("inputs.fasta", config.inputs.fasta),
+            ("inputs.gff", config.inputs.gff),
+        ):
+            try:
+                expand_path(value, config.base_dir)
+            except MSSPackError as exc:
+                raise ConfigError(f"{key}: {exc}") from exc
         validate_config(config)
     except ConfigError as exc:
         raise ConfigError(f"Invalid config in {config_path}: {exc}") from exc
@@ -109,15 +121,15 @@ def active_writer() -> WriterConfig | None:
 @contextmanager
 def writing_config(path: str | Path) -> Iterator[WriterConfig]:
     """Reuse the outer writer's settings before a nested command can select a lock."""
-    source = Path(path).expanduser().absolute()
+    source = expand_user_path(path).absolute()
     previous = active_writer()
     if previous is not None and previous.source == source:
         previous.check()
         yield previous
         return
-    resolved = source.resolve()
+    resolved = resolve_path(source)
     config, raw = _load_config(resolved)
-    writer = WriterConfig(source, resolved, config, config.output_dir.resolve(), raw)
+    writer = WriterConfig(source, resolved, config, resolve_path(config.output_dir), raw)
     _local.writer = writer
     try:
         yield writer

@@ -3,7 +3,13 @@ from __future__ import annotations
 import importlib.resources
 from pathlib import Path
 
-from .utils import MSSPackError, atomic_binary_writer, replaceable_file_exists
+from .utils import (
+    MSSPackError,
+    atomic_binary_writer,
+    expand_user_path,
+    replaceable_file_exists,
+    resolve_path,
+)
 
 DEMO_FILENAMES = (
     "README.md",
@@ -17,10 +23,10 @@ DEMO_FILENAMES = (
 
 
 def write_demo_dataset(output: str | Path, *, force: bool = False) -> Path:
-    destination = Path(output).expanduser()
+    destination = expand_user_path(output)
     if (destination.exists() or destination.is_symlink()) and not destination.is_dir():
         raise MSSPackError(f"Demo output exists and is not a directory: {destination}")
-    destination = destination.resolve()
+    destination = resolve_path(destination)
 
     conflicts = [name for name in DEMO_FILENAMES if replaceable_file_exists(destination / name)]
     if conflicts and not force:

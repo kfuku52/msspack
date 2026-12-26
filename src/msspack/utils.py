@@ -51,29 +51,66 @@ def try_file_lock(path: Path) -> Iterator[bool]:
             yield True
 
 
+def expand_user_path(value: str | Path) -> Path:
+    """Expand a home prefix without resolving links or making the path absolute."""
+    path = Path(value)
+    try:
+        return path.expanduser()
+    except RuntimeError as exc:
+        raise MSSPackError(
+            f"Could not expand the home directory in {str(value)!r}. "
+            "Check the user name or use an absolute path."
+        ) from exc
+
+
+def check_symlink_loop(path: Path) -> None:
+    # Python 3.13+ can silently leave a loop in a non-strict resolve().
+    # Permit missing targets and leave other errors to the actual file operation.
+    try:
+        path.stat()
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MSSPackError(
+                f"Could not resolve path {str(path)!r}: too many symbolic links."
+            ) from exc
+
+
+def resolve_path(path: Path) -> Path:
+    check_symlink_loop(path)
+    try:
+        return path.resolve()
+    except RuntimeError as exc:  # pathlib on Python 3.11 and 3.12
+        raise MSSPackError(
+            f"Could not resolve path {str(path)!r}. Check for a symbolic link loop."
+        ) from exc
+
+
+def resolve_user_path(value: str | Path) -> Path:
+    return resolve_path(expand_user_path(value))
+
+
 def default_cache_dir() -> Path:
     if platform.system() == "Darwin":
         return Path.home() / "Library" / "Caches" / "msspack"
     if platform.system() == "Windows":
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
-            return Path(local_app_data).expanduser() / "msspack" / "Cache"
+            return expand_user_path(local_app_data) / "msspack" / "Cache"
         return Path.home() / "AppData" / "Local" / "msspack" / "Cache"
     xdg_cache_home = os.environ.get("XDG_CACHE_HOME")
     if xdg_cache_home:
-        xdg_cache_path = Path(xdg_cache_home).expanduser()
+        xdg_cache_path = expand_user_path(xdg_cache_home)
         if xdg_cache_path.is_absolute():
             return xdg_cache_path / "msspack"
     return Path.home() / ".cache" / "msspack"
 
 
 def expand_path(value: str, base_dir: Path | None = None) -> Path:
-    path = Path(value).expanduser()
+    path = expand_user_path(value)
     if path.is_absolute():
+        check_symlink_loop(path)
         return path
-    if base_dir is not None:
-        return (base_dir / path).resolve()
-    return path.resolve()
+    return resolve_path(base_dir / path if base_dir is not None else path)
 
 
 def file_digest(path: Path, algorithm: str = "sha256") -> str:

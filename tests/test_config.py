@@ -56,6 +56,21 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.database_dir, shared_root)
             self.assertEqual(config.busco_database_dir, shared_root / "busco")
 
+    def test_tilde_paths_preserve_config_values_and_absolute_links(self) -> None:
+        home = self.base / "home"
+        home.symlink_to(self.base, target_is_directory=True)
+        self.config_path.write_text(
+            self.original.replace("input.fa", "~/input.fa").replace("build/Fixture", "~/output")
+        )
+        with patch.dict("os.environ", HOME=str(home), USERPROFILE=str(home)):
+            config = load_config("~/msspack.toml")
+            self.assertEqual(config.base_dir, self.base.resolve())
+            self.assertEqual(config.inputs.fasta, "~/input.fa")
+            self.assertEqual(config.project.output_dir, "~/output")
+            self.assertEqual(config.fasta_path, home / "input.fa")
+            self.assertEqual(config.output_dir, home / "output")
+            self.assertEqual(config.gff_path, self.base.resolve() / "input.gff3")
+
     def test_concurrent_database_overrides_are_isolated(self) -> None:
         config = load_config(self.config_path)
         barrier = Barrier(2, timeout=10)

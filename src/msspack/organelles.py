@@ -30,7 +30,14 @@ from .output_state import locked_config, locked_output, publication_state, publi
 from .report_html import REPORT_LAYOUT_CSS, _render_downloads, _render_table
 from .submission_render import render_header, render_st_comment
 from .submission_review import SUBMISSION_REVIEW_NAME, write_submission_review
-from .utils import MSSPackError, ensure_dir, expand_path, file_digest, write_text
+from .utils import (
+    MSSPackError,
+    ensure_dir,
+    expand_path,
+    file_digest,
+    resolve_user_path,
+    write_text,
+)
 from .validation import (
     ValidationArtifacts,
     ValidationOptions,
@@ -496,7 +503,7 @@ def _prepare_organelle_submission(
                 )
     nuclear_check: dict[str, str] | None = None
     if nuclear_annotation is not None:
-        nuclear_annotation = nuclear_annotation.expanduser().resolve()
+        nuclear_annotation = resolve_user_path(nuclear_annotation)
         with nuclear_annotation.open(encoding="utf-8") as handle:
             collisions = {
                 fields[4] for line in handle

@@ -7,10 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .utils import MSSPackError
-
-
-def resolved_path(value: str | Path) -> Path:
-    return Path(value).expanduser().resolve()
+from .utils import resolve_user_path as resolved_path
 
 
 @contextmanager

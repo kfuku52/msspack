@@ -10,12 +10,24 @@ from msspack.utils import (
     atomic_binary_writer,
     atomic_text_writer,
     default_cache_dir,
+    expand_path,
     link_or_copy,
     which,
 )
 
 
 class UtilsTests(unittest.TestCase):
+    def test_path_resolution_reports_legacy_pathlib_loop_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "loop"
+            with (
+                patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")),
+                self.assertRaises(MSSPackError) as raised,
+            ):
+                expand_path(path.name, path.parent)
+            self.assertIn(str(path), str(raised.exception))
+            self.assertIn("resolve", str(raised.exception))
+
     def test_exclusive_writers_work_without_hard_links(self) -> None:
         for writer, data, code in (
             (atomic_text_writer, "café", errno.EPERM),

@@ -14,7 +14,13 @@ from .databases import cdd_data_directory_ready, require_cdd_prefix
 from .ddbj_tools import list_installed
 from .fasta import iter_fasta
 from .gff import GFFRecord, repair_attributes
-from .utils import MSSPackError, default_cache_dir, expand_path, which
+from .utils import (
+    MSSPackError,
+    default_cache_dir,
+    expand_path,
+    resolve_user_path,
+    which,
+)
 
 
 @dataclass
@@ -30,7 +36,7 @@ def _importable(module_name: str) -> bool:
 
 
 def _directory_target_check(path: Path) -> tuple[bool, str]:
-    resolved = path.expanduser().resolve()
+    resolved = resolve_user_path(path)
     filesystem_root = Path(resolved.anchor)
     if resolved in {filesystem_root, Path.home().resolve()}:
         return False, f"unsafe broad directory target: {resolved}"

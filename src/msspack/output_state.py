@@ -18,7 +18,7 @@ from typing import ParamSpec, TypeVar
 from .config import WriterConfig, active_writer, writing_config
 from .execution import _fingerprint
 from .manifest_io import read_build_manifest, read_cached_object
-from .utils import MSSPackError, ensure_dir, try_file_lock
+from .utils import MSSPackError, ensure_dir, expand_user_path, try_file_lock
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -61,7 +61,7 @@ def output_directory_lock(root: Path) -> Iterator[None]:
 def locked_config(config_file: str | Path) -> WriterConfig:
     """Get the configuration that selected the current writer's lock."""
     writer = active_writer()
-    if writer is None or writer.source != Path(config_file).expanduser().absolute():
+    if writer is None or writer.source != expand_user_path(config_file).absolute():
         raise MSSPackError(f"No active writer for config {config_file}")
     writer.check()
     return writer
