@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import os
+import stat
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -465,10 +467,25 @@ def read_config_data(config_path: Path) -> dict[str, Any]:
     return data
 
 
+def _read_config_bytes(config_path: Path) -> bytes:
+    def require_regular(info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"Project config must be a regular file: {config_path}")
+
+    def opener(name: str, flags: int) -> int:
+        # A pipe could replace the file between stat and open.
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+    require_regular(config_path.stat())
+    with open(config_path, "rb", opener=opener) as handle:
+        require_regular(os.fstat(handle.fileno()))
+        return handle.read()
+
+
 def _read_config_data_with_bytes(config_path: Path) -> tuple[dict[str, Any], bytes]:
     """Keep the original bytes for provenance and parse with universal newlines."""
     try:
-        raw = config_path.read_bytes()
+        raw = _read_config_bytes(config_path)
         text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except OSError as exc:
         raise ConfigError(f"Could not read config file {config_path}: {exc}") from exc

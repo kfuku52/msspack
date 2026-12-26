@@ -574,6 +574,26 @@ finally:
                     self.assertEqual(manifest.read_bytes(), data)
                     self.assertEqual(old_plot.read_text(), "keep")
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFOs")
+    def test_config_commands_reject_fifo_before_opening_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp).resolve() / "config.toml"
+            os.mkfifo(fifo)
+            link = fifo.with_name("link.toml")
+            link.symlink_to(fifo)
+            # A blocking read would hang the suite without a writer.
+            with (
+                patch("builtins.open", side_effect=AssertionError("opened FIFO")) as opened,
+                patch("io.open", opened),
+                patch("os.open", opened),
+            ):
+                for command, path in (("pack", fifo), ("run", fifo), ("doctor", link)):
+                    with self.subTest(command=command):
+                        message = self._assert_path_error(
+                            [command, "--config", str(path)], str(fifo)
+                        )
+                        self.assertIn("regular file", message)
+
     def test_main_reports_invalid_config_without_a_traceback(self) -> None:
         fixture = Path(__file__).parent / "fixtures" / "minimal_pack" / "config.toml"
         with tempfile.TemporaryDirectory() as tmp_dir:

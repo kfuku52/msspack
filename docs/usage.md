@@ -60,9 +60,14 @@ create files exclusively, but readers may see a partial file during the copy.
 
 ## Configuration and overrides
 
-Config files are TOML. Unknown sections/keys, wrong value types, and non-finite
-numbers are rejected. Missing optional keys use loader defaults; required keys
-must be present. Empty strings are accepted only for settings that allow them,
+Use a regular TOML file or a symlink to one for `--config`. Commands may reread
+the file to check for changes. Named pipes (FIFOs) are unsupported. If a script
+generates the config, save it to a temporary TOML file and keep it in place
+until the command finishes.
+
+The loader rejects unknown sections and keys, wrong value types, and non-finite
+numbers. Missing optional keys use loader defaults. Required keys must be
+present. Empty strings are accepted only for settings that allow them,
 not as a general missing-value convention. Quote dates and genetic codes as in
 the starter file. TOML date literals are not accepted for string-valued dates.
 

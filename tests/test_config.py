@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import unittest
@@ -6,7 +7,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
-from msspack.config import ConfigError, load_config
+from msspack.config import ConfigError, load_config, writing_config
 from msspack.workflow import database_directory_override
 
 
@@ -162,6 +163,30 @@ distant_specificity_identity = 55.0
         message = str(raised.exception)
         self.assertIn(str(self.config_path.resolve()), message)
         return message
+
+    def test_missing_config_and_directory_have_distinct_errors(self) -> None:
+        self.config_path.unlink()
+        self.assertIn("Could not read config file", self._config_error())
+        self.config_path.mkdir()
+        self.assertIn("regular file", self._config_error())
+
+    @unittest.skipUnless(
+        hasattr(os, "mkfifo") and hasattr(os, "O_NONBLOCK"), "requires nonblocking FIFOs"
+    )
+    def test_config_replaced_by_fifo_between_stat_and_open(self) -> None:
+        fifo = self.base / "pipe"
+        os.mkfifo(fifo)
+        real_open = os.open
+
+        def open_fifo(_name: str, flags: int) -> int:
+            # Simulate replacement without letting a blocking open reach the pipe.
+            self.assertTrue(flags & os.O_NONBLOCK)
+            return real_open(fifo, flags)
+
+        with writing_config(self.config_path) as writer, patch("os.open", open_fifo):
+            self.assertIn("regular file", self._config_error())
+            with self.assertRaisesRegex(ConfigError, "config.*changed.*rerun[.]$"):
+                writer.check()
 
     def test_read_errors_identify_the_file_without_echoing_input(self) -> None:
         depth = sys.getrecursionlimit() + 1

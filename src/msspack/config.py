@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config_errors import ConfigError
-from .config_loading import _read_config_data_with_bytes, load_sections
+from .config_loading import _read_config_bytes, _read_config_data_with_bytes, load_sections
 from .config_models import (
     BuscoConfig,
     DatabasesConfig,
@@ -108,10 +108,11 @@ class WriterConfig:
             if (
                 self.source.resolve() == self.path
                 and self.config.output_dir.resolve() == self.root
-                and self.path.is_file()
-                and self.path.read_bytes() == self.raw
+                and _read_config_bytes(self.path) == self.raw
             ):
                 return
+        except (ConfigError, FileNotFoundError, NotADirectoryError) as exc:
+            raise ConfigError(message) from exc
         except (OSError, RuntimeError) as exc:
             raise ConfigError(f"{message} {exc}") from exc
         raise ConfigError(message)
