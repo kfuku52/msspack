@@ -142,6 +142,15 @@ that decodes to infinity or NaN (including `1e9999`) stops the command and leave
 the manifest and published output intact. Writers reject non-finite numbers
 before replacing the file. `--force-compute` cannot bypass this check.
 
+Standalone `report` checks a few more fields before refreshing plots, even with
+`--force`. When present, `stage_summary`, `runtime` and the `input`, `processed`
+and `delta` groups in active BUSCO comparison metrics must be JSON objects.
+Pack and stage durations displayed in the report must fit in a finite float.
+These errors identify the manifest and field and leave the manifest, plots
+and HTML unchanged. Missing optional fields and legacy stages without recorded
+outputs still work. During `run`, the same checks apply when writing the HTML,
+after plots have been prepared.
+
 Wait for any project writer to finish. Move the damaged manifest to an unused
 path, leaving `final/` and `.msspack-generations/` intact. Restore a valid backup
 for this project and retry. Without a valid backup, rerun `pack` or `run` with

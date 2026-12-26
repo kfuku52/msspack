@@ -8,9 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import unquote, urljoin, urlsplit
 
+from msspack.config import load_config
 from msspack.demo import write_demo_dataset
 from msspack.pipeline_plot_data import load_pipeline_validation_summary
-from msspack.report import _render_html, _render_pipeline_plots, run_html_report
+from msspack.report import _render_html, _render_pipeline_plots, _write_html_report, run_html_report
 from msspack.utils import MSSPackError
 from msspack.workflow import run_all
 
@@ -234,6 +235,60 @@ class ReportTests(unittest.TestCase):
                     with self.assertRaises(MSSPackError) as raised:
                         _render_html(root / "report", payload, logs)
                     self.assertIn(str(path), str(raised.exception))
+
+    def test_bad_report_fields_stop_before_plot_refresh_and_html_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = _write_minimal_config(Path(tmp))
+            config = load_config(config_path)
+            root = config.output_dir
+            (root / "logs").mkdir(parents=True)
+            manifest = root / "build-manifest.json"
+            index = root / "report/index.html"
+            index.parent.mkdir()
+            index.write_bytes(b"previous report")
+            comparisons = {"cds": {"metrics": {"input": None}}}
+            for field, payload in (
+                ("stage_summary", {"stage_summary": None}),
+                ("runtime", {"runtime": []}),
+                ("duration_seconds", {"duration_seconds": 10**400}),
+                ("stages[1].duration_seconds", {
+                    "stages": [None, {"outputs": [], "duration_seconds": 10**400}],
+                }),
+                ("busco.comparisons.cds.metrics.input", {
+                    "busco": {"enabled": True, "comparisons": comparisons},
+                }),
+            ):
+                with self.subTest(field=field), patch("msspack.report.run_pipeline_plots") as plots:
+                    original = json.dumps(payload).encode()
+                    manifest.write_bytes(original)
+                    with self.assertRaises(MSSPackError) as raised:
+                        run_html_report(config_path, force=True)
+                    plots.assert_not_called()
+                    self.assertIn(str(manifest), str(raised.exception))
+                    self.assertIn(field, str(raised.exception))
+                    with self.assertRaises(MSSPackError) as direct:
+                        _write_html_report(config)
+                    self.assertEqual(str(direct.exception), str(raised.exception))
+                    self.assertEqual(manifest.read_bytes(), original)
+                    self.assertEqual(index.read_bytes(), b"previous report")
+
+    def test_report_ignores_unused_legacy_timings_and_inactive_busco_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = _write_minimal_config(Path(tmp))
+            root = Path(tmp) / "build/Demo"
+            (root / "logs").mkdir(parents=True)
+            (root / "logs/early.metrics.json").write_text("{}")
+            payload = {
+                "stages": [{"duration_seconds": 10**400}],
+                "run": {"busco_enabled": False},
+                "busco": {"enabled": True, "comparisons": {"cds": {"metrics": {"input": None}}}},
+            }
+            (root / "build-manifest.json").write_text(json.dumps(payload))
+            with patch("msspack.report.run_pipeline_plots"):
+                html = run_html_report(config).index_html.read_text(encoding="utf-8")
+            self.assertIn("early.metrics.json", html)
+            self.assertIn("unverified", html)
+            self.assertNotIn("BUSCO cds", html)
 
     def test_report_identifies_bad_metrics_even_when_plots_read_them_first(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

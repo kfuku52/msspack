@@ -25,6 +25,8 @@ from .report_html import (
 from .utils import MSSPackError, ensure_dir, write_text
 from .validation import load_validation_summary
 
+_BUSCO_COMPARISONS = ("cds", "genome")
+
 
 @dataclass(frozen=True)
 class ReportArtifacts:
@@ -102,11 +104,18 @@ class _StageMetrics:
     files: dict[Path, dict[str, Any] | None]
 
 
+def _stage_duration(stage: dict[str, Any]) -> int | float | None:
+    seconds = stage.get("duration_seconds")
+    if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds < 0:
+        return None
+    return seconds
+
+
 def _stage_execution(stage: dict[str, Any]) -> str:
     ran = stage.get("ran")
     action = "Ran" if ran is True else "Reused" if ran is False else "Execution unknown"
-    seconds = stage.get("duration_seconds")
-    if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds < 0:
+    seconds = _stage_duration(stage)
+    if seconds is None:
         return action
     elapsed = "<0.01s" if 0 < seconds < 0.01 else _format_seconds(seconds)
     return f"{action} · {elapsed}"
@@ -118,16 +127,26 @@ def _read_stage_metric(path: Path) -> dict[str, Any] | None:
     return read_json_object(path, description="stage metrics")
 
 
-def _load_stage_metrics(
-    logs_dir: Path, payload: dict[str, Any], paths: ArtifactPaths,
-) -> list[_StageMetrics]:
+def _recorded_stages(
+    logs_dir: Path, payload: dict[str, Any],
+) -> list[tuple[int, dict[str, Any]]] | None:
+    """Keep manifest indices for diagnostics. None selects the legacy log scan."""
     stages = payload.get("stages")
     # An empty stage list is an explicit record, even after a failed pack.
     if stages == [] or logs_dir.is_symlink():
         return []
-    records = [s for s in stages if isinstance(s, dict)] if isinstance(stages, list) else []
+    if not isinstance(stages, list):
+        return None
+    records = [(i, s) for i, s in enumerate(stages) if isinstance(s, dict)]
+    return records if any("outputs" in stage for _, stage in records) else None
+
+
+def _load_stage_metrics(
+    logs_dir: Path, payload: dict[str, Any], paths: ArtifactPaths,
+) -> list[_StageMetrics]:
+    records = _recorded_stages(logs_dir, payload)
     groups: list[_StageMetrics] = []
-    if not any("outputs" in stage for stage in records):
+    if records is None:
         for path in sorted(logs_dir.glob("*.metrics.json"), key=_stage_sort_key):
             metrics = _read_stage_metric(path)
             if metrics is not None:
@@ -136,7 +155,7 @@ def _load_stage_metrics(
         return groups
 
     seen: set[Path] = set()
-    for stage in records:
+    for _, stage in records:
         files: dict[Path, dict[str, Any] | None] = {}
         outputs = stage.get("outputs")
         for output in outputs if isinstance(outputs, list) else ():
@@ -243,7 +262,7 @@ def _render_busco_section(report_root: Path, payload: dict[str, Any]) -> str:
             f"<p class='links'><a href='{escape(taxonomy_crosscheck)}'>JSON</a></p>"
             "</section>"
         )
-    for name in ("cds", "genome"):
+    for name in _BUSCO_COMPARISONS:
         comparison = comparisons.get(name)
         if not isinstance(comparison, dict):
             continue
@@ -606,6 +625,53 @@ def _render_html(report_root: Path, payload: dict[str, Any], logs_dir: Path) -> 
     ) + "\n"
 
 
+def _invalid_busco_metric_group(payload: dict[str, Any]) -> str | None:
+    busco = payload.get("busco")
+    comparisons = busco.get("comparisons") if isinstance(busco, dict) else None
+    if not isinstance(comparisons, dict):
+        return None
+    for name in _BUSCO_COMPARISONS:
+        comparison = comparisons.get(name)
+        metrics = comparison.get("metrics") if isinstance(comparison, dict) else None
+        if not isinstance(metrics, dict):
+            continue
+        for group in ("input", "processed", "delta"):
+            if not isinstance(metrics.get(group, {}), dict):
+                return f"busco.comparisons.{name}.metrics.{group}"
+    return None
+
+
+def _read_report_manifest(path: Path, *, required: bool = False) -> dict[str, Any]:
+    """Check only fields the report will dereference or format as seconds."""
+    payload = read_build_manifest(path, required=required)
+
+    def invalid(field: str, reason: str) -> MSSPackError:
+        return MSSPackError(
+            f"Invalid build manifest {path}: {field} {reason}. Restore a valid backup."
+        )
+
+    def check_duration(field: str, seconds: object) -> None:
+        # JSON integers can exceed the range of fixed-point formatting.
+        if isinstance(seconds, int):
+            try:
+                float(seconds)
+            except OverflowError as exc:
+                raise invalid(field, "is too large to display") from exc
+
+    for field in ("stage_summary", "runtime"):
+        if not isinstance(payload.get(field, {}), dict):
+            raise invalid(field, "must be a JSON object")
+    check_duration("duration_seconds", payload.get("duration_seconds"))
+    for index, stage in _recorded_stages(path.parent / "logs", payload) or ():
+        check_duration(f"stages[{index}].duration_seconds", _stage_duration(stage))
+
+    # Avoid hashing BUSCO inputs again unless a malformed group could be displayed.
+    group = _invalid_busco_metric_group(payload)
+    if group is not None and busco_results_available(path.parent, payload):
+        raise invalid(group, "must be a JSON object")
+    return payload
+
+
 def _update_report_manifest(manifest_path: Path, artifacts: ReportArtifacts) -> None:
     payload = read_build_manifest(manifest_path, required=True)
     payload["report"] = {
@@ -630,6 +696,7 @@ def run_html_report(
         raise MSSPackError(
             f"Build logs are missing under {logs_dir}. Run 'msspack pack --config {config_file}' first."
         )
+    _read_report_manifest(output_root / "build-manifest.json")
     run_pipeline_plots(config_file, force=force)
     writer.check()
     return _write_html_report(config)
@@ -640,7 +707,7 @@ def _write_html_report(config: MSSPackConfig) -> ReportArtifacts:
     output_root = config.output_dir
     logs_dir = output_root / "logs"
     manifest_path = output_root / "build-manifest.json"
-    payload = read_build_manifest(manifest_path, required=True)
+    payload = _read_report_manifest(manifest_path, required=True)
     artifacts = ReportArtifacts(
         root=ensure_dir(output_root / "report"),
         index_html=output_root / "report" / "index.html",
