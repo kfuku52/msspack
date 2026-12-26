@@ -112,7 +112,9 @@ python -m twine check dist/*
 
 The audit queries vulnerability services; build isolation can download build
 requirements. All commands must exit zero; distribution verification prints each
-verified archive. Use fresh packaging outputs so stale wheels are not checked.
+verified archive. Keep the original archive names so the checker can match the
+sdist root and wheel license directory to the package version. Use fresh
+packaging outputs so stale wheels are not checked.
 For an existing checkout with valuable build artifacts, perform packaging in a
 scratch copy of the current sources instead of deleting them. Build writes
 `build/`, `dist/`, and package metadata; these are not source changes.

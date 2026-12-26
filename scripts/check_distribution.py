@@ -3,101 +3,105 @@
 from __future__ import annotations
 
 import argparse
+import stat
 import tarfile
 import zipfile
 from pathlib import Path
 
+_LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
+_PACKAGE_FILES = (
+    "msspack/annotation_consistency.py",
+    "msspack/annotation_consistency_plots.py",
+    "msspack/annotation_taxonomy.py",
+    "msspack/database_lock.py",
+    "msspack/databases.py",
+    "msspack/functional_annotation.py",
+    "msspack/product_names.py",
+    "msspack/demo_data/README.md",
+    "msspack/demo_data/annotation.gff3",
+    "msspack/demo_data/config.functional.toml",
+    "msspack/demo_data/config.toml",
+    "msspack/demo_data/expected-summary.json",
+    "msspack/demo_data/genome.fa",
+    "msspack/demo_data/reference.faa",
+    "msspack/workflow.py",
+)
+_WHEEL_FILES = (
+    *_PACKAGE_FILES,
+    "msspack/py.typed",
+    "msspack/templates/msspack.example.toml",
+    "msspack/submission_update.py",
+    "msspack/output_state.py",
+    "msspack/transcript_models.py",
+)
+_SDIST_FILES = (
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "RELEASE.md",
+    "docs/annotation-updates.md",
+    "docs/execution-integrity.md",
+    "docs/assets/msspack-header.png",
+    "docs/assets/sample-busco-cds-comparison.svg",
+    "docs/assets/sample-pipeline-gene-flow.sankey.pdf",
+    "docs/assets/sample-pipeline-gene-flow.sankey.svg",
+    "examples/msspack.example.toml",
+    "scripts/check_distribution.py",
+    *(f"src/{name}" for name in _PACKAGE_FILES),
+    "tests/test_annotation_consistency.py",
+    "tests/test_annotation_taxonomy.py",
+    "tests/test_database_lock.py",
+    "tests/test_databases.py",
+    "tests/test_functional_annotation.py",
+    "tests/test_product_names.py",
+    "tests/test_workflow.py",
+    "tests/test_submission_update.py",
+    "tests/test_audit_regressions.py",
+    "tests/fixtures/minimal_pack/config.toml",
+    "tests/fixtures/minimal_pack/expected.ann.txt",
+    "tests/fixtures/minimal_pack/expected.fasta",
+    "tests/fixtures/minimal_pack/input.fa",
+    "tests/fixtures/minimal_pack/input.gff3",
+)
 
-def _wheel_members(path: Path) -> set[str]:
+
+# ZIP and tar lookups use the last member with a given name, even if it's a link.
+def _wheel_members(path: Path) -> dict[str, bool]:
     with zipfile.ZipFile(path) as archive:
-        return set(archive.namelist())
+        # Some ZIP writers store permissions without Unix file type bits.
+        return {
+            entry.orig_filename: (
+                not entry.is_dir()
+                and not entry.external_attr & stat.FILE_ATTRIBUTE_DIRECTORY
+                and stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG)
+            )
+            for entry in archive.infolist()
+        }
 
 
-def _sdist_members(path: Path) -> set[str]:
+def _sdist_members(path: Path) -> dict[str, bool]:
     with tarfile.open(path, "r:gz") as archive:
-        return set(archive.getnames())
+        return {entry.name: entry.isfile() for entry in archive}
 
 
 def verify_distribution(path: Path) -> None:
     if path.suffix == ".whl":
+        # The optional build tag and compatibility tags aren't part of dist-info.
+        fields = path.stem.split("-")
+        if len(fields) < 2 or fields[0] != "msspack" or not fields[1]:
+            raise ValueError(f"Invalid msspack wheel name: {path}")
+        licenses = f"msspack-{fields[1]}.dist-info/licenses"
         members = _wheel_members(path)
-        required_suffixes = (
-            "LICENSE",
-            "THIRD_PARTY_NOTICES.md",
-            "msspack/annotation_consistency.py",
-            "msspack/annotation_consistency_plots.py",
-            "msspack/annotation_taxonomy.py",
-            "msspack/database_lock.py",
-            "msspack/databases.py",
-            "msspack/functional_annotation.py",
-            "msspack/product_names.py",
-            "msspack/py.typed",
-            "msspack/demo_data/README.md",
-            "msspack/demo_data/annotation.gff3",
-            "msspack/demo_data/config.functional.toml",
-            "msspack/demo_data/config.toml",
-            "msspack/demo_data/expected-summary.json",
-            "msspack/demo_data/genome.fa",
-            "msspack/demo_data/reference.faa",
-            "msspack/templates/msspack.example.toml",
-            "msspack/workflow.py",
-            "msspack/submission_update.py",
-            "msspack/output_state.py",
-            "msspack/transcript_models.py",
-        )
+        required = [f"{licenses}/{name}" for name in _LICENSE_FILES]
+        required.extend(_WHEEL_FILES)
     elif path.name.endswith(".tar.gz"):
+        root = path.name.removesuffix(".tar.gz")
+        if not root.startswith("msspack-") or root == "msspack-":
+            raise ValueError(f"Invalid msspack sdist name: {path}")
         members = _sdist_members(path)
-        required_suffixes = (
-            "LICENSE",
-            "THIRD_PARTY_NOTICES.md",
-            "CHANGELOG.md",
-            "CONTRIBUTING.md",
-            "RELEASE.md",
-            "docs/annotation-updates.md",
-            "docs/execution-integrity.md",
-            "docs/assets/msspack-header.png",
-            "docs/assets/sample-busco-cds-comparison.svg",
-            "docs/assets/sample-pipeline-gene-flow.sankey.pdf",
-            "docs/assets/sample-pipeline-gene-flow.sankey.svg",
-            "examples/msspack.example.toml",
-            "scripts/check_distribution.py",
-            "src/msspack/annotation_consistency.py",
-            "src/msspack/annotation_consistency_plots.py",
-            "src/msspack/annotation_taxonomy.py",
-            "src/msspack/database_lock.py",
-            "src/msspack/databases.py",
-            "src/msspack/functional_annotation.py",
-            "src/msspack/product_names.py",
-            "src/msspack/workflow.py",
-            "src/msspack/demo_data/README.md",
-            "src/msspack/demo_data/annotation.gff3",
-            "src/msspack/demo_data/config.functional.toml",
-            "src/msspack/demo_data/config.toml",
-            "src/msspack/demo_data/expected-summary.json",
-            "src/msspack/demo_data/genome.fa",
-            "src/msspack/demo_data/reference.faa",
-            "tests/test_annotation_consistency.py",
-            "tests/test_annotation_taxonomy.py",
-            "tests/test_database_lock.py",
-            "tests/test_databases.py",
-            "tests/test_functional_annotation.py",
-            "tests/test_product_names.py",
-            "tests/test_workflow.py",
-            "tests/test_submission_update.py",
-            "tests/test_audit_regressions.py",
-            "tests/fixtures/minimal_pack/config.toml",
-            "tests/fixtures/minimal_pack/expected.ann.txt",
-            "tests/fixtures/minimal_pack/expected.fasta",
-            "tests/fixtures/minimal_pack/input.fa",
-            "tests/fixtures/minimal_pack/input.gff3",
-        )
+        required = [f"{root}/{name}" for name in (*_LICENSE_FILES, *_SDIST_FILES)]
     else:
         raise ValueError(f"Unsupported distribution file: {path}")
-    missing = [
-        suffix
-        for suffix in required_suffixes
-        if not any(member.endswith("/" + suffix) or member == suffix for member in members)
-    ]
+    missing = [name for name in required if not members.get(name)]
     if missing:
         raise ValueError(f"{path} is missing required files: {', '.join(missing)}")
 
