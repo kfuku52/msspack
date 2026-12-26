@@ -56,8 +56,12 @@ For an inspectable CLI run, use a temporary copy (keep its printed path for revi
 ```bash
 smoke_dir=$(mktemp -d)
 msspack demo --output "$smoke_dir/demo" &&
-msspack run --config "$smoke_dir/demo/config.toml" --no-busco --no-validate
+msspack run --config "$smoke_dir/demo/config.toml" \
+  --db-dir msspack_db --no-busco --no-validate
 ```
+
+The relative `--db-dir` path keeps the database beside `config.toml` in the
+temporary demo even when `MSSPACK_DB_DIR` is set.
 
 Success prints output paths and produces final MSS files, a completed build
 manifest, plots, and an HTML report under the temporary demo. This does not prove

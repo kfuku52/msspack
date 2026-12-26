@@ -54,11 +54,13 @@ class CliTests(unittest.TestCase):
         for command in ((), ("demo",)):
             with self.subTest(command=command):
                 help_text = self._help(*command)
-                self.assertIn("msspack demo --output msspack-demo", help_text)
                 self.assertIn(
-                    "msspack run --config msspack-demo/config.toml --no-busco --no-validate",
+                    "  msspack demo --output msspack-demo &&\n"
+                    "  msspack run --config msspack-demo/config.toml \\\n"
+                    "    --db-dir msspack_db --no-busco --no-validate\n",
                     help_text,
                 )
+                self.assertIn("MSSPACK_DB_DIR", help_text)
                 self.assertIn("skips BUSCO and official DDBJ validation", help_text)
                 self.assertIn("never submit", help_text.lower())
 

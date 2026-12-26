@@ -18,8 +18,11 @@ from .utils import (
 _OFFLINE_DEMO = """\
 Offline demo (run in a fresh directory)
   msspack demo --output msspack-demo &&
-  msspack run --config msspack-demo/config.toml --no-busco --no-validate
+  msspack run --config msspack-demo/config.toml \\
+    --db-dir msspack_db --no-busco --no-validate
 
+The relative --db-dir path keeps the database beside config.toml even when
+MSSPACK_DB_DIR is set.
 Open msspack-demo/build/MSSPackDemo/report/index.html for results.
 This example skips BUSCO and official DDBJ validation.
 Never submit the fictional demo data or results.

@@ -49,7 +49,8 @@ this example needs no external tools or downloads.
 
 ```bash
 msspack demo --output msspack-demo &&
-msspack run --config msspack-demo/config.toml --no-busco --no-validate
+msspack run --config msspack-demo/config.toml \
+  --db-dir msspack_db --no-busco --no-validate
 ```
 
 Look under `msspack-demo/build/MSSPackDemo/` for the results.
@@ -58,8 +59,12 @@ Look under `msspack-demo/build/MSSPackDemo/` for the results.
 - The MSS files are `final/MSSPACK_TEST_GENE.ann.txt` and `final/MSSPACK_TEST_GENE.fasta`.
 - In `build-manifest.json`, check that `run.status` is `completed`.
 
-The flags skip BUSCO and DDBJ validation. A `BUSCO lineages: missing` message
-and `not_run` in `final/ddbj-validation-summary.json` are expected.
+`--db-dir msspack_db` overrides `MSSPACK_DB_DIR`. The relative path keeps the
+database in `msspack-demo/msspack_db/` beside `config.toml`.
+
+`--no-busco` and `--no-validate` skip BUSCO and DDBJ validation. A
+`BUSCO lineages: missing` message and `not_run` in
+`final/ddbj-validation-summary.json` are expected.
 
 **Never submit the demo output.** The organism, sequence IDs and locus IDs are
 fictional. The BioProject, BioSample and SRA accessions are deliberately invalid.
