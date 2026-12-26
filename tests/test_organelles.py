@@ -129,10 +129,12 @@ completeness = { ctg1 = "complete" }
         html = result.report_path.read_text()
         self.assertIn("<svg", html)
         self.assertIn("Pipeline gene flow", html)
+        self.assertIn('<th scope="row">mt_ctg1</th><td class="short-label">mitochondrion</td>', html)
         self.assertIn("Validation was not run.", html)
         self.assertIn('role="region" aria-label="Official DDBJ validation" tabindex="0"><table>', html)
         self.assertIn('<th scope="col">Record counts</th>', html)
-        self.assertIn('<th scope="row">Parser</th><td>not_run</td>', html)
+        for tool in ("Parser", "transChecker"):
+            self.assertIn(f'<th scope="row" class="short-label">{tool}</th><td>not_run</td>', html)
         self.assertTrue((result.final / "organelle-mt-gene-flow.sankey.pdf").is_file())
         flows = json.loads((result.final / "organelle-gene-flows.json").read_text())
         self.assertEqual(flows[0]["total"], 1)

@@ -341,7 +341,8 @@ def _write_report(
     columns = ("entry", "organelle", "length", "topology", "completeness", "feature_counts")
     rows = "".join(
         f'<tr><th scope="row">{html.escape(row["entry"])}</th>'
-        + "".join(f"<td>{html.escape(str(row[k]))}</td>" for k in columns[1:])
+        f'<td class="short-label">{html.escape(str(row["organelle"]))}</td>'
+        + "".join(f"<td>{html.escape(str(row[k]))}</td>" for k in columns[2:])
         + "</tr>" for row in records
     )
     notes = "".join(f"<li>{html.escape(note)}</li>" for note in warnings) or "<li>No annotation warnings.</li>"
@@ -350,7 +351,7 @@ def _write_report(
         validation_html = "<p>Validation was not run.</p>"
     if validation and validation.checks:
         checks_html = "".join(
-            f'<tr><th scope="row">{html.escape(check.label)}</th><td>{check.status}</td>'
+            f'<tr><th scope="row" class="short-label">{html.escape(check.label)}</th><td>{check.status}</td>'
             f"<td>{check.error_count}</td><td>{check.warning_count}</td>"
             f"<td>{html.escape(str(check.record_counts or {}))}</td></tr>"
             for check in validation.checks

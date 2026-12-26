@@ -20,7 +20,7 @@ svg,img{max-width:100%;height:auto}
   .stage-metrics th:first-child,.stage-metrics th:nth-child(2){min-width:10rem}
   .stage-metrics thead th:nth-last-child(2){width:30%}
   .stage-metrics th,.stage-metrics td{padding:6px 8px}
-  .metric-unit{overflow-wrap:normal}
+  .metric-unit,.short-label{overflow-wrap:normal}
   .metric-files{white-space:nowrap}
   .metric-files a+a{margin-left:.5em}
   .stage-metrics summary{cursor:pointer}
