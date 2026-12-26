@@ -4,6 +4,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
+import os
 import sys
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,6 +13,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from pathlib import Path
+from stat import S_ISREG
 
 from .manifest_io import read_cached_object
 from .utils import MSSPackError, file_digest, which, write_text
@@ -90,19 +92,20 @@ def _cached_file_digest(path: str, size: int, mtime_ns: int, ctime_ns: int) -> s
     return file_digest(Path(path))
 
 
+def _file_fingerprint(path: str, info: os.stat_result) -> dict[str, object]:
+    return {
+        "kind": "file",
+        "size": info.st_size,
+        "sha256": _cached_file_digest(path, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
+    }
+
+
 def _fingerprint(path: Path) -> dict[str, object] | None:
     if not path.exists():
         return None
     resolved = path.resolve()
     if resolved.is_file():
-        stat = resolved.stat()
-        return {
-            "kind": "file",
-            "size": stat.st_size,
-            "sha256": _cached_file_digest(
-                str(resolved), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
-            ),
-        }
+        return _file_fingerprint(str(resolved), resolved.stat())
     if resolved.is_dir():
         entries: list[dict[str, object]] = []
         for child in sorted(item for item in resolved.rglob("*") if item.is_file()):
@@ -128,13 +131,33 @@ def _fingerprints(paths: list[Path]) -> dict[str, dict[str, object]] | None:
     return fingerprints
 
 
+def _source_fingerprints(package: Path) -> dict[str, dict[str, object] | None]:
+    """Scan afresh, propagating directory errors instead of losing sources to glob."""
+    sources: dict[str, dict[str, object] | None] = {}
+    # With a resolved root and no descent through links, regular paths are canonical.
+    pending = [(str(package.resolve(strict=True)), "")]
+    while pending:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                relative = os.path.join(prefix, entry.name)
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append((entry.path, relative))
+                if not os.path.normcase(entry.name).endswith(".py"):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                sources[relative] = (
+                    _file_fingerprint(entry.path, info) if S_ISREG(info.st_mode)
+                    else _fingerprint(Path(entry.path))
+                )
+    return sources
+
+
 def implementation_fingerprint() -> str:
     """Cover transitive local imports without relying on hand-maintained module lists."""
-    package = Path(__file__).parent
-    sources = {str(path.relative_to(package)): _fingerprint(path)
-               for path in sorted(package.rglob("*.py"))}
     identity = {
-        "sources": sources, "python": list(sys.version_info[:3]),
+        "sources": _source_fingerprints(Path(__file__).parent),
+        "python": list(sys.version_info[:3]),
         "dependencies": {name: importlib.metadata.version(name) for name in ("biopython", "reportlab")},
     }
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
