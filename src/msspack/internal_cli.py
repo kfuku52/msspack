@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import cast
 
 from .coordinate_policies import COORDINATE_DUPLICATE_POLICIES
@@ -22,7 +24,7 @@ from .internal_cli_handlers import (
     update_gff_to_inframe_handler,
     update_gff_with_padding_handler,
 )
-from .utils import MSSPackError
+from .utils import MSSPackError, resolve_user_path
 
 
 def _add_command(
@@ -235,6 +237,45 @@ def add_internal_parser(subparsers: argparse._SubParsersAction[argparse.Argument
     )
 
 
+def _file_key(path: Path) -> Path | tuple[int, int]:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        # With no inode yet, assume macOS ignores case and Unicode composition.
+        if sys.platform == "darwin":
+            from unicodedata import normalize
+
+            return Path(normalize("NFD", str(path)).casefold())
+        return path
+    return info.st_dev, info.st_ino
+
+
+def _check_output_paths(args: argparse.Namespace) -> None:
+    inputs = ("input", "fasta", "gff", "input_gff", "padding_log", "mss_input", "genes_input")
+    primary = ("output", "output_gff")
+    auxiliary = ("log", "output_log", "extract_log", "genes_with_stops", "updated_genes")
+    if not any(getattr(args, name, None) for name in (*auxiliary, "output_gff")):
+        return
+
+    # Primary transformations may run in place. Logs and lists must be separate
+    # from everything, and two primary outputs must never share a file.
+    seen: dict[Path | tuple[int, int], tuple[str, Path]] = {}
+    for name in (*inputs, *primary, *auxiliary):
+        value = getattr(args, name, None)
+        if not value:
+            continue
+        path = resolve_user_path(value)
+        key = _file_key(path)
+        if key in seen:
+            other, other_path = seen[key]
+            if name in auxiliary or (name in primary and other in primary):
+                raise MSSPackError(
+                    f"Choose separate files for --{other.replace('_', '-')} ({other_path}) "
+                    f"and --{name.replace('_', '-')} ({path})."
+                )
+        seen[key] = name, path
+
+
 def handle_internal(args: argparse.Namespace) -> int:
     handler = cast(
         Callable[[argparse.Namespace], int] | None,
@@ -242,4 +283,5 @@ def handle_internal(args: argparse.Namespace) -> int:
     )
     if handler is None:
         raise MSSPackError("Unsupported internal command")
+    _check_output_paths(args)
     return handler(args)

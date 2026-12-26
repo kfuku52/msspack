@@ -122,6 +122,94 @@ finally:
             parser.parse_args([*args, "--policy", "unsupported"])
         self.assertEqual(raised.exception.code, 2)
 
+    def test_internal_rejects_path_collisions_before_writing(self) -> None:
+        fasta = ["fasta-to-mss", "--input", "in.fa", "--output", "out"]
+        pad = ["pad-from-gff", "--fasta", "in.fa", "--gff", "in.gff"]
+        gap = [
+            "gapjust", "--fasta", "in.fa", "--gap-len", "2", "--input-gff", "in.gff",
+            "--output", "out",
+        ]
+        update = [
+            "update-gff-with-padding", "--gff", "in.gff", "--padding-log", "pad.log",
+            "--output", "out", "--genes-with-stops", "stops",
+        ]
+        misc = ["mss-cds-to-misc", "--mss-input", "ann", "--genes-input", "genes", "--output", "out"]
+        for args, first, second, target in (
+            (fasta, "--input", "--log", "in.fa"),
+            (fasta, "--output", "--log", "out"),
+            (fasta, "--input", "--log", "~/link"),
+            (fasta, "--output", "--log", "missing/../out"),
+            (pad, "--fasta", "--output-log", "in.fa"),
+            ([*pad, "--output-log", "out"], "--gff", "--extract-log", "in.gff"),
+            ([*pad, "--output-log", "out"], "--output-log", "--extract-log", "out"),
+            (gap, "--output", "--output-gff", "alias"),
+            ([*gap, "--output-gff", "out.gff"], "--output-gff", "--log", "out.gff"),
+            ([*gap, "--output-gff", "out.gff"], "--input-gff", "--log", "in.gff"),
+            (update, "--padding-log", "--updated-genes", "pad.log"),
+            (update, "--genes-with-stops", "--updated-genes", "stops"),
+            (update, "--output", "--updated-genes", "out"),
+            ([*update, "--updated-genes", "updated"], "--genes-with-stops", "--log", "stops"),
+            (misc, "--mss-input", "--log", "ann"),
+            (misc, "--genes-input", "--log", "hardlink"),
+        ):
+            with (
+                self.subTest(command=args[0], flags=(first, second), target=target),
+                tempfile.TemporaryDirectory() as tmp,
+                contextlib.chdir(tmp),
+                patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp),
+            ):
+                inputs = {
+                    "in.fa": ">seq1\nACGT\n", "in.gff": "##gff-version 3\n",
+                    "pad.log": "", "ann": "", "genes": "gene1\n",
+                }
+                for name, content in inputs.items():
+                    Path(name).write_text(content)
+                Path("link").symlink_to("in.fa")
+                Path("alias").symlink_to("out")
+                Path("hardlink").hardlink_to("genes")
+                before = set(Path().iterdir())
+                path = Path(args[args.index(first) + 1]).resolve()
+                message = self._assert_path_error(["internal", *args, second, target], str(path))
+                self.assertIn(first, message.split())
+                self.assertIn(second, message.split())
+                self.assertEqual(set(Path().iterdir()), before)
+                self.assertEqual({name: Path(name).read_text() for name in inputs}, inputs)
+                self.assertTrue(Path("hardlink").samefile("genes"))
+
+    def test_internal_rejects_macos_aliases_for_missing_outputs(self) -> None:
+        for output, log in (("out", "OUT"), ("caf\u00e9", "cafe\u0301")):
+            with (
+                self.subTest(output=output, log=log),
+                tempfile.TemporaryDirectory() as tmp,
+                contextlib.chdir(tmp),
+                patch.object(sys, "platform", "darwin"),
+            ):
+                Path("in.fa").write_text(">seq1\nACGT\n")
+                args = ["internal", "fasta-to-mss", "--input", "in.fa", "--output", output]
+                message = self._assert_path_error([*args, "--log", log], str(Path(output).resolve()))
+                self.assertIn("--output", message.split())
+                self.assertIn("--log", message.split())
+                self.assertEqual(list(Path().iterdir()), [Path("in.fa")])
+
+    def test_internal_gapjust_allows_in_place_fasta_and_gff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            Path("in.fa").write_text(">seq1\nAAANNNNAAA\n")
+            Path("in.gff").write_text("seq1\t.\tgene\t8\t10\t.\t+\t.\tID=g1\n")
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                status = main([
+                    "internal", "gapjust", "--gap-len", "2", "--fasta", "in.fa", "--output", "in.fa",
+                    "--input-gff", "in.gff", "--output-gff", "in.gff", "--log", "gap.log",
+                ])
+            self.assertEqual(status, 0)
+            self.assertEqual(Path("in.fa").read_text(), ">seq1\nAAANNAAA\n")
+            self.assertIn("\t6\t8\t", Path("in.gff").read_text())
+            self.assertIn("gapjust", Path("gap.log").read_text())
+            self.assertEqual(
+                stdout.getvalue().splitlines(),
+                [str(Path(p).resolve()) for p in ("in.fa", "in.gff", "gap.log")],
+            )
+
     def test_main_version_prints_package_version(self) -> None:
         stdout = io.StringIO()
 

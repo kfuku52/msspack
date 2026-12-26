@@ -37,6 +37,16 @@ Keep your own files outside `final/`. `prepare-update` requires a new output
 directory. Choose a new TSV path for `review-submission` because it can replace
 an existing file.
 
+For `msspack internal`, give each output a distinct path, including `--output-gff`.
+Keep `--log`, `--output-log`, `--extract-log`, `--genes-with-stops` and
+`--updated-genes` separate from all inputs, including `--padding-log`.
+Before writing, the command checks resolved paths and detects hard links to
+the same existing file. On macOS, it treats missing paths that differ only in
+case or Unicode composition as the same path. This precaution can reject
+distinct names such as `out` and `OUT` on case-sensitive macOS volumes.
+In-place transformations still work. For example, `gapjust` can write its
+FASTA and GFF back to their respective input paths.
+
 `init` and `demo` refuse to overwrite files, including dangling symlinks.
 With `--force` they can replace regular files and symlinks at output filenames
 without following the links. Parent directories may be symlinks. Neither
