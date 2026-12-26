@@ -44,11 +44,10 @@ and references without changing sequence IDs, free-text metadata, or embedded FA
 The sample locus-tag prefix is also used in output filenames. Configuration rejects
 POSIX/Windows path separators and colons before creating output directories.
 
-`pack` builds candidate final files in `.msspack-work/final/` under the output
-root. Enabled validation runs against these candidates. Only successful candidates
-are published to `final/`, including their validation summary. Failed runs keep
-their logs and candidate files for diagnosis, and mark the build manifest failed;
-the previously published annotation/FASTA pair remains available.
+`pack` builds candidates in `.msspack-work/final/` under the output root and
+runs enabled validation there. It publishes the annotation, FASTA and validation
+summary together to `final/` only after generation and enabled checks succeed.
+Logs, plots, reports and the build manifest can change independently of that pair.
 
 Publication requires a nonempty list of regular source files. Source symlinks
 are rejected. Basenames must be distinct on the destination filesystem, which
@@ -82,20 +81,45 @@ Nested stages in a single operation share the lock, and the OS releases it after
 a process exits. Run independent projects with different output directories;
 database sharing continues to use separate database locks.
 
-The build manifest records the latest publication attempt for each submission
-under `publications.nuclear` and `publications.organelles`. Each contains a
-status, a generation identity, and the active output path when available.
+## Recovering from a failed run
+
+1. **Identify the attempt.** Check the command's exit status and error first.
+   Open `build-manifest.json` in the project output directory. For `run`, read
+   `run.status` and `run.error`. Top-level `status` and `error` describe `pack`.
+   Compare `started_at` and `finished_at` in both places. A preflight failure
+   can leave an older `completed` pack record, and a standalone command can
+   retain an earlier `run` record. An early error may prevent any update.
+2. **Find the active files.** Check `publications.nuclear` and, if applicable,
+   `publications.organelles`. Each `status` describes the attempt. The
+   `generation` and `path` identify the active publication when available,
+   even if the attempt says `failed` or `not_run`. Compare `path` with the
+   resolved `final/` directory for that submission. A failure before publication
+   leaves the previous pair in place, if one exists. A plot or report failure
+   can leave a new pair with status `published` despite a failed `run`.
+   Check that generation's `ddbj-validation-summary.json` for tool results.
+3. **Diagnose and retry.** Inspect `logs/` and any remaining candidates in
+   `.msspack-work/final/`. Never copy candidates into `final/`. Save any
+   diagnostics you need. Fix the reported cause and rerun the same command
+   with the intended checks. Verify the new timestamps and outcomes.
+
 A combined build publishes nuclear output first. If organelle preparation
 fails, the error identifies the published nuclear output and the active
-organelle generation. A standalone organelle command updates its own outcome.
+organelle generation under `organelles/final/`, if any. A standalone
+`organelles` command updates its own publication outcome.
+
+### Damaged build manifest
 
 Commands that update `build-manifest.json` check it under the output lock before
 changing project artifacts. An existing path must point to a regular file
 containing a UTF-8 JSON object. A dangling link, a pipe, invalid JSON or a number
 that decodes to infinity or NaN (including `1e9999`) stops the command and leaves
-the manifest and published output intact. Restore a valid manifest from backup
-or move the file aside and rerun the command. A new manifest cannot recover
-previous metadata. Writers reject non-finite numbers before replacing the file.
+the manifest and published output intact. Writers reject non-finite numbers
+before replacing the file. `--force-compute` cannot bypass this check.
+
+Wait for any project writer to finish. Move the damaged manifest to an unused
+path, leaving `final/` and `.msspack-generations/` intact. Restore a valid backup
+for this project and retry. Without a valid backup, rerun `pack` or `run` with
+the intended config. The new manifest cannot recover previous metadata.
 
 ## Cache identity and database integrity
 
@@ -126,7 +150,8 @@ provenance before reuse; corrupt versions are rebuilt under the version lock.
 stage runs, it invalidates only its own record in the `.msspack-cache` directory
 beside its first declared output. A successful stage writes a fresh record. For
 example, pack can reuse unchanged preparation completed by BUSCO earlier in the
-same forced run. A failure leaves unvisited records intact.
+same forced run. Skipped stages keep their caches. A failure leaves unvisited
+records intact.
 
 The refresh applies to this run's output directory and includes parallel
 validation jobs and plots. It ends even if a job fails. Independent projects
@@ -138,9 +163,7 @@ databases and published generations. Force refuses unsafe broad roots, overlaps
 with managed database or tool directories, and links that redirect the configured
 output, active stage outputs or cache records, including links in their parents.
 The published `final/` pointer and standard macOS aliases such as `/tmp` for
-`/private/tmp` remain supported. Atomic publication applies to
-the final submission files. Analysis logs, plots and the top-level build manifest
-describe the latest attempted operation.
+`/private/tmp` remain supported.
 
 A waiter may recover a shared database lock after confirming the local owner
 exited or its host rebooted. An expired heartbeat is diagnostic. At timeout,
