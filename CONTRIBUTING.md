@@ -158,5 +158,7 @@ Additional assembly-memory, transcript, annotation, and cached-workflow workload
 are available through `python scripts/benchmark_followup.py --help`.
 Benchmark cleanup flags remove configured analysis outputs; never use them on
 valuable results. `python scripts/clean_artifacts.py --dry-run` previews repository
-cleanup, including BUSCO downloads. Neither cleanup nor benchmarking is needed
-for the normal test loop.
+cleanup, including BUSCO downloads. Each listed directory includes its contents.
+Matching symlinks are unlinked without following them. Cleanup preserves
+`.venv`, `venv`, and directories containing `pyvenv.cfg`, even under `build/`.
+Neither cleanup nor benchmarking is needed for the normal test loop.

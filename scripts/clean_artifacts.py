@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import os
 import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DIRECTORY_PATTERNS = [
+ROOT_DIRECTORIES = {
     "build",
     "dist",
     ".mypy_cache",
@@ -15,30 +17,45 @@ DIRECTORY_PATTERNS = [
     ".pytest_cache",
     ".cache-test",
     "busco_downloads",
-    "**/__pycache__",
-    "src/*.egg-info",
-]
-FILE_PATTERNS = [
-    "busco_*.log",
-]
+}
 
 
-def _unique_paths(patterns: list[str]) -> list[Path]:
-    found: set[Path] = set()
-    for pattern in patterns:
-        for path in ROOT.glob(pattern):
-            relative = path.relative_to(ROOT)
-            if relative.parts[0] == ".venv" or path.parent.resolve() != path.parent:
-                continue
-            found.add(path)
-    return sorted(found)
+def _targets() -> list[tuple[Path, bool]]:
+    """Plan removals without following links or descending into virtual environments."""
+    directories: set[Path] = set()
+    unlink: set[Path] = set()
+    for base, dirs, files in os.walk(ROOT, followlinks=False):
+        parent = Path(base)
+        if parent.name in {".venv", "venv"} or "pyvenv.cfg" in files:
+            dirs.clear()
+            # An environment can be inside a previously discovered build directory.
+            directories.discard(parent)
+            directories.difference_update(parent.parents)
+            continue
 
+        names = dirs + files
+        directory_names = {"__pycache__"}
+        if parent == ROOT:
+            directory_names.update(ROOT_DIRECTORIES)
+            for name in fnmatch.filter(names, "busco_*.log"):
+                path = parent / name
+                if path.is_symlink() or path.is_file():
+                    unlink.add(path)
+        elif parent == ROOT / "src":
+            directory_names.update(fnmatch.filter(names, "*.egg-info"))
 
-def _remove_path(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink(missing_ok=True)
+        for name in directory_names.intersection(names):
+            path = parent / name
+            if path.is_symlink():
+                unlink.add(path)
+            elif path.is_dir():
+                directories.add(path)
+
+    return [
+        (path, path in directories)
+        for path in sorted(directories | unlink)
+        if directories.isdisjoint(path.parents)
+    ]
 
 
 def main() -> int:
@@ -48,18 +65,18 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="show what would be removed")
     args = parser.parse_args()
 
-    targets = _unique_paths(DIRECTORY_PATTERNS) + _unique_paths(FILE_PATTERNS)
+    targets = _targets()
     if not targets:
         print("nothing to remove")
         return 0
 
-    for path in targets:
-        relative = path.relative_to(ROOT)
-        if args.dry_run:
-            print(relative)
-            continue
-        _remove_path(path)
-        print(relative)
+    for path, recursive in targets:
+        if not args.dry_run:
+            if recursive:
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        print(path.relative_to(ROOT))
     return 0
 
 

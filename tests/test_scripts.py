@@ -1,9 +1,12 @@
+import io
 import runpy
+import shutil
 import stat
 import tarfile
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -105,21 +108,86 @@ class DistributionTests(unittest.TestCase):
                     self.verify(self.sdist)
 
 
-class ScriptSafetyTests(unittest.TestCase):
-    def test_cleanup_unlinks_artifact_alias_without_removing_its_target(self) -> None:
-        script = Path(__file__).parents[1] / "scripts" / "clean_artifacts.py"
-        main = runpy.run_path(str(script))["main"]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            keep = root / "data"
-            keep.mkdir()
-            (keep / "keep").write_text("input")
-            (root / "build").symlink_to(keep, target_is_directory=True)
-            with patch.dict(main.__globals__, {"ROOT": root}), patch("sys.argv", [str(script)]):
-                main()
-            self.assertFalse((root / "build").is_symlink())
-            self.assertEqual((keep / "keep").read_text(), "input")
+class CleanupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = base / "repo"
+        scripts = self.root / "scripts"
+        scripts.mkdir(parents=True)
+        script = shutil.copy(SCRIPTS / "clean_artifacts.py", scripts)
+        self.main = runpy.run_path(str(script))["main"]
 
+    def _clean(self, *args: str) -> list[str]:
+        output = io.StringIO()
+        with patch("sys.argv", ["clean_artifacts.py", *args]), redirect_stdout(output):
+            self.assertEqual(self.main(), 0)
+        return output.getvalue().splitlines()
+
+    def test_cleanup_unlinks_artifact_alias_without_removing_its_target(self) -> None:
+        keep = self.root.parent / "data"
+        keep.mkdir()
+        (keep / "keep").write_text("input")
+        (keep / "other.egg-info").mkdir()
+        (keep / "__pycache__").mkdir()
+        (self.root / "src").symlink_to(keep, target_is_directory=True)
+        (self.root / "build").symlink_to(keep, target_is_directory=True)
+        (self.root / "dist").symlink_to(keep / "missing")
+        (self.root / "busco_run.log").symlink_to(keep / "keep")
+        aliases = ["build", "dist", "busco_run.log"]
+        self.assertCountEqual(self._clean("--dry-run"), aliases)
+        self.assertCountEqual(self._clean(), aliases)
+        for name in aliases:
+            self.assertFalse((self.root / name).is_symlink())
+        self.assertTrue((self.root / "src").is_symlink())
+        self.assertEqual((keep / "keep").read_text(), "input")
+        self.assertTrue((keep / "other.egg-info").is_dir())
+        self.assertTrue((keep / "__pycache__").is_dir())
+
+    def test_wrong_artifact_types_survive_cleanup(self) -> None:
+        for name in ("build", "src/data.egg-info", "src/__pycache__", "busco_run.log/keep"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("input")
+            with self.subTest(name=name):
+                preview = self._clean("--dry-run")
+                removed = self._clean()
+                self.assertTrue(path.is_file())
+                self.assertEqual(preview, ["nothing to remove"])
+                self.assertEqual(removed, preview)
+
+    def test_virtual_environments_survive_recursive_cleanup(self) -> None:
+        for name in (".venv", "tools/.venv", "venv", "tools/custom", "build/env", "dist"):
+            env = self.root / name
+            cache = env / "lib/__pycache__"
+            cache.mkdir(parents=True)
+            if env.name not in {".venv", "venv"}:
+                (env / "pyvenv.cfg").touch()
+            with self.subTest(name=name):
+                preview = self._clean("--dry-run")
+                removed = self._clean()
+                self.assertTrue(cache.is_dir())
+                self.assertEqual(preview, ["nothing to remove"])
+                self.assertEqual(removed, preview)
+
+    def test_preview_and_cleanup_report_only_outermost_artifacts(self) -> None:
+        directories = ["build", "busco_downloads", "src/pkg.egg-info", "src/pkg/__pycache__"]
+        for name in directories:
+            (self.root / name / "nested/__pycache__").mkdir(parents=True)
+        log = self.root / "busco_run.log"
+        log.touch()
+        preview = self._clean("--dry-run")
+        self.assertTrue(log.is_file())
+        for name in directories:
+            self.assertTrue((self.root / name / "nested/__pycache__").is_dir())
+        self.assertEqual(self._clean(), preview)
+        self.assertCountEqual(preview, [*directories, log.name])
+        self.assertFalse(log.exists())
+        for name in directories:
+            self.assertFalse((self.root / name).exists())
+        self.assertEqual(self._clean(), ["nothing to remove"])
+
+
+class BenchmarkTests(unittest.TestCase):
     def test_benchmark_refuses_to_remove_config_directory(self) -> None:
         namespace = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "benchmark_pack.py"))
         remove_output_dir = namespace["remove_output_dir"]
