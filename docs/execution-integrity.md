@@ -200,10 +200,20 @@ output, active stage outputs or cache records, including links in their parents.
 The published `final/` pointer and standard macOS aliases such as `/tmp` for
 `/private/tmp` remain supported.
 
+Each shared database writer records the lock file's identity from the descriptor
+it created and checks the path again before entering the protected work. If
+metadata writing or heartbeat startup fails, the writer removes the lock only
+if the path still names that file. Normal release uses the same check. Heartbeats
+stop on a missing or replaced path and update the open file where supported.
+The identity check and unlink are separate operations. Do not move or replace
+locks while writers are active.
+
 A waiter may recover a shared database lock after confirming the local owner
 exited or its host rebooted. An expired heartbeat is diagnostic. At timeout,
 check the reported owner and last update. For an unreachable host, establish
-that the job has ended before manually removing its lock.
+that the job has ended before manually removing its lock. A crash or cleanup
+failure can leave incomplete metadata. If the owner cannot be identified,
+verify that no writer is active before removing the lock manually.
 
 ### Database root snapshots
 
