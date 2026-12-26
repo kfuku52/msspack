@@ -22,6 +22,7 @@ from .utils import MSSPackError, ensure_dir, expand_user_path, try_file_lock
 
 P = ParamSpec("P")
 T = TypeVar("T")
+OUTPUT_LOCK_NAME = ".msspack-output.lock"
 _guard = threading.Lock()
 _locks: set[Path] = set()
 _local = threading.local()
@@ -45,7 +46,7 @@ def output_directory_lock(root: Path) -> Iterator[None]:
         _locks.add(root)
     try:
         ensure_dir(root)
-        with try_file_lock(root / ".msspack-output.lock") as acquired:
+        with try_file_lock(root / OUTPUT_LOCK_NAME) as acquired:
             if not acquired:
                 raise MSSPackError(f"Another operation is writing output directory: {root}")
             held.add(root)

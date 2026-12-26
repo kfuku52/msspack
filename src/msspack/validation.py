@@ -24,6 +24,7 @@ from .execution import (
     run_named_jobs,
 )
 from .manifest_io import read_json_object
+from .output_state import OUTPUT_LOCK_NAME, output_directory_lock
 from .step_logging import count_fasta_records
 from .utils import (
     CommandExecutionError,
@@ -792,6 +793,7 @@ def _check_standalone_outputs(artifacts: ValidationArtifacts, config_path: Path 
         elif any(path.samefile(source) for source in inputs):
             raise MSSPackError(f"Refusing to overwrite a validation input: {path}")
 
+    check(artifacts.ann_path.parent / OUTPUT_LOCK_NAME)
     # Check parents before resolving job outputs for their cache identities.
     check(artifacts.logs_dir, directory=True)
     check(artifacts.output_dir, directory=True)
@@ -815,10 +817,13 @@ def validate_existing(
         fasta_path=_validation_input(fasta_path),
     )
     config_path = _validation_input(config_file) if config_file is not None else None
-    # Even a failed tool lookup writes a summary once run_validation starts.
+    # Reject unsafe destinations and invalid configs before creating the lock file.
     _check_standalone_outputs(artifacts, config_path)
     config = load_config(config_path) if config_path else None
-    return run_validation(
-        options=ValidationOptions.for_explicit_validate(config),
-        artifacts=artifacts,
-    )
+    with output_directory_lock(artifacts.ann_path.parent):
+        # Another writer may have changed the tree since preflight.
+        _check_standalone_outputs(artifacts, config_path)
+        return run_validation(
+            options=ValidationOptions.for_explicit_validate(config),
+            artifacts=artifacts,
+        )

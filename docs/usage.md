@@ -157,11 +157,18 @@ settings; without it, platform cache and `java` with a `16G` heap are used.
 Standalone validation writes `logs/` and `validation/` beside the resolved
 annotation file regardless of `project.output_dir`. It does not upload a submission.
 
+Even different pairs share those outputs. Standalone `validate` holds
+`.msspack-output.lock` in the resolved annotation directory through the summary
+write. If another msspack writer holds the lock, validation stops before tool
+lookup and leaves the outputs unchanged. Wait for the writer to finish and
+retry the same command. Leave the lock file in place after release. To validate
+pairs concurrently, put their annotations in separate directories.
+
 The annotation, FASTA and optional config must be regular files or symlinks to
-regular files. Before creating directories or looking up tools, `validate`
+regular files. Before creating the lock file or directories, `validate`
 rejects redirected output directories, linked or special output files, and
-outputs that would overwrite an input. This check covers logs, tool results,
-translated FASTA files, the summary and both cache records under
+outputs that would overwrite an input. This check covers the lock file, logs,
+tool results, translated FASTA files, the summary and both cache records under
 `logs/.msspack-cache/`. Existing regular outputs can be reused.
 
 `doctor --config` requires a BUSCO executable and usable database directory

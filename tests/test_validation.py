@@ -2,11 +2,13 @@ import json
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from msspack.config import ToolsConfig
+from msspack.output_state import output_directory_lock
 from msspack.utils import CommandExecutionError, MSSPackError
 from msspack.validation import (
     ValidationArtifacts,
@@ -556,19 +558,68 @@ class ValidationTests(unittest.TestCase):
                 self._assert_unsafe_destination(ann, fasta, target)
                 self.assertEqual(fasta.read_bytes(), b">demo\nATG\n")
 
-    def test_validate_existing_still_records_safe_lookup_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_validate_existing_respects_and_releases_resolved_parent_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as worker:
+            base = Path(tmp).resolve()
+            submission = base / "submission"
+            submission.mkdir()
+            ann, fasta = base / "sample.ann", base / "sample.fasta"
+            original = submission / "original.ann"
+            original.touch()
+            ann.symlink_to(original)
+            fasta.touch()
+
+            def validate() -> None:
+                worker.submit(
+                    validate_existing, config_file=None, ann_path=ann, fasta_path=fasta,
+                ).result(timeout=5)
+
+            with patch(
+                "msspack.validation.require_installed", side_effect=MSSPackError("missing tools")
+            ) as lookup:
+                with (
+                    output_directory_lock(submission),
+                    self.assertRaisesRegex(MSSPackError, "Another operation"),
+                ):
+                    validate()
+                lookup.assert_not_called()
+                self.assertFalse((submission / "logs").exists())
+                self.assertFalse((submission / "validation").exists())
+                with self.assertRaisesRegex(MSSPackError, "missing tools"):
+                    validate()
+            with output_directory_lock(submission):
+                summary = load_validation_summary(
+                    submission / "validation/ddbj-validation-summary.json"
+                )
+                assert summary is not None
+                self.assertEqual(summary.status, "failed")
+
+    def test_validate_existing_rejects_unsafe_lock_before_open(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("msspack.output_state.try_file_lock") as acquire,
+        ):
             base = Path(tmp).resolve()
             ann, fasta = base / "sample.ann", base / "sample.fasta"
             ann.touch()
             fasta.touch()
-            with patch(
-                "msspack.validation.require_installed", side_effect=MSSPackError("missing tools")
-            ), self.assertRaisesRegex(MSSPackError, "missing tools"):
-                validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
-            summary = load_validation_summary(base / "validation/ddbj-validation-summary.json")
-            assert summary is not None
-            self.assertEqual(summary.status, "failed")
+            lock = base / ".msspack-output.lock"
+            fixture = Path(__file__).parent / "fixtures/minimal_pack/config.toml"
+            lock.write_bytes(fixture.read_bytes())
+            self._assert_unsafe_destination(lock, fasta, lock)
+            self._assert_unsafe_destination(ann, lock, lock)
+            self._assert_unsafe_destination(ann, fasta, lock, config=lock)
+
+            other = base / "other"
+            lock.rename(other)
+            lock.hardlink_to(other)
+            self._assert_unsafe_destination(ann, fasta, lock)
+            lock.unlink()
+            lock.symlink_to(other)
+            self._assert_unsafe_destination(ann, fasta, lock)
+            other.unlink()
+            self._assert_unsafe_destination(ann, fasta, lock)
+            acquire.assert_not_called()
 
     def test_validate_existing_protects_config_and_linked_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -623,6 +674,12 @@ class ValidationTests(unittest.TestCase):
             os.mkfifo(target)
             self._assert_unsafe_destination(ann, fasta, target)
             self.assertTrue(target.is_fifo())
+            target.unlink()
+            lock = base / ".msspack-output.lock"
+            os.mkfifo(lock)
+            with patch("msspack.output_state.try_file_lock") as acquire:
+                self._assert_unsafe_destination(ann, fasta, lock)
+                acquire.assert_not_called()
 
     def test_validate_existing_reuses_regular_outputs_and_protects_cache_records(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
