@@ -17,8 +17,10 @@ for unavailable fields, not CSV-style empty cells or `NA`; CDS phase should be
 `0`, `1`, or `2` and coding strand `+` or `-`. `ID` and `Parent` attributes express
 the feature hierarchy; a gene row is not required for a coding transcript.
 Parent lists and percent-escaped IDs follow the rules in
-[input integrity](execution-integrity.md). `doctor` checks columns, coordinates,
-FASTA IDs, and sequence-ID correspondence, but is not a full biological validator.
+[input integrity](execution-integrity.md). `doctor --config` checks columns,
+coordinates, FASTA IDs, and sequence-ID correspondence. It names the input file
+when it encounters a format or gzip error. It stops reading GFF3 at `##FASTA`
+and does not perform full biological validation.
 
 The main pipeline selects one mRNA/transcript per parent gene; the ranking is
 [described in the README](../README.md#gff3-feature-handling). It also trims trailing
@@ -45,6 +47,11 @@ If `project.output_dir` is omitted, outputs go to `build/<project.name>/` beside
 the config. Set `project.output_dir` explicitly to write elsewhere.
 CLI file paths such as `--config`, `--ann`, and `--output-dir` are relative to
 the working directory.
+
+`doctor --config` checks that the project output path or its nearest existing
+ancestor is a writable, searchable directory. The output directory cannot be
+the filesystem root or your home directory. The check creates no directories
+or test files, so success cannot guarantee later writes.
 
 Database-root precedence, highest first:
 

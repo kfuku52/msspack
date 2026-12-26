@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import io
 import json
 import tempfile
@@ -262,6 +263,27 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(main(["busco", "--config", str(config_path), "--cds"]), 1)
                 prepare.assert_called_once()
                 self.assertTrue(prepare.call_args.kwargs["busco"].run_cds)
+
+    def test_doctor_and_run_report_truncated_gff_in_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = root / "config.toml"
+            damaged = root / "annotation.gff3.gz"
+            damaged.write_bytes(gzip.compress((root / "annotation.gff3").read_bytes())[:-1])
+            config.write_text(
+                config.read_text().replace('gff = "annotation.gff3"', f'gff = "{damaged.name}"')
+                + "\n[busco]\nrun_cds = false\nrun_genome = false\n"
+            )
+            for command in ("doctor", "run"):
+                with self.subTest(command=command):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                        self.assertEqual(main([command, "--config", str(config)]), 1)
+                    self.assertIn(f"[MISSING] input format: {damaged}", output.getvalue())
+                    self.assertNotIn("Traceback", output.getvalue())
+            manifest = json.loads((root / "build/MSSPackDemo/build-manifest.json").read_text())
+            self.assertEqual(manifest["run"]["status"], "failed")
+            self.assertIn("Preflight checks failed", manifest["run"]["error"])
 
     def test_doctor_and_run_require_busco_but_no_busco_overrides_preflight(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

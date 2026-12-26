@@ -1,4 +1,5 @@
 import gzip
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,75 @@ from msspack.doctor import doctor_succeeded, run_doctor
 
 
 class DoctorTests(unittest.TestCase):
+    def test_run_doctor_rejects_unusable_project_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = load_config(root / "config.toml")
+            config.busco.run_cds = config.busco.run_genome = False
+            for target, reason in (
+                ("genome.fa", "not a directory"),
+                ("genome.fa/subdir/out", "parent is not a directory"),
+                (root.anchor, "unsafe broad directory target"),
+                (str(Path.home()), "unsafe broad directory target"),
+            ):
+                with self.subTest(target=target):
+                    config.project.output_dir = target
+                    checks = run_doctor(config)
+                    self.assertFalse(doctor_succeeded(checks))
+                    output = next(c for c in checks if c.name == "project output directory")
+                    self.assertTrue(output.required)
+                    self.assertFalse(output.ok)
+                    self.assertIn(str(config.output_dir.resolve()), output.detail)
+                    self.assertIn(reason, output.detail)
+
+    def test_project_output_requires_write_and_search_access(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = load_config(root / "config.toml")
+            blocked = root / "blocked"
+            blocked.mkdir()
+            access = os.access
+
+            def deny_output(path: Path, mode: int) -> bool:
+                return path != blocked and access(path, mode)
+
+            for target in (blocked, blocked / "nested" / "out"):
+                with self.subTest(target=target), patch(
+                    "msspack.doctor.os.access", side_effect=deny_output
+                ) as probe:
+                    config.project.output_dir = str(target)
+                    checks = run_doctor(config)
+                    probe.assert_any_call(blocked, os.W_OK | os.X_OK)
+                    output = next(c for c in checks if c.name == "project output directory")
+                    self.assertFalse(output.ok)
+                    self.assertIn(str(target), output.detail)
+                    self.assertIn("not writable/searchable", output.detail)
+            self.assertEqual(list(blocked.iterdir()), [])
+
+    def test_run_doctor_reports_damaged_gzip_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = load_config(root / "config.toml")
+            config.busco.run_cds = config.busco.run_genome = False
+            for field in ("fasta", "gff"):
+                source = root / getattr(config.inputs, field)
+                path = root / (source.name + ".gz")
+                valid = gzip.compress(source.read_bytes())
+                for damage, data in (
+                    ("truncated trailer", valid[:-1]),
+                    ("reserved DEFLATE block type", valid[:10] + b"\x07" + valid[11:]),
+                ):
+                    with self.subTest(field=field, damage=damage), patch.object(
+                        config.inputs, field, path.name
+                    ):
+                        path.write_bytes(data)
+                        checks = run_doctor(config)
+                        self.assertFalse(doctor_succeeded(checks))
+                        error = next(c for c in checks if c.name == "input format")
+                        self.assertFalse(error.ok)
+                        self.assertTrue(error.required)
+                        self.assertIn(str(path), error.detail)
+
     def test_run_doctor_accepts_gzipped_fasta_and_gff(self) -> None:
         fixture = Path(__file__).parent / "fixtures" / "minimal_pack"
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -129,7 +199,7 @@ class DoctorTests(unittest.TestCase):
             base = Path(tmp_dir)
             (base / "empty.fa").write_text(">empty\n", encoding="utf-8")
             (base / "bad.gff3").write_text(
-                "empty\tsrc\tgene\tbad\t3\t.\t+\t.\tID=g1\n",
+                "##gff-version 3\nempty\tsrc\tgene\tbad\t3\t.\t+\t.\tID=g1\n",
                 encoding="utf-8",
             )
             config_path = base / "config.toml"
@@ -149,6 +219,8 @@ class DoctorTests(unittest.TestCase):
             by_name = {check.name: check for check in checks}
             self.assertFalse(by_name["non-empty FASTA records"].ok)
             self.assertFalse(by_name["input format"].ok)
+            self.assertIn(str(config.gff_path), by_name["input format"].detail)
+            self.assertIn("line 2", by_name["input format"].detail)
 
     def test_run_doctor_rejects_database_root_that_is_a_file(self) -> None:
         fixture = Path(__file__).parent / "fixtures" / "minimal_pack"

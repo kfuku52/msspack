@@ -4,6 +4,7 @@ import gzip
 import importlib.util
 import os
 import platform
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,9 +44,9 @@ def _directory_target_check(path: Path) -> tuple[bool, str]:
     while not existing_parent.exists() and existing_parent != existing_parent.parent:
         existing_parent = existing_parent.parent
     if not existing_parent.is_dir():
-        return False, f"parent is not a directory: {existing_parent}"
+        return False, f"{resolved}: parent is not a directory: {existing_parent}"
     if not os.access(existing_parent, os.W_OK | os.X_OK):
-        return False, f"parent is not writable/searchable: {existing_parent}"
+        return False, f"{resolved}: parent is not writable/searchable: {existing_parent}"
     return True, f"{resolved} (will be created below writable {existing_parent})"
 
 
@@ -57,6 +58,7 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
     checks.append(Check("input GFF", gff_path.is_file(), str(gff_path)))
     if not (fasta_path.is_file() and gff_path.is_file()):
         return checks
+    source_path = fasta_path
     try:
         fasta_ids: set[str] = set()
         duplicates: set[str] = set()
@@ -90,6 +92,7 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
                 else ", ".join(sorted(empty_records)[:10]),
             )
         )
+        source_path = gff_path
         gff_seqids: set[str] = set()
         if gff_path.suffix == ".gz":
             gff_handle = gzip.open(gff_path, "rt", encoding="utf-8")
@@ -105,8 +108,11 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
                 fields = line.split("\t")
                 if len(fields) != 9:
                     raise ValueError(f"line {line_number} has {len(fields)} columns")
-                fields[8], _, _ = repair_attributes(fields[8])
-                gff_record = GFFRecord.from_line("\t".join(fields))
+                try:
+                    fields[8], _, _ = repair_attributes(fields[8])
+                    gff_record = GFFRecord.from_line("\t".join(fields))
+                except ValueError as exc:
+                    raise ValueError(f"line {line_number}: {exc}") from exc
                 if gff_record.start < 1 or gff_record.end < gff_record.start:
                     raise ValueError(
                         f"line {line_number} has invalid coordinates "
@@ -123,8 +129,8 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
                 else "missing from FASTA: " + ", ".join(missing[:10]),
             )
         )
-    except (OSError, ValueError, MSSPackError) as exc:
-        checks.append(Check("input format", False, str(exc)))
+    except (OSError, EOFError, zlib.error, ValueError, MSSPackError) as exc:
+        checks.append(Check("input format", False, f"{source_path}: {exc}"))
     return checks
 
 
@@ -262,6 +268,8 @@ def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
     )
 
     if config is not None:
+        output_ok, output_detail = _directory_target_check(config.output_dir)
+        checks.append(Check("project output directory", output_ok, output_detail))
         try:
             config.database_dir.relative_to(config.base_dir)
         except ValueError:

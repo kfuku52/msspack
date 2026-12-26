@@ -14,6 +14,7 @@ from msspack.busco import BuscoArtifacts
 from msspack.cli import _build_parser, main
 from msspack.coordinate_duplicates import COORDINATE_DUPLICATE_POLICIES
 from msspack.databases import DatabaseStatus
+from msspack.demo import write_demo_dataset
 from msspack.doctor import Check
 from msspack.workflow import RunArtifacts
 
@@ -181,6 +182,29 @@ finally:
 
         self.assertEqual(exit_code, 1)
         self.assertIn("[MISSING]", stdout.getvalue())
+
+    def test_doctor_checks_default_output_without_creating_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = root / "config.toml"
+            config.write_text(
+                config.read_text().replace('output_dir = "build/MSSPackDemo"', "")
+                + "\n[busco]\nrun_cds = false\nrun_genome = false\n"
+            )
+            args = ["doctor", "--config", str(config)]
+            build = root / "build"
+            output = build / "MSSPackDemo"
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main(args), 0)
+            self.assertIn(f"[OK] project output directory: {output}", stdout.getvalue())
+            self.assertFalse(build.exists())
+
+            build.write_text("blocked")
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main(args), 1)
+            self.assertIn("[MISSING] project output directory:", stdout.getvalue())
+            self.assertIn(f"parent is not a directory: {build}", stdout.getvalue())
+            self.assertEqual(build.read_text(), "blocked")
 
     def test_main_pack_dispatches_to_pipeline(self) -> None:
         outputs = SimpleNamespace(
