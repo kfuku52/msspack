@@ -72,6 +72,35 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertNotIn("private comment", repr(writer))
             self.assertNotIn(writer.config.sample.scientific_name, repr(writer))
 
+    def test_pack_checks_resolved_output_before_locking(self) -> None:
+        home = self.base / "home"
+        home.mkdir()
+        alias = self.base / "alias"
+        alias.symlink_to(home, target_is_directory=True)
+        targets = [self.base.anchor, str(alias), "alias"]
+        case_alias = self.base / "HOME"
+        if case_alias.exists() and case_alias.samefile(home):
+            targets.append(case_alias.name)
+        original = self.config.read_text()
+        with patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home)):
+            for target in targets:
+                with (
+                    self.subTest(target=target),
+                    patch.object(
+                        output_state, "output_directory_lock",
+                        side_effect=AssertionError("attempted output lock"),
+                    ),
+                ):
+                    self.config.write_text(original.replace('"build/Fixture"', json.dumps(target)))
+                    with self.assertRaisesRegex(ConfigError, "project.output_dir"):
+                        run_pipeline(self.config, validate=False)
+            self.assertEqual(list(home.iterdir()), [])
+
+            self.config.write_text(original.replace("build/Fixture", "~/project"))
+            outputs = run_pipeline(self.config, validate=False)
+            self.assertEqual(outputs.root.resolve(), (home / "project").resolve())
+            self.assertTrue(outputs.ann_path.is_file())
+
     def test_config_switch_under_output_lock_never_enters_new_root(self) -> None:
         original = self.config.read_bytes()
         replacement = self.base / "replacement.toml"

@@ -18,6 +18,7 @@ from .utils import (
     MSSPackError,
     default_cache_dir,
     expand_path,
+    is_broad_directory,
     resolve_user_path,
     which,
 )
@@ -37,8 +38,7 @@ def _importable(module_name: str) -> bool:
 
 def _directory_target_check(path: Path) -> tuple[bool, str]:
     resolved = resolve_user_path(path)
-    filesystem_root = Path(resolved.anchor)
-    if resolved in {filesystem_root, Path.home().resolve()}:
+    if is_broad_directory(resolved):
         return False, f"unsafe broad directory target: {resolved}"
     if resolved.exists():
         if not resolved.is_dir():

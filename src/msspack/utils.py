@@ -91,6 +91,19 @@ def resolve_user_path(value: str | Path) -> Path:
     return resolve_path(expand_user_path(value))
 
 
+def is_broad_directory(resolved: Path) -> bool:
+    """Check a resolved directory against the filesystem root and the user's home."""
+    home = Path.home().resolve()
+    if resolved == Path(resolved.anchor) or resolved == home:
+        return True
+    # resolve() can preserve alternate spellings on case-insensitive filesystems.
+    try:
+        return resolved.samefile(home)
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        # Leave missing or inaccessible targets to the caller's usual access checks.
+        return False
+
+
 def default_cache_dir() -> Path:
     if platform.system() == "Darwin":
         return Path.home() / "Library" / "Caches" / "msspack"

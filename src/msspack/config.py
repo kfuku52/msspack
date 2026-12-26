@@ -28,7 +28,14 @@ from .config_models import (
     ToolsConfig,
 )
 from .config_validation import validate_config
-from .utils import MSSPackError, expand_path, expand_user_path, resolve_path, resolve_user_path
+from .utils import (
+    MSSPackError,
+    expand_path,
+    expand_user_path,
+    is_broad_directory,
+    resolve_path,
+    resolve_user_path,
+)
 
 __all__ = [
     "ConfigError",
@@ -129,7 +136,13 @@ def writing_config(path: str | Path) -> Iterator[WriterConfig]:
         return
     resolved = resolve_path(source)
     config, raw = _load_config(resolved)
-    writer = WriterConfig(source, resolved, config, resolve_path(config.output_dir), raw)
+    root = resolve_path(config.output_dir)
+    if is_broad_directory(root):
+        raise ConfigError(
+            f"Invalid project.output_dir in {resolved}: unsafe broad directory target: {root}. "
+            "Choose a dedicated subdirectory."
+        )
+    writer = WriterConfig(source, resolved, config, root, raw)
     _local.writer = writer
     try:
         yield writer

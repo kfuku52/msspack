@@ -294,6 +294,42 @@ finally:
                     self.assertFalse((root / "build").exists())
                     self.assertFalse((root / bad).exists())
 
+    def test_project_writers_refuse_home_before_writing(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = base / "home"
+        home.mkdir()
+        config = write_demo_dataset(base / "demo") / "config.toml"
+        config.write_text(config.read_text().replace("build/MSSPackDemo", "~"))
+        args = ["--config", str(config)]
+        with (
+            patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home), MSSPACK_DB_DIR=""),
+            patch(
+                "msspack.busco._prepare_busco_lineage_database",
+                side_effect=AssertionError("BUSCO preparation started"),
+            ),
+        ):
+            for command in (
+                ["pack", "--no-validate"],
+                ["run", "--no-busco", "--no-validate"],
+                ["organelles", "--no-validate"],
+                ["busco", "--clean-cache"],
+                ["plot", "--force"],
+                ["report", "--force"],
+            ):
+                with self.subTest(command=command):
+                    message = self._assert_path_error([*command, *args], str(home.resolve()))
+                    self.assertIn("project.output_dir", message)
+                    self.assertEqual(list(home.iterdir()), [])
+
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main(["doctor", *args]), 1)
+                self.assertIn(
+                    "[MISSING] project output directory: unsafe broad directory target",
+                    stdout.getvalue(),
+                )
+                self.assertEqual(main(["db", "status", *args]), 0)
+            self.assertEqual(list(home.iterdir()), [])
+
     def test_symlink_loops_are_path_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = write_demo_dataset(Path(tmp) / "demo")

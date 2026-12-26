@@ -74,10 +74,13 @@ the config. Set `project.output_dir` explicitly to write elsewhere.
 CLI file paths such as `--config`, `--ann`, and `--output-dir` are relative to
 the working directory.
 
-`doctor --config` checks that the project output path or its nearest existing
-ancestor is a writable, searchable directory. The output directory cannot be
-the filesystem root or your home directory. The check creates no directories
-or test files, so success cannot guarantee later writes.
+Project writers refuse an output directory that resolves to the filesystem
+root or your home directory, including through a symlink. They stop before
+creating a lock or writing any files. A subdirectory such as `~/build/demo` is valid.
+
+`doctor --config` reports unsafe targets and checks that the project output
+path or its nearest existing ancestor is a writable, searchable directory.
+The check creates no directories or test files, so success cannot guarantee later writes.
 
 Database-root precedence, highest first:
 
