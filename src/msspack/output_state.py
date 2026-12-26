@@ -1,9 +1,11 @@
 """Exclusive project writers and publication of complete submission generations."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import threading
 import uuid
@@ -22,6 +24,8 @@ T = TypeVar("T")
 _guard = threading.Lock()
 _locks: set[Path] = set()
 _local = threading.local()
+_Signatures = dict[str, dict[str, object]]
+_STAMP_NAME = ".msspack-generation.json"
 
 
 @contextmanager
@@ -85,12 +89,87 @@ def publication_state(root: Path, status: str) -> dict[str, str | None]:
         return {"status": status, "generation": None, "path": None}
     target = final.resolve()
     generation = target.name if target.parent == root.resolve() / ".msspack-generations" else None
-    stamp = final / ".msspack-generation.json"
+    stamp = final / _STAMP_NAME
     if generation is None and stamp.is_file():
         # A directory publication (Windows) is identified by its content stamp.
         data = _fingerprint(stamp)
         generation = str(data["sha256"]) if data else None
     return {"status": status, "generation": generation, "path": str(target)}
+
+
+def _source_signatures(files: list[Path]) -> _Signatures:
+    if not files:
+        raise MSSPackError("Cannot publish an empty submission")
+    sources = {}
+    for path in files:
+        if path.name == _STAMP_NAME or path.name in sources:
+            raise MSSPackError(f"Duplicate or reserved submission filename: {path.name}")
+        signature = _fingerprint(path) if not path.is_symlink() and path.is_file() else None
+        if signature is None or signature["kind"] != "file":
+            raise MSSPackError(f"Expected a regular submission source file: {path}")
+        sources[path.name] = signature
+    return sources
+
+
+def _independent_file(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _published_signatures(directory: Path, sources: _Signatures) -> _Signatures | None:
+    """Check the whole directory, including entries absent from the stamp."""
+    if {path.name for path in directory.iterdir()} != sources.keys() | {_STAMP_NAME}:
+        return None
+    published = {}
+    for name, source in sources.items():
+        path = directory / name
+        signature = _fingerprint(path) if _independent_file(path) else None
+        if signature is None or (path.suffix != ".json" and signature != source):
+            return None
+        published[name] = signature
+    return published
+
+
+def _write_generation(
+    files: list[Path], sources: _Signatures, generation: Path, destination: Path,
+) -> None:
+    # Reserve the stamp and let the destination filesystem decide which names alias.
+    stamp = generation / _STAMP_NAME
+    stamp.touch(exist_ok=False)
+    for source in files:
+        target = generation / source.name
+        if os.path.lexists(target):
+            raise MSSPackError(f"Duplicate or reserved submission filename: {source.name}")
+        shutil.copy2(source, target)
+
+    # Once copying finishes, verify the original JSON bytes before relocating paths.
+    for source in files:
+        if source.suffix != ".json":
+            continue
+        target = generation / source.name
+        if not _independent_file(target):
+            raise MSSPackError(f"Invalid submission copy: {target}")
+        raw = target.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != sources[source.name]["sha256"]:
+            raise MSSPackError(f"Submission copy differs from source: {source}")
+        payload = json.loads(raw.decode("utf-8"))
+        relocated = _relocate_json_paths(payload, source.parent, destination)
+        target.write_text(json.dumps(relocated, indent=2) + "\n", encoding="utf-8")
+
+    published_signatures = _published_signatures(generation, sources)
+    if published_signatures is None or not _independent_file(stamp):
+        raise MSSPackError(f"Incomplete or damaged submission copy: {generation}")
+    # The fingerprint cache reuses digests for unchanged files.
+    if _source_signatures(files) != sources:
+        raise MSSPackError("Submission sources changed during publication")
+    stamp.write_text(json.dumps({
+        "schema_version": 1,
+        "sources": sources,
+        "published": published_signatures,
+    }, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def publish_submission(root: Path, files: list[Path]) -> Path:
@@ -105,39 +184,23 @@ def publish_submission(root: Path, files: list[Path]) -> Path:
             backup.rename(final)
         else:
             backup.rename(generations / ("previous-" + uuid.uuid4().hex))
-    source_signatures = {path.name: _fingerprint(path) for path in files}
-    stamp_name = ".msspack-generation.json"
-    stamp = final / stamp_name
-    if stamp.is_file():
+    source_signatures = _source_signatures(files)
+    stamp = final / _STAMP_NAME
+    if _independent_file(stamp):
         try:
             previous = json.loads(stamp.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             previous = {}
         if (isinstance(previous, dict) and previous.get("schema_version") == 1
                 and previous.get("sources") == source_signatures):
-            published_signatures = {path.name: _fingerprint(final / path.name) for path in files}
-            if previous.get("published") == published_signatures:
+            published_signatures = _published_signatures(final, source_signatures)
+            if published_signatures is not None and previous.get("published") == published_signatures:
                 return final
     generation = generations / uuid.uuid4().hex
     generation.mkdir()
     try:
-        for source in files:
-            target = generation / source.name
-            shutil.copy2(source, target)
-            if target.suffix == ".json":
-                # Validation results should link to the immutable generation they describe.
-                payload = json.loads(target.read_text(encoding="utf-8"))
-                relocated = _relocate_json_paths(
-                    payload, source.parent, final if sys.platform == "win32" else generation,
-                )
-                target.write_text(
-                    json.dumps(relocated, indent=2) + "\n", encoding="utf-8",
-                )
-        (generation / stamp_name).write_text(json.dumps({
-            "schema_version": 1,
-            "sources": source_signatures,
-            "published": {path.name: _fingerprint(generation / path.name) for path in files},
-        }, sort_keys=True) + "\n", encoding="utf-8")
+        destination = final if sys.platform == "win32" else generation
+        _write_generation(files, source_signatures, generation, destination)
         if sys.platform == "win32":
             # Directory renames preserve a complete pair on platforms without symlinks.
             if final.exists():
@@ -150,18 +213,19 @@ def publish_submission(root: Path, files: list[Path]) -> Path:
                 raise
         else:
             pointer = root / (".msspack-final-" + uuid.uuid4().hex)
-            pointer.symlink_to(generation.relative_to(root), target_is_directory=True)
+            relative = generation.relative_to(root)
             try:
+                pointer.symlink_to(relative, target_is_directory=True)
                 if final.exists() and not final.is_symlink():
                     final.rename(backup)
-                try:
-                    os.replace(pointer, final)
-                except BaseException:
-                    if backup.exists() and not os.path.lexists(final):
-                        backup.rename(final)
-                    raise
+                os.replace(pointer, final)
+            except BaseException:
+                if backup.exists() and not os.path.lexists(final):
+                    backup.rename(final)
+                raise
             finally:
-                pointer.unlink(missing_ok=True)
+                if pointer.is_symlink() and pointer.readlink() == relative:
+                    pointer.unlink(missing_ok=True)
         if backup.exists():
             backup.rename(generations / ("previous-" + uuid.uuid4().hex))
         return final

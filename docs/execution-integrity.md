@@ -50,6 +50,18 @@ are published to `final/`, including their validation summary. Failed runs keep
 their logs and candidate files for diagnosis, and mark the build manifest failed;
 the previously published annotation/FASTA pair remains available.
 
+Publication requires a nonempty list of regular source files. Source symlinks
+are rejected. Basenames must be distinct on the destination filesystem, which
+also reserves `.msspack-generation.json` for the generation stamp. The publisher
+checks copied content against source fingerprints before switching `final/`
+and rechecks the sources for changes during copying. It verifies JSON bytes
+before relocating paths and records the resulting fingerprints in the stamp.
+
+Reuse requires exactly the stamped files and the stamp itself. Each must be a
+regular file with no other hard links. Missing, extra, linked or changed members
+cause a fresh generation to be built. Keep extra files outside `final/` if they
+should remain visible across runs.
+
 On Linux/macOS, `final/` points to a complete directory under
 `.msspack-generations/`. The pointer is replaced atomically. Consumers requiring a
 stable snapshot across several file reads should resolve `final/` once and read

@@ -582,10 +582,164 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
         source.write_text("new generation")
         if sys.platform == "win32":
             self.skipTest("POSIX pointer failure; Windows uses directory rename")
-        with patch("msspack.output_state.os.replace", side_effect=OSError("publish failure")):
-            with self.assertRaisesRegex(OSError, "publish failure"):
+        symlink = Path.symlink_to
+
+        def interrupt(pointer: Path, target: Path, target_is_directory: bool) -> None:
+            symlink(pointer, target, target_is_directory=target_is_directory)
+            raise InterruptedError("publish failure")
+
+        for fault in (
+            patch("msspack.output_state.os.replace", side_effect=OSError("publish failure")),
+            patch.object(Path, "symlink_to", interrupt),
+        ):
+            with fault, self.assertRaisesRegex(OSError, "publish failure"):
                 publish_submission(self.base, [source])
-        self.assertEqual((final / "old").read_text(), "old generation")
+            self.assertEqual((final / "old").read_text(), "old generation")
+            self.assertFalse((self.base / ".msspack-previous-final").exists())
+            self.assertEqual(list(self.base.glob(".msspack-final-*")), [])
+            self.assertEqual(list((self.base / ".msspack-generations").iterdir()), [])
+
+    def test_publication_directory_swap_restores_backup_and_allows_retry(self) -> None:
+        root = self.base.resolve()
+        backup = root / ".msspack-previous-final"
+        generations = root / ".msspack-generations"
+        source = root / "summary.json"
+        source.write_text(json.dumps({"path": str(root / "old")}))
+        rename = Path.rename
+
+        def fail_install(directory: Path, target: Path) -> Path:
+            if directory.parent == generations and target == root / "final":
+                raise OSError("install failed")
+            return rename(directory, target)
+
+        with patch.object(output_state, "sys", platform="win32"):
+            final = publish_submission(root, [source])
+            self.assertFalse(final.is_symlink())
+            summary = final / source.name
+            self.assertEqual(json.loads(summary.read_text()), {"path": str(final / "old")})
+            original = summary.read_bytes()
+            final.rename(backup)  # Interrupted between directory renames.
+            source.write_text("{}")
+            with patch.object(Path, "rename", fail_install), self.assertRaisesRegex(
+                OSError, "install failed",
+            ):
+                publish_submission(root, [source])
+            self.assertEqual(summary.read_bytes(), original)
+            self.assertFalse(backup.exists())
+            self.assertEqual(list(generations.iterdir()), [])
+            publish_submission(root, [source])
+            self.assertEqual(json.loads(summary.read_text()), {})
+            archived, = generations.iterdir()
+            self.assertEqual((archived / source.name).read_bytes(), original)
+
+    def test_publication_rejects_invalid_sources_before_reuse_or_replacement(self) -> None:
+        source = self.base / "input.fa"
+        other = self.base / "other"
+        other.mkdir()
+        duplicate = other / source.name
+        duplicate.write_text("different")
+        reserved = other / ".msspack-generation.json"
+        reserved.write_text("{}")
+        link = other / "linked"
+        link.symlink_to(source)
+        for label, files in (
+            ("empty", []), ("repeated", [source, source]), ("duplicate", [duplicate, source]),
+            ("reserved", [reserved]), ("missing", [other / "absent"]), ("directory", [other]),
+            ("symlink", [link]),
+        ):
+            with self.subTest(label=label):
+                root = self.base / label
+                final = publish_submission(root, [source])
+                generation = final.resolve()
+                with self.assertRaises(MSSPackError):
+                    publish_submission(root, files)
+                self.assertEqual(final.resolve(), generation)
+                self.assertEqual((final / source.name).read_bytes(), source.read_bytes())
+
+    def test_publication_uses_destination_filesystem_for_name_collisions(self) -> None:
+        source = self.base / "input.fa"
+        other = self.base / "other"
+        other.mkdir()
+        alias = other / source.name.upper()
+        alias.write_text("different")
+        stamp_alias = other / ".MSSPACK-GENERATION.JSON"
+        stamp_alias.write_text("{}")
+        final = publish_submission(self.base, [source])
+        if (final / alias.name).exists():
+            generation = final.resolve()
+            for files in ([source, alias], [stamp_alias]):
+                with self.subTest(files=files), self.assertRaises(MSSPackError):
+                    publish_submission(self.base, files)
+            self.assertEqual(final.resolve(), generation)
+            self.assertEqual((final / source.name).read_bytes(), source.read_bytes())
+            self.assertEqual(list((final.parent / ".msspack-generations").iterdir()),
+                             [] if sys.platform == "win32" else [generation])
+        else:
+            publish_submission(self.base, [source, alias, stamp_alias])
+            for path in (source, alias, stamp_alias):
+                self.assertEqual((final / path.name).read_bytes(), path.read_bytes())
+
+    def test_publication_aborts_on_source_drift_or_incomplete_copy(self) -> None:
+        copy = shutil.copy2
+
+        def exercise(fault: str) -> None:
+            root = self.base / fault
+            old = self.base / "input.fa"
+            final = publish_submission(root, [old])
+            generation = final.resolve()
+            source = root / "data"
+            source.write_text("before")
+            summary = root / "summary.json"
+            summary.write_text('{"valid": true}')
+
+            def faulty_copy(src: Path, dst: Path) -> None:
+                copy(src, dst)
+                if fault == "earlier-json" and src == source:
+                    (dst.parent / summary.name).write_text("{}")
+                elif src == summary:
+                    if fault == "source":
+                        source.write_text("edited")
+                    elif fault == "truncated":
+                        (dst.parent / source.name).write_bytes(b"")
+                    elif fault == "missing":
+                        (dst.parent / source.name).unlink()
+                    elif fault == "json":
+                        dst.write_text("{}")
+
+            files = [summary, source] if fault == "earlier-json" else [source, summary]
+            with patch("msspack.output_state.shutil.copy2", side_effect=faulty_copy):
+                with self.assertRaises(MSSPackError):
+                    publish_submission(root, files)
+            self.assertEqual(final.resolve(), generation)
+            self.assertEqual((final / old.name).read_bytes(), old.read_bytes())
+            self.assertEqual(list(root.glob(".msspack-final-*")), [])
+            self.assertEqual(list((root.resolve() / ".msspack-generations").iterdir()),
+                             [] if sys.platform == "win32" else [generation])
+
+        for fault in ("source", "truncated", "missing", "json", "earlier-json"):
+            with self.subTest(fault=fault):
+                exercise(fault)
+
+    def test_publication_rebuilds_missing_or_linked_members_including_stamp(self) -> None:
+        source = self.base / "input.fa"
+        for name in (source.name, ".msspack-generation.json"):
+            for damage in ("missing", "symlink", "hardlink"):
+                with self.subTest(name=name, damage=damage):
+                    root = self.base / f"{name}-{damage}"
+                    final = publish_submission(root, [source])
+                    member = final / name
+                    original = member.read_bytes()
+                    external = root / "external"
+                    member.rename(external)
+                    if damage == "symlink":
+                        member.symlink_to(external)
+                    elif damage == "hardlink":
+                        member.hardlink_to(external)
+                    publish_submission(root, [source])
+                    self.assertFalse(member.is_symlink())
+                    self.assertEqual(member.stat().st_nlink, 1)
+                    self.assertEqual(member.read_bytes(), original)
+                    self.assertEqual(external.read_bytes(), original)
 
     def test_publication_reuses_intact_generation_and_repairs_changed_public_file(self) -> None:
         source = self.base / "input.fa"

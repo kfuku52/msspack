@@ -332,14 +332,26 @@ class IntegrationPackTests(unittest.TestCase):
                 "render-final-annotation",
             )
 
+            generation = outputs.final.resolve()
             run_pipeline(base / "config.toml", validate=False)
 
+            self.assertEqual(outputs.final.resolve(), generation)
             manifest = json.loads(outputs.manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(manifest["stage_summary"]["ran"], 0)
             self.assertEqual(
                 manifest["stage_summary"]["reused"],
                 manifest["stage_summary"]["count"],
             )
+
+            stale = outputs.final / "obsolete-result.tsv"
+            stale.write_text("old result")
+            run_pipeline(base / "config.toml", validate=False)
+            self.assertFalse(stale.exists())
+            if outputs.final.is_symlink():
+                self.assertEqual((generation / stale.name).read_text(), "old result")
+            manifest = json.loads(outputs.manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["publications"]["nuclear"]["path"], str(outputs.final.resolve()))
+            self.assertEqual(manifest["stage_summary"]["ran"], 0)
 
     def test_same_size_same_mtime_input_edit_invalidates_pipeline_cache(self) -> None:
         fixture_dir = Path(__file__).resolve().parent / "fixtures" / "minimal_pack"
