@@ -43,7 +43,14 @@ from msspack.utils import MSSPackError
 from msspack.workflow import run_all
 
 FIXTURE = Path(__file__).parent / "fixtures" / "minimal_pack"
-INVALID_RECORDS = (b'{"truncated":', b'{"bad":"\xff"}', b"[]", b'{"extra": NaN}', b'{"extra": [1e9999]}')
+DUPLICATE_KEY_RECORDS = (
+    b'{"status":"failed","status":"completed"}',
+    rb'{"custom":[{"status":null,"sta\u0074us":null}]}',
+)
+INVALID_RECORDS = (
+    b'{"truncated":', b'{"bad":"\xff"}', b"[]", b'{"extra": NaN}', b'{"extra": [1e9999]}',
+    *DUPLICATE_KEY_RECORDS,
+)
 
 
 @patch.dict("os.environ", MSSPACK_DB_DIR="")
@@ -694,7 +701,7 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
                     self.assertEqual(outputs.final.resolve(), generation)
                     self.assertEqual([path.read_bytes() for path in files], original)
 
-        manifest["custom"] = {"notes": ["keep"]}
+        manifest["custom"] = {"notes": ["keep"], "status": "one", "Status": "two"}
         outputs.manifest_path.write_text(json.dumps(manifest))
         run_all(self.config, run_busco=False, validate=False)
         updated = json.loads(outputs.manifest_path.read_text())
@@ -702,6 +709,19 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
         self.assertEqual(updated["config"], manifest["config"])
         self.assertEqual(updated["run"]["status"], "completed")
         self.assertNotEqual(outputs.fasta_path.read_bytes(), original[-1])
+
+    def test_duplicate_manifest_keys_stop_forced_report_before_plots(self) -> None:
+        root = load_config(self.config).output_dir
+        (root / "logs").mkdir(parents=True)
+        manifest = root / "build-manifest.json"
+        for data in DUPLICATE_KEY_RECORDS:
+            with self.subTest(data=data), patch("msspack.report.run_pipeline_plots") as plots:
+                manifest.write_bytes(data)
+                with self.assertRaisesRegex(MSSPackError, "Duplicate JSON key.*status") as error:
+                    run_html_report(self.config, force=True)
+                self.assertIn(str(manifest), str(error.exception))
+                plots.assert_not_called()
+                self.assertEqual(manifest.read_bytes(), data)
 
     def test_nonfinite_manifest_write_preserves_previous_bytes(self) -> None:
         path = self.base / "build-manifest.json"
@@ -1088,7 +1108,9 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
         final = publish_submission(self.base, [source])
         stamp = final / ".msspack-generation.json"
         valid = stamp.read_bytes()
-        for data in INVALID_RECORDS:
+        # Keeping only the last schema_version would make this stamp reusable.
+        ambiguous = b'{"schema_version":0,' + valid[1:]
+        for data in (*INVALID_RECORDS, ambiguous):
             with self.subTest(data=data):
                 stamp.write_bytes(data)
                 publish_submission(self.base, [source])

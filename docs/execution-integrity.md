@@ -145,10 +145,14 @@ A completed or reused check keeps its own result.
 
 Commands that update `build-manifest.json` check it under the output lock before
 changing project artifacts. An existing path must point to a regular file
-containing a UTF-8 JSON object. A dangling link, a pipe, invalid JSON or a number
-that decodes to infinity or NaN (including `1e9999`) stops the command and leaves
-the manifest and published output intact. Writers reject non-finite numbers
-before replacing the file. `--force-compute` cannot bypass this check.
+containing a UTF-8 JSON object. Keys must be unique within each object, including
+nested objects. For example, `"status"` and `"sta\u0074us"` decode to the same key.
+The error names the file and duplicate key.
+
+A duplicate key, a dangling link, a pipe, invalid JSON or a number that decodes
+to infinity or NaN (including `1e9999`) stops the command and leaves the manifest
+and published output intact. Writers reject non-finite numbers before replacing
+the file. `--force-compute` cannot bypass this check.
 
 Standalone `report` checks a few more fields before refreshing plots, even with
 `--force`. When present, `stage_summary`, `runtime` and the `input`, `processed`
@@ -166,10 +170,10 @@ the intended config. The new manifest cannot recover previous metadata.
 
 ## Cache identity and database integrity
 
-A non-regular file, an unreadable or invalid JSON object, or a non-finite number
-in a stage cache record or `.msspack-generation.json` prevents reuse. The next
-successful stage run writes a fresh record, and publication builds a fresh
-generation for an invalid stamp.
+Stage cache records and `.msspack-generation.json` must be regular files
+containing readable JSON objects. Duplicate keys at any depth, non-finite
+numbers or invalid JSON prevent reuse. The next successful stage run writes
+a fresh record, and publication builds a fresh generation for an invalid stamp.
 
 Stage cache identity includes all Python sources in the installed msspack package,
 in addition to declared input/output content hashes and settings. Changing a
@@ -242,7 +246,8 @@ shared-root refreshes are scheduled to end in 0.9.
 
 Before starting pipeline work and again before writing, `run` checks the
 database root's `manifest.json`, even with `--force-compute`. An existing file
-must contain an msspack schema 1 snapshot or the legacy `{}` marker. Moved
+must contain an msspack schema 1 snapshot or the legacy `{}` marker. Duplicate
+keys at any depth stop the refresh and leave the file intact. Moved
 databases are supported. Symbolic links, files with other hard links and
 special files are rejected. These checks do not lock the file against concurrent
 edits. A change detected at the second check can fail the run after `final/`

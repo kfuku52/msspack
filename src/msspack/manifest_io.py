@@ -8,7 +8,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from .utils import MSSPackError, write_text
+from .utils import MSSPackError, unique_json_object, write_text
 
 
 def _finite_float(value: str) -> float:
@@ -42,7 +42,10 @@ def _read_object(path: Path, *, single_link: bool = False) -> dict[str, Any] | N
     # A pipe could replace the file between stat and open.
     with open(path, encoding="utf-8", opener=opener) as handle:
         _require_regular(os.fstat(handle.fileno()), single_link=single_link)
-        payload = json.load(handle, parse_float=_finite_float, parse_constant=_finite_float)
+        payload = json.load(
+            handle, object_pairs_hook=unique_json_object,
+            parse_float=_finite_float, parse_constant=_finite_float,
+        )
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object")
     return payload

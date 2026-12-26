@@ -123,10 +123,17 @@ class DatabaseStatusTests(unittest.TestCase):
                         write_database_manifest(config)
                     self.assertIn(str(path), str(error.exception))
                     self.assertEqual(path.read_bytes(), data)
-            path.write_bytes(b'{"x":1e9999}')
-            with self.assertRaisesRegex(MSSPackError, "finite"):
-                write_database_manifest(config)
-            self.assertEqual(path.read_bytes(), b'{"x":1e9999}')
+            ambiguous = b'{"mode":"project",' + json.dumps(snapshot).encode()[1:]
+            for data, diagnostic in (
+                (b'{"x":1e9999}', "finite"),
+                (ambiguous, "Duplicate JSON key.*mode"),
+            ):
+                with self.subTest(data=data):
+                    path.write_bytes(data)
+                    with self.assertRaisesRegex(MSSPackError, diagnostic) as error:
+                        write_database_manifest(config)
+                    self.assertIn(str(path), str(error.exception))
+                    self.assertEqual(path.read_bytes(), data)
 
     def test_database_manifest_writer_rejects_links_and_special_files_before_open(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

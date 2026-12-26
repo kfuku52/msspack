@@ -165,6 +165,16 @@ def file_digest(path: Path, algorithm: str = "sha256") -> str:
         return hashlib.file_digest(handle, algorithm).hexdigest()
 
 
+def unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """JSON object_pairs_hook that rejects repeated decoded keys."""
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"Duplicate JSON key {key!r}")
+        fields[key] = value
+    return fields
+
+
 def ensure_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path

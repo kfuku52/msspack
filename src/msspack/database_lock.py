@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
-from .utils import ensure_dir, try_file_lock
+from .utils import ensure_dir, try_file_lock, unique_json_object
 
 _LOCK_FORMAT = "msspack-database-lock-v1"
 _MAX_METADATA_BYTES = 16 * 1024
@@ -96,20 +96,13 @@ def _metadata() -> dict[str, object]:
     }
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Ambiguous database lock metadata")
-    return fields
-
-
 def _read_metadata(path: Path) -> dict[str, object] | None:
     try:
         with path.open("rb") as handle:
             data = handle.read(_MAX_METADATA_BYTES + 1)
         if len(data) > _MAX_METADATA_BYTES:
             return None
-        payload = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
+        payload = json.loads(data.decode("utf-8"), object_pairs_hook=unique_json_object)
     except (OSError, ValueError, RecursionError):
         return None
     return payload if isinstance(payload, dict) else None

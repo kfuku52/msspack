@@ -60,6 +60,7 @@ class ToolInstallTests(unittest.TestCase):
             ("integer", b'{"bad":' + b"9" * 5000 + b"}"),
             ("nesting", b'{"bad":' + b"[" * 100_000 + b"]" * 100_000 + b"}"),
             ("nonfinite", b'{"bad":1e9999}'),
+            ("duplicate", rb'{"download":{"sha256":"old","sha\u003256":"new"}}'),
         ):
             with self.subTest(label=label):
                 metadata.write_bytes(data)
