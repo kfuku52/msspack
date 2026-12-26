@@ -11,6 +11,7 @@ from .config import MSSPackConfig, writing_config
 from .config_models import database_directory_override as database_directory_override
 from .databases import (
     DatabaseStatus,
+    check_database_manifest,
     collect_database_status,
     database_manifest_data,
     write_database_manifest,
@@ -212,6 +213,7 @@ def run_all(
                 force_compute=force_compute,
             )
             try:
+                check_database_manifest(database_status.root / "manifest.json")
                 _preflight(
                     config,
                     validate=effective_validation,
@@ -237,8 +239,10 @@ def run_all(
                     plot_artifacts = run_pipeline_plots(config_file)
                 writer.check()
                 database_status = pipeline_outputs.database_status or collect_database_status(config)
-                # Refresh existing shared snapshots for the 0.8.x migration period.
-                if database_status.mode == "project" or (database_status.root / "manifest.json").is_file():
+                # During 0.8.x, run only refreshes existing shared snapshots.
+                if database_status.mode != "shared" or check_database_manifest(
+                    database_status.root / "manifest.json"
+                ):
                     write_database_manifest(config, status=database_status)
                 writer.check()
                 report_artifacts = (

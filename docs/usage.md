@@ -79,6 +79,9 @@ Relative database-root overrides, including `--db-dir`, are also resolved from
 the config directory. An explicit `busco.download_path` independently overrides
 `<database-root>/busco`. There is no general environment-to-TOML override mapping.
 
+Use a dedicated database directory. If `run` reports an invalid or unrecognized
+`manifest.json` there, see [database root snapshot recovery](execution-integrity.md#database-root-snapshots).
+
 `run --no-busco` skips BUSCO. Both `run` and `pack` accept `--no-validate` to
 skip configured DDBJ validation without editing the config. `run --no-report`
 still generates plots. `pack` omits BUSCO, plots and the HTML report.

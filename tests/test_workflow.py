@@ -260,6 +260,8 @@ class WorkflowTests(unittest.TestCase):
             manifest = json.loads(artifacts.pipeline.manifest_path.read_text())
             self.assertEqual(manifest["run"]["status"], "completed")
             self.assertEqual(manifest["databases"]["root"], str(config.parent / "msspack_db"))
+            snapshot = json.loads((config.parent / "msspack_db/manifest.json").read_bytes())
+            self.assertEqual(snapshot["resources"], manifest["databases"]["resources"])
 
     def test_shared_database_snapshots_belong_to_each_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -280,8 +282,58 @@ class WorkflowTests(unittest.TestCase):
             second = run(configs[1])
             self.assertNotEqual(first["resources"], second["resources"])
             self.assertEqual(json.loads(legacy.read_text())["resources"], second["resources"])
+            shared = shared.rename(base / "moved-db")
+            moved = run(configs[1])
+            self.assertEqual(moved["root"], str(shared))
+            refreshed = json.loads((shared / "manifest.json").read_bytes())
+            self.assertEqual(refreshed["root"], str(shared))
+            self.assertEqual(refreshed["resources"], moved["resources"])
             first_manifest = configs[0].parent / "build/MSSPackDemo/build-manifest.json"
             self.assertEqual(json.loads(first_manifest.read_text())["databases"], first)
+
+    def test_invalid_database_manifest_stops_run_before_pack_even_on_force(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = write_demo_dataset(Path(tmp) / "demo")
+            output = base / "build/MSSPackDemo"
+            for root in (base / "local", Path(tmp) / "shared"):
+                root.mkdir()
+                path = root / "manifest.json"
+                for force, data in ((False, b'{"owner":"another app"}'), (True, b'{"root":')):
+                    with self.subTest(root=root, force=force):
+                        path.write_bytes(data)
+                        with (
+                            patch("msspack.workflow.run_pipeline", side_effect=AssertionError("pack")),
+                            self.assertRaises(MSSPackError) as error,
+                        ):
+                            run_all(
+                                base / "config.toml", database_dir=str(root),
+                                run_busco=False, validate=False, force_compute=force,
+                            )
+                        self.assertIn(str(path), str(error.exception))
+                        self.assertIn("--db-dir", str(error.exception))
+                        self.assertEqual(path.read_bytes(), data)
+                        self.assertFalse((output / "final").exists())
+                        run = json.loads((output / "build-manifest.json").read_bytes())["run"]
+                        self.assertEqual(run["status"], "failed")
+
+    def test_run_rechecks_shared_database_manifest_after_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = write_demo_dataset(Path(tmp) / "demo") / "config.toml"
+            shared = Path(tmp) / "shared"
+            shared.mkdir()
+            path = shared / "manifest.json"
+            path.write_text("{}")
+            edit = b'{"owner":"another app"}'
+
+            def edit_after_plots(config: Path) -> PipelinePlotArtifacts:
+                plots = run_pipeline_plots(config)
+                path.write_bytes(edit)
+                return plots
+
+            with patch("msspack.workflow.run_pipeline_plots", side_effect=edit_after_plots):
+                with self.assertRaisesRegex(MSSPackError, r"manifest\.json"):
+                    run_all(config, database_dir=str(shared), run_busco=False, validate=False)
+            self.assertEqual(path.read_bytes(), edit)
 
     def test_run_all_orders_full_workflow_and_preserves_databases_on_force(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

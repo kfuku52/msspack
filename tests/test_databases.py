@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -90,6 +91,73 @@ class DatabaseStatusTests(unittest.TestCase):
             self.assertEqual(payload["root"], str(demo_root / "msspack_db"))
             self.assertEqual(payload["mode"], "project")
             self.assertTrue(payload["resources"])
+
+    def test_explicit_write_creates_shared_database_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = load_config(write_demo_dataset(Path(tmp) / "demo") / "config.toml")
+            shared = Path(tmp).resolve() / "shared"
+            with patch.dict("os.environ", MSSPACK_DB_DIR=str(shared)):
+                path = write_database_manifest(config)
+            self.assertEqual(path, shared / "manifest.json")
+            snapshot = json.loads(path.read_bytes())
+            self.assertEqual(snapshot["mode"], "shared")
+            self.assertEqual(snapshot["root"], str(shared))
+            self.assertTrue(snapshot["resources"])
+
+    def test_database_manifest_writer_preserves_unrecognized_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = load_config(write_demo_dataset(Path(tmp) / "demo") / "config.toml")
+            path = write_database_manifest(config)
+            snapshot = {"schema_version": 1, "root": "old", "mode": "shared", "resources": []}
+            invalid = [b'{"owner":"another app"}', b'{"root":', b'[]', b'\xff']
+            for change in (
+                {"schema_version": 2}, {"schema_version": True}, {"root": ""},
+                {"mode": "other"}, {"resources": {}}, {"resources": [{"owner": "other"}]},
+                {"owner": "other"},
+            ):
+                invalid.append(json.dumps({**snapshot, **change}).encode())
+            for data in invalid:
+                with self.subTest(data=data):
+                    path.write_bytes(data)
+                    with self.assertRaises(MSSPackError) as error:
+                        write_database_manifest(config)
+                    self.assertIn(str(path), str(error.exception))
+                    self.assertEqual(path.read_bytes(), data)
+            path.write_bytes(b'{"x":1e9999}')
+            with self.assertRaisesRegex(MSSPackError, "finite"):
+                write_database_manifest(config)
+            self.assertEqual(path.read_bytes(), b'{"x":1e9999}')
+
+    def test_database_manifest_writer_rejects_links_and_special_files_before_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = load_config(write_demo_dataset(Path(tmp) / "demo") / "config.toml")
+            status = collect_database_status(config)
+            status.root.mkdir()
+            path = status.root / "manifest.json"
+            target = status.root / "other.json"
+
+            def rejected() -> None:
+                before = path.lstat()
+                with patch("builtins.open", side_effect=AssertionError("opened manifest")):
+                    with self.assertRaisesRegex(MSSPackError, r"manifest\.json"):
+                        write_database_manifest(config, status=status)
+                self.assertTrue(os.path.samestat(before, path.lstat()))
+
+            path.symlink_to(target)
+            rejected()
+            target.write_text("{}")
+            rejected()
+            path.unlink()
+            path.hardlink_to(target)
+            rejected()
+            path.unlink()
+            self.assertEqual(target.read_text(), "{}")
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(path)
+                rejected()
+                path.unlink()
+            path.mkdir()
+            rejected()
 
     def test_detects_prepared_annotation_databases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

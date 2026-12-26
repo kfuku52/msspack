@@ -19,36 +19,41 @@ def _finite_float(value: str) -> float:
     return number
 
 
-def _require_regular(info: os.stat_result) -> None:
+def _require_regular(info: os.stat_result, *, single_link: bool) -> None:
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("Expected a regular file")
+    if single_link and info.st_nlink != 1:
+        raise ValueError("Expected a file without other hard links")
 
 
-def _open_nonblocking(path: str, flags: int) -> int:
-    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+def _read_object(path: Path, *, single_link: bool = False) -> dict[str, Any] | None:
+    def opener(name: str, flags: int) -> int:
+        if single_link:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
 
-
-def _read_object(path: Path) -> dict[str, Any] | None:
     try:
-        info = path.stat()
+        info = path.stat(follow_symlinks=not single_link)
     except FileNotFoundError:
         if path.is_symlink():
             raise ValueError("Dangling symbolic link") from None
         return None
-    _require_regular(info)
+    _require_regular(info, single_link=single_link)
     # A pipe could replace the file between stat and open.
-    with open(path, encoding="utf-8", opener=_open_nonblocking) as handle:
-        _require_regular(os.fstat(handle.fileno()))
+    with open(path, encoding="utf-8", opener=opener) as handle:
+        _require_regular(os.fstat(handle.fileno()), single_link=single_link)
         payload = json.load(handle, parse_float=_finite_float, parse_constant=_finite_float)
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object")
     return payload
 
 
-def read_json_object(path: Path, *, description: str) -> dict[str, Any] | None:
-    """Return None only for a missing file, and identify damaged state to the caller."""
+def read_json_object(
+    path: Path, *, description: str, single_link: bool = False,
+) -> dict[str, Any] | None:
+    """Return None only for a missing file. single_link also rejects symlinks and hard links."""
     try:
-        return _read_object(path)
+        return _read_object(path, single_link=single_link)
     except (OSError, ValueError, RecursionError) as exc:
         raise MSSPackError(f"Invalid {description} JSON: {path}: {exc}") from exc
 

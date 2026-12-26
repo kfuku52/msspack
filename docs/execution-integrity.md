@@ -205,9 +205,26 @@ exited or its host rebooted. An expired heartbeat is diagnostic. At timeout,
 check the reported owner and last update. For an unreachable host, establish
 that the job has ended before manually removing its lock.
 
+### Database root snapshots
+
 Use `build-manifest.json` under the project output for the run's database
 resource snapshot (`databases.resources`), or `msspack db status` for the
-current inventory. During the 0.8.x migration, runs still refresh an existing
-shared-root `manifest.json` for legacy readers. New shared roots omit this
-last-writer snapshot; project-local roots retain it. Shared-root refreshes are
-scheduled to end in 0.9.
+current inventory. During the 0.8.x migration, `run` still refreshes an existing
+shared-root `manifest.json` for legacy readers. The last writer wins. Automatic
+shared-root refreshes are scheduled to end in 0.9.
+
+`run` creates missing snapshots only in project-local roots. An explicit
+`write_database_manifest()` call can create a snapshot in either kind of root.
+
+Before starting pipeline work and again before writing, `run` checks the
+database root's `manifest.json`, even with `--force-compute`. An existing file
+must contain an msspack schema 1 snapshot or the legacy `{}` marker. Moved
+databases are supported. Symbolic links, files with other hard links and
+special files are rejected. These checks do not lock the file against concurrent
+edits. A change detected at the second check can fail the run after `final/`
+was published.
+
+If the file belongs to another application or a newer version, leave it intact
+and choose a separate `--db-dir`. For a damaged msspack snapshot, wait for other
+writers to finish, move it aside and restore a valid backup if available.
+Rerun the command. Without a backup, only a project-local snapshot is recreated.
