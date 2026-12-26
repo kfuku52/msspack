@@ -22,8 +22,10 @@ preserving the existing biological and submission contracts.
 ## Reproducing the measurements
 
 Use a supported development environment from [CONTRIBUTING](../CONTRIBUTING.md).
-The benchmark creates and removes only its own temporary synthetic data. It
-never uses a user config, genome, database or existing output directory.
+The synthetic benchmarks create and remove only their own temporary data.
+They never use a user config, genome, database or existing output directory.
+Both `pack` cases and the follow-up `workflow` case use a private database root
+beside the temporary config, even when the caller sets `MSSPACK_DB_DIR`.
 
 ```bash
 python scripts/benchmark_sequence_hotspots.py --case attributes --size 2000 --repeats 5

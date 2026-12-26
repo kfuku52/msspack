@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -159,8 +160,13 @@ def main() -> None:
     args = parser.parse_args()
     if args.size <= 0 or args.repeats <= 0:
         parser.error("--size and --repeats must be positive")
-    with tempfile.TemporaryDirectory(prefix="msspack-hotspots-") as tmp:
-        print(json.dumps(benchmark(args.case, Path(tmp), args.size, args.repeats), indent=2))
+    with tempfile.TemporaryDirectory(prefix="msspack-hotspots-") as tmp, ExitStack() as stack:
+        base = Path(tmp)
+        if args.case == "pack":
+            from msspack.workflow import database_directory_override
+
+            stack.enter_context(database_directory_override(str(base.resolve() / "msspack_db")))
+        print(json.dumps(benchmark(args.case, base, args.size, args.repeats), indent=2))
 
 
 if __name__ == "__main__":

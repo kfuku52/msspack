@@ -16,8 +16,10 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from msspack.databases import collect_database_status
 from msspack.pipeline import PipelineOutputs, run_pipeline
 from msspack.utils import MSSPackError, file_digest, try_file_lock
+from msspack.workflow import database_directory_override
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -232,6 +234,68 @@ class CleanupTests(unittest.TestCase):
         for name in directories:
             self.assertFalse((self.root / name).exists())
         self.assertEqual(self._clean(), ["nothing to remove"])
+
+
+class SyntheticBenchmarkTests(unittest.TestCase):
+    cases = (
+        ("benchmark_sequence_hotspots.py", "pack"),
+        ("benchmark_followup.py", "pack"),
+        ("benchmark_followup.py", "workflow"),
+    )
+
+    def setUp(self) -> None:
+        self.caller = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, MSSPACK_DB_DIR=str(self.caller)))
+
+    def _run(self, script: str, case: str) -> None:
+        args = [str(SCRIPTS / script), "--case", case, "--size", "2", "--repeats", "1"]
+        with (
+            patch.object(sys, "path", sys.path.copy()),
+            patch.object(sys, "argv", args),
+            redirect_stdout(io.StringIO()),
+        ):
+            runpy.run_path(args[0], run_name="__main__")
+
+    def test_warmup_and_repeat_use_private_databases(self) -> None:
+        marker = self.caller / "manifest.json"
+        marker.write_text("{}")
+        observed = []
+
+        def record_status(config):
+            status = collect_database_status(config)
+            observed.append((config, status.root))
+            return status
+
+        for script, case in self.cases:
+            with self.subTest(script=script, case=case), patch(
+                "msspack.pipeline.collect_database_status", side_effect=record_status,
+            ):
+                observed.clear()
+                self._run(script, case)
+                self.assertEqual(marker.read_text(), "{}")
+                self.assertEqual(os.environ["MSSPACK_DB_DIR"], str(self.caller))
+                self.assertEqual(len(observed), 2)
+                for config, root in observed:
+                    self.assertIn(config.base_dir, root.parents)
+                    self.assertEqual(config.database_dir, self.caller)
+
+    def test_failure_restores_caller_override(self) -> None:
+        def fail(config):
+            self.assertIn(config.base_dir, config.database_dir.parents)
+            raise RuntimeError("injected")
+
+        outer = self.caller / "outer"
+        for script, case in self.cases:
+            with (
+                self.subTest(script=script, case=case),
+                database_directory_override(str(outer)),
+                patch("msspack.pipeline.collect_database_status", side_effect=fail) as status,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "injected"):
+                    self._run(script, case)
+                config = status.call_args.args[0]
+                self.assertEqual(config.database_dir, outer)
+                self.assertEqual(os.environ["MSSPACK_DB_DIR"], str(self.caller))
 
 
 class BenchmarkTests(unittest.TestCase):

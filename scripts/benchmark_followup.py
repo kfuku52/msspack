@@ -14,6 +14,7 @@ import tempfile
 import time
 import tracemalloc
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -247,8 +248,13 @@ def main() -> None:
     args = parser.parse_args()
     if min(args.size, args.exons, args.repeats) <= 0:
         parser.error("--size, --exons and --repeats must be positive")
-    with tempfile.TemporaryDirectory(prefix="msspack-followup-") as directory:
-        workload = prepare_case(Path(directory), args)
+    with tempfile.TemporaryDirectory(prefix="msspack-followup-") as directory, ExitStack() as stack:
+        base = Path(directory)
+        if args.case in {"pack", "workflow"}:
+            from msspack.workflow import database_directory_override
+
+            stack.enter_context(database_directory_override(str(base.resolve() / "msspack_db")))
+        workload = prepare_case(base, args)
         workload.action()
         expected = workload.checksum()
         wall, cpu, allocations = [], [], []
