@@ -245,6 +245,13 @@ Check `build-manifest.json` for the command you ran. Look for `completed` in
 `final/` can survive a failed attempt. See [failure recovery](execution-integrity.md#recovering-from-a-failed-run)
 to match timestamps and published generations.
 
+In `report/index.html`, **Pack summary** and **Stage metrics** describe the
+recorded pack. The table follows manifest order and groups each stage's metrics
+under one execution time. For **Reused** stages, that time covers the cache
+check. Counts and metric status come from the original computation. A stage can
+run and record a `skipped` step. Older manifests without stage output lists
+show unverified files from `logs/`, which can include leftovers.
+
 Each recorded stage has `duration_seconds` and `ran`. A value of `ran = false`
 indicates cache reuse. An unchanged rerun can still publish
 another complete generation. See [cache integrity](execution-integrity.md#cache-identity-and-database-integrity)

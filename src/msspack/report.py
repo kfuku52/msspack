@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from .busco_state import busco_results_available
 from .config import MSSPackConfig, load_config
-from .manifest_io import read_build_manifest, write_build_manifest
+from .manifest_io import read_build_manifest, read_json_object, write_build_manifest
 from .organelle_assessment import render_assessment_html
 from .output_state import locked_output
 from .pipeline_plots import run_pipeline_plots
@@ -26,6 +26,10 @@ svg,img{max-width:100%;height:auto}
 .table-scroll:focus-visible{outline:3px solid #1d4ed8;outline-offset:2px}
 @media screen{
   th[scope=col]{min-width:6rem;white-space:nowrap}
+  .stage-metrics th[scope=col]{min-width:auto}
+  .stage-metrics th:first-child,.stage-metrics th:nth-child(2){min-width:10rem}
+  .stage-metrics th,.stage-metrics td{padding:6px 8px}
+  .stage-metrics summary{cursor:pointer}
 }
 @media screen and (max-width:600px){
   main{padding:16px}
@@ -93,11 +97,12 @@ def _render_link_list(report_root: Path, entries: Mapping[str, object]) -> str:
     return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
 
 
-def _render_table(label: str, columns: tuple[str, ...], rows_html: str) -> str:
+def _render_table(label: str, columns: tuple[str, ...], *row_groups: str) -> str:
+    bodies = "".join(f"<tbody>{rows}</tbody>" for rows in row_groups)
     headings = "".join(f'<th scope="col">{escape(column)}</th>' for column in columns)
     return (
         f'<div class="table-scroll" role="region" aria-label="{escape(label)}" tabindex="0">'
-        f"<table><thead><tr>{headings}</tr></thead><tbody>{rows_html}</tbody></table></div>"
+        f"<table><thead><tr>{headings}</tr></thead>{bodies}</table></div>"
     )
 
 
@@ -134,66 +139,124 @@ def _stage_sort_key(path: Path) -> tuple[int, str]:
     return (int(match.group("num")), path.name)
 
 
-def _load_stage_metrics(logs_dir: Path) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
-    for metrics_path in sorted(logs_dir.glob("*.metrics.json"), key=_stage_sort_key):
-        if not metrics_path.is_file():
-            continue
-        payload = json.loads(metrics_path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            continue
-        log_name = metrics_path.name.replace(".metrics.json", ".log")
-        log_path = logs_dir / log_name
-        details = payload.get("details")
-        detail_preview = ""
-        if isinstance(details, dict) and details:
-            pairs = []
-            for key in sorted(details)[:4]:
-                value = details[key]
-                if isinstance(value, list | dict):
-                    continue
-                pairs.append(f"{key}={value}")
-            detail_preview = ", ".join(pairs)
-        rows.append(
-            {
-                "stage_file": metrics_path.name.replace(".metrics.json", ""),
-                "step": payload.get("step", ""),
-                "status": payload.get("status", ""),
-                "count_unit": payload.get("count_unit", ""),
-                "input_total": payload.get("input_total"),
-                "changed_total": payload.get("changed_total"),
-                "output_total": payload.get("output_total"),
-                "detail_preview": detail_preview,
-                "metrics_path": metrics_path,
-                "log_path": log_path,
-            }
-        )
-    return rows
+@dataclass(frozen=True)
+class _StageMetrics:
+    name: str
+    execution: str | None
+    files: dict[Path, dict[str, Any] | None]
 
 
-def _render_stage_table(report_root: Path, logs_dir: Path) -> str:
-    rows = _load_stage_metrics(logs_dir.absolute())
-    if not rows:
+def _stage_execution(stage: dict[str, Any]) -> str:
+    ran = stage.get("ran")
+    action = "Ran" if ran is True else "Reused" if ran is False else "Execution unknown"
+    seconds = stage.get("duration_seconds")
+    if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds < 0:
+        return action
+    elapsed = "<0.01s" if 0 < seconds < 0.01 else _format_seconds(seconds)
+    return f"{action} · {elapsed}"
+
+
+def _read_stage_metric(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    return read_json_object(path, description="stage metrics")
+
+
+def _load_stage_metrics(logs_dir: Path, payload: dict[str, Any]) -> list[_StageMetrics]:
+    stages = payload.get("stages")
+    # An empty stage list is an explicit record, even after a failed pack.
+    if stages == [] or logs_dir.is_symlink():
+        return []
+    records = [s for s in stages if isinstance(s, dict)] if isinstance(stages, list) else []
+    groups: list[_StageMetrics] = []
+    if not any("outputs" in stage for stage in records):
+        for path in sorted(logs_dir.glob("*.metrics.json"), key=_stage_sort_key):
+            metrics = _read_stage_metric(path)
+            if metrics is not None:
+                name = path.name.removesuffix(".metrics.json")
+                groups.append(_StageMetrics(name, None, {path: metrics}))
+        return groups
+
+    seen: set[Path] = set()
+    for stage in records:
+        files: dict[Path, dict[str, Any] | None] = {}
+        outputs = stage.get("outputs")
+        for output in outputs if isinstance(outputs, list) else ():
+            if not isinstance(output, str) or not output.endswith(".metrics.json"):
+                continue
+            # Only use the basename here. A moved build may still name its old root.
+            recorded = Path(output)
+            if recorded.parent.name != "logs" or ".." in recorded.parts:
+                continue
+            path = logs_dir / recorded.name
+            if path not in seen:
+                seen.add(path)
+                files[path] = _read_stage_metric(path)
+        groups.append(_StageMetrics(str(stage.get("name", "n/a")), _stage_execution(stage), files))
+    return groups
+
+
+def _render_metric_cells(report_root: Path, path: Path, metrics: dict[str, Any]) -> str:
+    log = path.with_name(path.name.removesuffix(".metrics.json") + ".log")
+    links = _file_links(report_root, {"metrics": path, "log": None if log.is_symlink() else log})
+    details = metrics.get("details")
+    pairs = []
+    if isinstance(details, dict):
+        pairs = [
+            escape(f"{key}={details[key]}") for key in sorted(details)[:4]
+            if not isinstance(details[key], list | dict)
+        ]
+    preview = pairs[0] if pairs else ""
+    if len(pairs) > 1:
+        preview = f"<details><summary>{pairs[0]}</summary>{'<br>'.join(pairs[1:])}</details>"
+    return (
+        f"<td>{escape(str(metrics.get('step', '')))}</td>"
+        f"<td>{escape(str(metrics.get('count_unit', '')))}</td>"
+        f"<td>{_format_int(metrics.get('input_total'))}</td>"
+        f"<td>{_format_int(metrics.get('changed_total'))}</td>"
+        f"<td>{_format_int(metrics.get('output_total'))}</td>"
+        f"<td>{escape(str(metrics.get('status', '')))}</td>"
+        f"<td>{preview}</td>"
+        f"<td>{' | '.join(links)}</td>"
+    )
+
+
+def _render_stage_table(report_root: Path, logs_dir: Path, payload: dict[str, Any]) -> str:
+    groups = _load_stage_metrics(logs_dir.absolute(), payload)
+    if not groups:
         return "<section class='card'><h2>Stage metrics</h2><p class='muted'>No stage metrics were found.</p></section>"
-    body_rows: list[str] = []
-    for row in rows:
-        links = _file_links(report_root, {"metrics": row["metrics_path"], "log": row["log_path"]})
-        body_rows.append(
-            "<tr>"
-            f'<th scope="row">{escape(str(row["stage_file"]))}</th>'
-            f"<td>{escape(str(row['step']))}</td>"
-            f"<td>{escape(str(row['count_unit']))}</td>"
-            f"<td>{_format_int(row['input_total'])}</td>"
-            f"<td>{_format_int(row['changed_total'])}</td>"
-            f"<td>{_format_int(row['output_total'])}</td>"
-            f"<td>{escape(str(row['status']))}</td>"
-            f"<td>{escape(str(row['detail_preview']))}</td>"
-            f"<td>{' | '.join(links)}</td>"
-            "</tr>"
+    columns = (
+        "Stage", "Step", "Unit", "Input", "Changed", "Output", "Metric status", "Details", "Files",
+    )
+    empty_cell = f'<td colspan="{len(columns) - 1}" class="muted">'
+    bodies = []
+    for group in groups:
+        label = escape(group.name)
+        if group.execution is not None:
+            label += f'<br><span class="muted">{escape(group.execution)}</span>'
+        rows = []
+        for path, metrics in group.files.items():
+            if metrics is None:
+                rows.append(f"{empty_cell}{escape(path.name)} is unavailable</td>")
+            else:
+                rows.append(_render_metric_cells(report_root, path, metrics))
+        if not rows:
+            rows.append(f"{empty_cell}No metrics recorded</td>")
+        scope = 'scope="row"' if len(rows) == 1 else f'scope="rowgroup" rowspan="{len(rows)}"'
+        rows[0] = f"<th {scope}>{label}</th>" + rows[0]
+        bodies.append("".join(f"<tr>{row}</tr>" for row in rows))
+    if groups[0].execution is None:
+        note = "Stage membership is unverified. Files in logs/ may be left over from earlier packs."
+    else:
+        note = (
+            "Time is shown once per stage. For reused stages, time covers the cache check "
+            "and metrics come from the original computation."
         )
-    columns = ("Stage", "Step", "Unit", "Input", "Changed", "Output", "Status", "Details", "Files")
-    table = _render_table("Stage metrics", columns, "".join(body_rows))
-    return f"<section class='card'><h2>Stage metrics</h2>{table}</section>"
+    table = _render_table("Stage metrics", columns, *bodies)
+    return (
+        "<section class='card stage-metrics'><h2>Stage metrics</h2>"
+        f"<p class='muted'>{note}</p>{table}</section>"
+    )
 
 
 def _render_busco_section(report_root: Path, payload: dict[str, Any]) -> str:
@@ -418,7 +481,7 @@ def _render_summary_cards(report_root: Path, payload: dict[str, Any]) -> str:
         f"<div class='summary-card'><h3>{escape(str(label))}</h3><p>{escape(str(value))}</p></div>"
         for label, value in cards
     )
-    return "<section><h2>Run summary</h2><div class='summary-grid'>" + body + "</div>" + output_links + "</section>"
+    return "<section><h2>Pack summary</h2><div class='summary-grid'>" + body + "</div>" + output_links + "</section>"
 
 
 def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
@@ -530,12 +593,13 @@ def _render_html(report_root: Path, payload: dict[str, Any], logs_dir: Path) -> 
             "<body>",
             "<main>",
             f"<h1>{escape(str(payload.get('project', 'msspack')))} packaging report</h1>",
-            "<p class='muted'>This report combines build metadata, structured step metrics, validation outputs, pipeline plots, and BUSCO comparisons for one msspack run.</p>",
+            "<p class='muted'>The summary describes the recorded pack. Check <code>run.status</code> "
+            "in <code>build-manifest.json</code> for the full workflow outcome.</p>",
             _render_summary_cards(report_root, payload),
             _render_validation_section(report_root, payload),
             _render_pipeline_plots(report_root, payload),
             _render_busco_section(report_root, payload),
-            _render_stage_table(report_root, logs_dir),
+            _render_stage_table(report_root, logs_dir, payload),
             "</main>",
             "</body>",
             "</html>",

@@ -11,6 +11,7 @@ from msspack.cli import main
 from msspack.config import load_config
 from msspack.demo import DEMO_FILENAMES, write_demo_dataset
 from msspack.pipeline import run_pipeline
+from msspack.report import run_html_report
 from msspack.utils import MSSPackError
 
 
@@ -186,6 +187,32 @@ class DemoDatasetTests(unittest.TestCase):
                 "\tmisc_feature\t",
                 outputs.ann_path.read_text(encoding="utf-8"),
             )
+
+    def test_demo_report_groups_metrics_by_pack_stage_on_first_build_and_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config = write_demo_dataset(Path(tmp_dir) / "demo") / "config.toml"
+            for execution in ("Ran", "Reused"):
+                with self.subTest(execution=execution):
+                    outputs = run_pipeline(config, validate=False)
+                    html = run_html_report(config).index_html.read_text(encoding="utf-8")
+                    manifest = json.loads(outputs.manifest_path.read_text(encoding="utf-8"))
+                    stages = manifest["stages"]
+                    self.assertTrue(all(s["ran"] == (execution == "Ran") for s in stages))
+                    table = html.split('aria-label="Stage metrics"', 1)[1].split("</table>")[0]
+                    groups = table.split("<tbody>")[1:]
+                    self.assertEqual(len(groups), len(stages))
+                    for stage, group in zip(stages, groups, strict=True):
+                        self.assertIn(stage["name"], group)
+                        self.assertEqual(group.count(execution), 1)
+                        metrics = [Path(p).name for p in stage["outputs"] if p.endswith(".metrics.json")]
+                        self.assertEqual(group.count(".metrics.json"), len(metrics))
+                        for name in metrics:
+                            self.assertIn(f'href="../logs/{name}"', group)
+                    self.assertIn("02.gapjust-skip", table)
+                    self.assertIn("skipped", table)
+                    self.assertIn('scope="rowgroup" rowspan="2"', table)
+                    self.assertIn("18.review-submission", table)
+                    self.assertIn("No metrics recorded", table)
 
     def test_functional_config_uses_only_the_local_reference(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

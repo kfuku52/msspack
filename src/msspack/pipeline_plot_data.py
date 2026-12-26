@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import csv
-import json
 import re
 from pathlib import Path
 
 from .gff import child_ids, iter_gff_records
+from .manifest_io import read_json_object
 from .pipeline_plot_models import (
     GENE_SET_SPECS,
     SANKEY_COLORS,
@@ -41,27 +41,30 @@ CONSISTENCY_THRESHOLD_RE = re.compile(
 )
 
 
-def _parse_count(value: object | None) -> int | None:
+def _parse_count(value: object | None, label: str, path: Path) -> int | None:
     if value is None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float):
+    if isinstance(value, str):
+        value = value.strip()
+        if value.lower() == "n/a":
+            return None
+        value = value.replace(",", "")
+    elif not isinstance(value, float):
+        raise MSSPackError(
+            f"Invalid {label} in {path}: unsupported count type {type(value).__name__}"
+        )
+    try:
         return int(value)
-    if not isinstance(value, str):
-        raise MSSPackError(f"Unsupported count value type: {type(value).__name__}")
-    stripped = value.strip()
-    if stripped.lower() == "n/a":
+    except (ValueError, OverflowError) as exc:
+        raise MSSPackError(f"Invalid {label} in {path}: {exc}") from exc
+
+
+def _parse_step_metrics(path: Path) -> ParsedStepRecord | None:
+    payload = read_json_object(path, description="stage metrics")
+    if payload is None:
         return None
-    return int(stripped.replace(",", ""))
-
-
-def _parse_step_metrics(path: Path) -> ParsedStepRecord:
-    if not path.exists():
-        raise MSSPackError(f"Required step metrics are missing: {path}")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise MSSPackError(f"Invalid step metrics payload: {path}")
     details = payload.get("details")
     if not isinstance(details, dict):
         details = {}
@@ -72,9 +75,9 @@ def _parse_step_metrics(path: Path) -> ParsedStepRecord:
         path=path,
         step=step,
         count_unit=str(payload.get("count_unit", "n/a")),
-        input_total=_parse_count(payload.get("input_total")),
-        changed_total=_parse_count(payload.get("changed_total")),
-        output_total=_parse_count(payload.get("output_total")),
+        input_total=_parse_count(payload.get("input_total"), "input_total", path),
+        changed_total=_parse_count(payload.get("changed_total"), "changed_total", path),
+        output_total=_parse_count(payload.get("output_total"), "output_total", path),
         details=details,
     )
 
@@ -105,13 +108,13 @@ def parse_step_log(path: Path) -> ParsedStepRecord:
             count_unit = value
             continue
         if label == "Input total":
-            input_total = _parse_count(value)
+            input_total = _parse_count(value, label, path)
             continue
         if label == "Changed total":
-            changed_total = _parse_count(value)
+            changed_total = _parse_count(value, label, path)
             continue
         if label == "Output total":
-            output_total = _parse_count(value)
+            output_total = _parse_count(value, label, path)
             continue
         if label in STANDARD_LOG_FIELDS or label == "Summary table":
             continue
@@ -130,10 +133,8 @@ def parse_step_log(path: Path) -> ParsedStepRecord:
 
 
 def _load_step_record(log_dir: Path, stem: str) -> ParsedStepRecord:
-    metrics_path = log_dir / f"{stem}.metrics.json"
-    if metrics_path.exists():
-        return _parse_step_metrics(metrics_path)
-    return parse_step_log(log_dir / f"{stem}.log")
+    metrics = _parse_step_metrics(log_dir / f"{stem}.metrics.json")
+    return metrics if metrics is not None else parse_step_log(log_dir / f"{stem}.log")
 
 
 def _required_count(value: int | None, label: str, path: Path) -> int:
@@ -165,7 +166,7 @@ def _detail_count(
             joined = ", ".join(keys)
             raise MSSPackError(f"Missing detail '{joined}' in {record.path}")
         raise MSSPackError(f"Missing detail starting with '{prefix}' in {record.path}")
-    parsed = _parse_count(value)
+    parsed = _parse_count(value, keys[0] if keys else prefix or "detail", record.path)
     if parsed is None:
         raise MSSPackError(f"Could not parse count detail from {record.path}")
     return parsed

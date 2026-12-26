@@ -35,6 +35,162 @@ def _write_minimal_config(base: Path) -> Path:
 
 
 class ReportTests(unittest.TestCase):
+    def test_pack_stages_select_local_metrics_by_output_in_manifest_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            logs = root / "logs"
+            logs.mkdir()
+            old = root / "previous" / "logs"
+            old.mkdir(parents=True)
+            (old / "9.old.metrics.json").write_text("broken", encoding="utf-8")
+            (logs / "9.old.metrics.json").write_text(
+                '{"step":"old & useful","status":"skipped","changed_total":1234}', encoding="utf-8"
+            )
+            (logs / "9.old.log").touch()
+            (logs / "1.new #.metrics.json").write_text('{"step":"second"}', encoding="utf-8")
+            (logs / "manual.metrics.json").write_text('{"step":"obsolete"}', encoding="utf-8")
+            (logs / "orphan.metrics.json").write_text("{", encoding="utf-8")
+            payload = {
+                "status": "completed",
+                "run": {"status": "failed"},
+                "outputs": {"root": str(old.parent)},
+                "stages": [
+                    {
+                        "name": "first <&>",
+                        "ran": False,
+                        "duration_seconds": 0.25,
+                        "outputs": [
+                            str(old / "9.old.metrics.json"), "logs/9.old.metrics.json",
+                            "logs/9.old.log",
+                        ],
+                    },
+                    {
+                        "name": "next",
+                        "ran": True,
+                        "duration_seconds": 1.5,
+                        "outputs": ["./logs/1.new #.metrics.json"],
+                    },
+                ],
+            }
+            html = _render_html(root / "report", payload, logs)
+
+        self.assertIn("Pack summary", html)
+        self.assertIn("<h3>Status</h3><p>completed</p>", html)
+        self.assertNotIn("Run summary", html)
+        self.assertIn("first &lt;&amp;&gt;", html)
+        self.assertLess(html.index("old &amp; useful"), html.index(">second<"))
+        self.assertIn("Reused", html)
+        self.assertIn("0.25s", html)
+        self.assertIn("Ran", html)
+        self.assertIn("1.50s", html)
+        self.assertIn("skipped", html)
+        self.assertIn("1,234", html)
+        self.assertNotIn("obsolete", html)
+        self.assertEqual(
+            _ReportLinks(html).urls,
+            [
+                ("href", "../logs/9.old.metrics.json"),
+                ("href", "../logs/9.old.log"),
+                ("href", "../logs/1.new%20%23.metrics.json"),
+            ],
+        )
+
+    def test_empty_or_non_metric_outputs_never_fall_back_to_scanning_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            logs = root / "logs"
+            logs.mkdir()
+            outside = root / "manual.metrics.json"
+            outside.write_text("broken", encoding="utf-8")
+            (logs / outside.name).write_text("also broken", encoding="utf-8")
+            (logs / "linked.metrics.json").symlink_to(outside)
+            unrelated = [
+                "final/review.tsv", str(outside), "../logs/manual.metrics.json",
+                "logs/linked.metrics.json",
+            ]
+            for stages in ([], [{"outputs": []}], [{"name": "review", "outputs": unrelated}]):
+                with self.subTest(stages=stages):
+                    html = _render_html(root / "report", {"stages": stages}, logs)
+                    self.assertEqual(_ReportLinks(html).urls, [])
+
+    def test_unavailable_metrics_keep_stage_execution_without_broken_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            logs = root / "logs"
+            logs.mkdir()
+            stage = {
+                "name": "stage",
+                "ran": False,
+                "duration_seconds": 0.001,
+                "outputs": ["logs/missing.metrics.json"],
+            }
+            html = _render_html(root / "report", {"stages": [stage]}, logs)
+            self.assertIn("Reused", html)
+            self.assertIn("&lt;0.01s", html)
+            self.assertIn("missing.metrics.json", html)
+            self.assertNotIn("No metrics recorded", html)
+            self.assertEqual(_ReportLinks(html).urls, [])
+
+    def test_legacy_metrics_use_numeric_file_order_without_guessing_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            for name in ("10.tail", "2.early"):
+                (root / f"{name}.metrics.json").write_text("{}", encoding="utf-8")
+            for payload in ({}, {"stages": [{"name": "2.early", "ran": False}]}):
+                with self.subTest(payload=payload):
+                    html = _render_html(root / "report", payload, root)
+                    self.assertLess(html.index("2.early"), html.index("10.tail"))
+                    self.assertNotIn("Reused", html)
+                    self.assertIn("unverified", html)
+
+    def test_malformed_recorded_metrics_identify_the_local_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            logs = root / "logs"
+            logs.mkdir()
+            path = logs / "current.metrics.json"
+            payload = {"stages": [{"name": "current", "outputs": [str(path)]}]}
+            for invalid in (b"{", b"\xff", b"[]", b'{"input_total":1e9999}'):
+                with self.subTest(invalid=invalid):
+                    path.write_bytes(invalid)
+                    with self.assertRaises(MSSPackError) as raised:
+                        _render_html(root / "report", payload, logs)
+                    self.assertIn(str(path), str(raised.exception))
+
+    def test_report_identifies_bad_metrics_even_when_plots_read_them_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            config_path = _write_minimal_config(base)
+            root = base / "build" / "Demo"
+            logs = root / "logs"
+            logs.mkdir(parents=True)
+            path = logs / "06.drop-duplicate-coordinate-gene.metrics.json"
+            (root / "build-manifest.json").write_text(
+                json.dumps({"stages": [{"name": "dedup", "outputs": [str(path)]}]}),
+                encoding="utf-8",
+            )
+            for invalid in (
+                "{",
+                '{"step":"dedup","input_total":1e9999}',
+                '{"step":"dedup","input_total":"bad"}',
+            ):
+                with self.subTest(invalid=invalid):
+                    path.write_text(invalid, encoding="utf-8")
+                    with self.assertRaises(MSSPackError) as raised:
+                        run_html_report(config_path)
+                    self.assertIn(str(path), str(raised.exception))
+
+    def test_unrelated_metrics_cannot_mask_a_plot_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            config_path = _write_minimal_config(base)
+            logs = base / "build" / "Demo" / "logs"
+            logs.mkdir(parents=True)
+            (logs / "unrelated.metrics.json").write_text("{", encoding="utf-8")
+            with patch("msspack.report.run_pipeline_plots", side_effect=ValueError("plot failed")):
+                with self.assertRaisesRegex(ValueError, "plot failed"):
+                    run_html_report(config_path)
+
     def test_offline_report_preserves_long_values_in_scrollable_tables(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)

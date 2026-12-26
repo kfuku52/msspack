@@ -29,6 +29,7 @@ from msspack.pipeline_plot_render import (
 from msspack.pipeline_plots import (
     parse_pipeline_plot_metrics,
 )
+from msspack.utils import MSSPackError
 from msspack.validation import ValidationCheckResult, ValidationSummary
 
 
@@ -590,6 +591,19 @@ class PipelinePlotTests(unittest.TestCase):
         self.assertEqual([summary.stage for summary in summaries], [0, 4])
         self.assertEqual([summary.input_sequences for summary in summaries], [95, 95])
         self.assertEqual(summaries[0].complete_pct, 90.0)
+
+    def test_invalid_metrics_identify_the_file_even_when_a_log_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            logs = Path(tmp_dir)
+            stem = "06.drop-duplicate-coordinate-gene"
+            (logs / f"{stem}.log").write_text("Step: dedup\n", encoding="utf-8")
+            path = logs / f"{stem}.metrics.json"
+            for invalid in (b"{", b"\xff", b"[]", b'{"step":"dedup","changed_total":[]}'):
+                with self.subTest(invalid=invalid):
+                    path.write_bytes(invalid)
+                    with self.assertRaises(MSSPackError) as raised:
+                        parse_pipeline_plot_metrics(logs)
+                    self.assertIn(str(path), str(raised.exception))
 
     def test_parse_pipeline_plot_metrics_extracts_stage_counts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
