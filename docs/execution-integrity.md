@@ -208,12 +208,18 @@ stop on a missing or replaced path and update the open file where supported.
 The identity check and unlink are separate operations. Do not move or replace
 locks while writers are active.
 
-A waiter may recover a shared database lock after confirming the local owner
-exited or its host rebooted. An expired heartbeat is diagnostic. At timeout,
-check the reported owner and last update. For an unreachable host, establish
-that the job has ended before manually removing its lock. A crash or cleanup
-failure can leave incomplete metadata. If the owner cannot be identified,
-verify that no writer is active before removing the lock manually.
+A waiter can recover a lock on this host if the recorded PID has exited or
+two valid, distinct kernel boot UUIDs prove a reboot, even if the PID has been
+reused. Letter case does not change a UUID. If either boot ID is missing or
+invalid, recovery requires confirming that the local PID has exited. These
+rules apply to v1 records and legacy records without a `format` field.
+Waiters leave locks from other hosts or unfamiliar formats in place.
+
+An expired heartbeat alone never triggers recovery. At timeout, check the
+reported owner and last update. Diagnostics omit invalid fields and report
+an unknown owner for unreadable records, duplicate keys or files over 16 KiB.
+If the owner is unknown or unreachable, verify that no writer is active
+before removing the lock manually.
 
 ### Database root snapshots
 

@@ -272,3 +272,90 @@ class DatabaseLockTests(unittest.TestCase):
                 lock_path.unlink()
                 time.sleep(0.03)
                 self.assertFalse(lock_path.exists())
+
+
+class DatabaseLockRecoveryTests(unittest.TestCase):
+    boot = "18dc602d-10e5-4b36-b955-956879ea202a"
+    old_boot = "071b6848-6eb4-4bd3-82e6-0219f11128ed"
+    owner = {"format": "msspack-database-lock-v1", "hostname": "test", "pid": 123}
+
+    def setUp(self) -> None:
+        self.lock = Path(self.enterContext(tempfile.TemporaryDirectory())) / "resource.lock"
+        self.settings = DatabaseLockSettings(0.001, 0.005, 1, 2)
+        self.enterContext(patch("msspack.database_lock.socket.gethostname", return_value="test"))
+        self.local_boot = self.enterContext(patch("msspack.database_lock._local_boot_id"))
+        self.local_boot.return_value = self.boot
+        self.alive = self.enterContext(patch("msspack.database_lock._process_alive"))
+        self.alive.return_value = True
+
+    def _assert_waits(self, contents: bytes, diagnostic: str) -> str:
+        self.lock.write_bytes(contents)
+        with (
+            patch("builtins.print") as report,
+            self.assertRaises(TimeoutError) as error,
+            acquire_database_lock(self.lock, label="database", settings=self.settings),
+        ):
+            self.fail("waiter displaced the owner")
+        self.assertEqual(self.lock.read_bytes(), contents)
+        report.assert_called_once()
+        timeout = str(error.exception)
+        for message in (report.call_args.args[0], timeout):
+            self.assertIn(diagnostic, message)
+            self.assertTrue(message.isprintable())
+            self.assertLess(len(message) - len(str(self.lock)), 512)
+        self.assertIn("last_update=", timeout)
+        return timeout
+
+    def test_reboot_requires_two_distinct_valid_boot_ids(self) -> None:
+        for stored, local in (
+            ([self.old_boot], self.boot),
+            ("broken", self.boot),
+            ("-" + self.old_boot, self.boot),
+            (self.old_boot, "broken"),
+            (self.boot.upper(), self.boot),
+        ):
+            with self.subTest(stored=stored, local=local):
+                self.local_boot.return_value = local
+                owner = dict(self.owner, boot_id=stored)
+                self._assert_waits(json.dumps(owner).encode(), "host=test, pid=123")
+
+    def test_unknown_format_and_remote_owner_are_not_recoverable(self) -> None:
+        for fields in ({"format": "unrelated"}, {"format": None}, {"hostname": "remote"}):
+            with self.subTest(fields=fields):
+                owner = {**self.owner, "boot_id": self.old_boot, **fields}
+                self._assert_waits(json.dumps(owner).encode(), "pid=123")
+                self.alive.assert_not_called()
+
+    def test_conflicting_owner_fields_cannot_prove_exit(self) -> None:
+        self.alive.return_value = False
+        self._assert_waits(b'{"hostname":"remote","hostname":"test","pid":123}', "owner=unknown")
+
+    def test_damaged_metadata_keeps_wait_and_timeout_diagnostics_safe(self) -> None:
+        for contents, diagnostic in (
+            (json.dumps(dict(self.owner, created_at=10**400)).encode(), "host=test, pid=123"),
+            (json.dumps({"hostname": "x" * 2000, "pid": [123]}).encode(), "owner=unknown"),
+            (b'{"hostname":"bad\\n\\ud800","pid":123}', "pid=123"),
+            (b'{"created_at":1e9999,"pid":true}', "owner=unknown"),
+            (b'{"nested":' + b"[" * 65536 + b"]" * 65536 + b"}", "owner=unknown"),
+            (b"\xff", "owner=unknown"),
+        ):
+            with self.subTest(diagnostic=diagnostic, size=len(contents)):
+                self._assert_waits(contents, diagnostic)
+
+    def test_out_of_range_file_time_still_reports_timeout(self) -> None:
+        with patch("msspack.database_lock.datetime") as clock:
+            clock.fromtimestamp.side_effect = OverflowError
+            timeout = self._assert_waits(json.dumps(self.owner).encode(), "host=test, pid=123")
+            self.assertIn("last_update=unknown", timeout)
+
+    def test_recovers_legacy_dead_pid_and_reused_pid_after_reboot(self) -> None:
+        for owner, alive in (
+            ({"hostname": "test", "pid": 123}, False),
+            (dict(self.owner, boot_id=self.old_boot), True),
+        ):
+            with self.subTest(owner=owner):
+                self.alive.return_value = alive
+                self.lock.write_text(json.dumps(owner))
+                with acquire_database_lock(self.lock, label="database", settings=self.settings):
+                    self.assertEqual(json.loads(self.lock.read_text())["pid"], os.getpid())
+                self.assertFalse(self.lock.exists())
