@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import csv
 import re
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from .gff import child_ids, iter_gff_records
-from .manifest_io import read_json_object
+from .manifest_io import read_build_manifest, read_json_object
 from .pipeline_plot_models import (
     GENE_SET_SPECS,
     SANKEY_COLORS,
@@ -39,6 +41,54 @@ CONSISTENCY_THRESHOLD_RE = re.compile(
     r"identity>=(?P<identity>[0-9]+(?:\.[0-9]+)?)%;\s*"
     r"mutual coverage>=(?P<coverage>[0-9]+(?:\.[0-9]+)?)%"
 )
+
+GENE_SET_PATH_KEYS = {
+    "duplicate_removed_genes": "removed_gene_ids_path",
+    "transcript_changed_genes": "changed_gene_ids_path",
+    "inframe_updated_genes": "updated_gene_ids_path",
+    "padding_updated_genes": "updated_genes_path",
+    "genes_with_stops": "genes_with_stops_path",
+    "converted_to_misc_genes": "converted_gene_ids_path",
+}
+STAGE_PATH_KEYS = {*GENE_SET_PATH_KEYS.values(), "duplicate_map_path", "linked_fasta", "linked_gff"}
+
+
+class ArtifactPaths:
+    """Interpret recorded artifact fields for plots and reports without changing the pack."""
+
+    def __init__(self, root: Path, manifest: Mapping[str, object] | None = None) -> None:
+        if manifest is None:
+            manifest = read_build_manifest(root / "build-manifest.json")
+        outputs = manifest.get("outputs")
+        value = outputs.get("root") if isinstance(outputs, dict) else None
+        old = Path(value) if isinstance(value, str) else None
+        self.root = root
+        self.recorded = old if old and old.is_absolute() and old != old.parent else None
+
+    def path(self, path: Path) -> Path:
+        # Match components lexically. Resolving final/ would pin a generation, and
+        # testing existence could select a different project's copy of the file.
+        old = self.recorded
+        if old is None or ".." in path.parts or not path.is_relative_to(old):
+            return path
+        # A nested copy can also contain newly generated paths under the old prefix.
+        if self.root.is_relative_to(old) and path.is_relative_to(self.root):
+            return path
+        return self.root / path.relative_to(old)
+
+    def target(self, value: object) -> object:
+        if isinstance(value, str | Path) and value:
+            path = Path(value)
+            local = self.path(path)
+            if local != path:
+                return str(local)
+        return value
+
+    def stage_details(self, details: dict[str, object]) -> dict[str, object]:
+        return {
+            key: self.target(value) if key in STAGE_PATH_KEYS else value
+            for key, value in details.items()
+        }
 
 
 def _parse_count(value: object | None, label: str, path: Path) -> int | None:
@@ -305,18 +355,10 @@ def _build_gene_sets(
         "genes_with_stops": records["update_gff_with_padding"],
         "converted_to_misc_genes": records["mss_cds_to_misc"],
     }
-    detail_keys = {
-        "duplicate_removed_genes": ("removed_gene_ids_path",),
-        "transcript_changed_genes": ("changed_gene_ids_path",),
-        "inframe_updated_genes": ("updated_gene_ids_path",),
-        "padding_updated_genes": ("updated_genes_path",),
-        "genes_with_stops": ("genes_with_stops_path",),
-        "converted_to_misc_genes": ("converted_gene_ids_path",),
-    }
     groups: list[PipelineGeneSet] = []
     for key, label, color, fallback_name in GENE_SET_SPECS:
         record = record_for_key[key]
-        path = _detail_path(record, *detail_keys[key])
+        path = _detail_path(record, GENE_SET_PATH_KEYS[key])
         if path is None:
             base_dir = intermediate_dir if fallback_name.startswith("11.") else log_dir
             path = base_dir / fallback_name
@@ -611,7 +653,11 @@ def load_annotation_consistency_summary(
 
 
 def collect_pipeline_plot_data(output_root: Path, log_dir: Path) -> PipelinePlotDataBundle:
-    records = _parse_step_records(log_dir)
+    paths = ArtifactPaths(output_root)
+    records = {
+        key: replace(record, details=paths.stage_details(record.details))
+        for key, record in _parse_step_records(log_dir).items()
+    }
     metrics = _build_metrics_from_records(records)
     gene_sets = _build_gene_sets(output_root, records)
     functional_annotation = load_functional_annotation_summary(output_root)
@@ -632,7 +678,7 @@ def collect_pipeline_plot_data(output_root: Path, log_dir: Path) -> PipelinePlot
             "Functional annotation consistency evidence contains "
             f"{annotation_consistency.total:,} genes; expected {metrics.genes_after_padding:,}"
         )
-    validation_summary = load_pipeline_validation_summary(output_root)
+    validation_summary = load_pipeline_validation_summary(output_root, paths=paths)
     return PipelinePlotDataBundle(
         records=records,
         metrics=metrics,
@@ -650,7 +696,9 @@ def collect_pipeline_plot_data(output_root: Path, log_dir: Path) -> PipelinePlot
     )
 
 
-def load_pipeline_validation_summary(output_root: Path) -> ValidationSummary | None:
+def load_pipeline_validation_summary(
+    output_root: Path, *, paths: ArtifactPaths | None = None,
+) -> ValidationSummary | None:
     """Load the newest validation summary produced by pack or explicit validate."""
     final_dir = output_root / "final"
     candidates = (
@@ -661,7 +709,19 @@ def load_pipeline_validation_summary(output_root: Path) -> ValidationSummary | N
     if not existing:
         return None
     newest = max(existing, key=lambda path: path.stat().st_mtime_ns)
-    return load_validation_summary(newest)
+    summary = load_validation_summary(newest)
+    if summary is None:
+        return None
+    paths = paths or ArtifactPaths(output_root)
+    checks = tuple(
+        replace(
+            check,
+            log_path=paths.path(check.log_path) if check.log_path else None,
+            output_paths={key: paths.path(path) for key, path in check.output_paths.items()},
+        )
+        for check in summary.checks
+    )
+    return replace(summary, checks=checks)
 
 
 def parse_pipeline_plot_metrics(log_dir: Path) -> PipelinePlotMetrics:

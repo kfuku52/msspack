@@ -245,6 +245,19 @@ Paths below are relative to `project.output_dir`:
 | `report/index.html` | HTML report linked to the other outputs; keep the output directory together when moving it |
 | `busco/` | Optional CDS/genome comparison summaries and figures |
 
+To regenerate plots or the report after a move or copy, keep the complete
+output tree, including `logs/`, `intermediate/`, hidden generation directories
+and the `final/` symlink where present. Use a config whose `project.output_dir`
+selects the new location. A relative setting follows the copied config.
+
+For `plot` and `report`, absolute artifact paths under the `outputs.root`
+recorded in `build-manifest.json` refer to the same locations under the current
+output directory. A missing local file can leave a link out or stop plotting,
+even if the original still exists. Relative and external paths keep their
+usual meaning. This does not rewrite pack history, relocate inputs or change
+BUSCO input checks. Without a recorded absolute root, older paths cannot be
+reliably mapped to a new location.
+
 Event counts mix genes and transcripts as indicated by `unit`. Events at different
 stages can affect the same gene; do not sum them to obtain unique affected genes.
 Gene-flow `count` values describe transitions between stages, not independent

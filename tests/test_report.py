@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from html.parser import HTMLParser
@@ -7,8 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import unquote, urljoin, urlsplit
 
+from msspack.demo import write_demo_dataset
+from msspack.pipeline_plot_data import load_pipeline_validation_summary
 from msspack.report import _render_html, _render_pipeline_plots, run_html_report
 from msspack.utils import MSSPackError
+from msspack.workflow import run_all
 
 
 class _ReportLinks(HTMLParser):
@@ -35,6 +39,80 @@ def _write_minimal_config(base: Path) -> Path:
 
 
 class ReportTests(unittest.TestCase):
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
+    def test_copied_demo_uses_local_artifacts_with_and_without_original(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            original = write_demo_dataset(Path(tmp) / "original")
+            pack = run_all(original / "config.toml", run_busco=False, validate=False).pipeline
+            copy = shutil.copytree(original, original.parent / "日本語 # %", symlinks=True)
+            root = copy / pack.root.relative_to(original)
+            for present in (True, False):
+                with self.subTest(original_present=present):
+                    if not present:
+                        original.rename(original.with_name("moved"))
+                    report = run_html_report(copy / "config.toml")
+                    self.assertEqual(report.root, root / "report")
+                    html = report.index_html.read_text(encoding="utf-8")
+                    urls = [url for _, url in _ReportLinks(html).urls]
+                    for name in (
+                        pack.ann_path.name, pack.fasta_path.name, "ddbj-validation-summary.json",
+                    ):
+                        self.assertIn(f"../final/{name}", urls)
+                    for url in urls:
+                        target = (report.root / unquote(url)).resolve(strict=True)
+                        self.assertTrue(target.is_relative_to(root), url)
+                    manifest = json.loads((root / "build-manifest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(manifest["outputs"]["root"], str(pack.root))
+                    for group in manifest["plots"]["pipeline"]["gene_sets"].values():
+                        self.assertTrue(Path(group["path"]).is_relative_to(root), group)
+
+    def test_copied_validation_uses_local_summary_and_check_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "old"
+            root = Path(tmp) / "copy"
+            (old / "final").mkdir(parents=True)
+            (root / "logs").mkdir(parents=True)
+            (root / "final/validation").mkdir(parents=True)
+            summary = "final/validation/ddbj-validation-summary.json"
+            message = str(old / "logs/parser.log")
+            checks = {
+                "parser": {
+                    "component": "parser", "label": "Parser", "status": "passed",
+                    "log_path": message, "message": message,
+                },
+                "transchecker": {
+                    "component": "transchecker", "label": "transChecker", "status": "passed",
+                    "outputs": {"aa": str(old / "final/aa.fa")},
+                },
+            }
+            (root / summary).write_text(json.dumps({
+                "schema_version": 1, "status": "passed", "attempted": True, "checks": checks,
+            }), encoding="utf-8")
+            (root / "logs/parser.log").touch()
+            (root / "final/aa.fa").touch()
+            stale = old / "final/ddbj-validation-summary.json"
+            stale.write_text("broken", encoding="utf-8")
+            (old / "final/missing.fa").touch()
+            external = Path(tmp) / "old-other" / "logs" / "parser.log"
+            external.parent.mkdir(parents=True)
+            external.touch()
+            payload = {
+                "outputs": {"root": str(old), "fasta": {"path": str(old / "final/missing.fa")}},
+                "validation": {"outputs": {"validation_summary": str(stale), "external": str(external)}},
+                "plots": {"pipeline": {"ddbj_validation": {"summary_json": str(old / summary)}}},
+            }
+            (root / "build-manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+            html = _render_html(root / "report", payload, root / "logs")
+            self.assertCountEqual(_ReportLinks(html).urls, [
+                ("href", "../" + summary), ("href", "../logs/parser.log"),
+                ("href", "../final/aa.fa"), ("href", "../../old-other/logs/parser.log"),
+            ])
+            plotted = load_pipeline_validation_summary(root)
+            assert plotted is not None
+            self.assertEqual(plotted.checks[0].message, message)
+            self.assertEqual(plotted.checks[0].log_path, root / "logs/parser.log")
+            self.assertEqual(plotted.checks[1].output_paths["aa"], root / "final/aa.fa")
+
     def test_pack_stages_select_local_metrics_by_output_in_manifest_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)

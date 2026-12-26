@@ -13,6 +13,7 @@ from .config import MSSPackConfig
 from .manifest_io import read_build_manifest, read_json_object, write_build_manifest
 from .organelle_assessment import render_assessment_html
 from .output_state import locked_config, locked_output
+from .pipeline_plot_data import ArtifactPaths
 from .pipeline_plots import run_pipeline_plots
 from .report_html import (
     REPORT_LAYOUT_CSS,
@@ -49,18 +50,22 @@ def _format_seconds(value: object) -> str:
     return "n/a"
 
 
-def _render_link_list(report_root: Path, entries: Mapping[str, object]) -> str:
-    items = _file_links(report_root, entries)
+def _render_link_list(
+    report_root: Path, paths: ArtifactPaths, entries: Mapping[str, object],
+) -> str:
+    items = _file_links(report_root, {key: paths.target(value) for key, value in entries.items()})
     if not items:
         return "<p class='muted'>No files recorded.</p>"
     return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
 
 
-def _render_plot_files(report_root: Path, title: str, entries: Mapping[str, object]) -> str:
+def _render_plot_files(
+    report_root: Path, paths: ArtifactPaths, title: str, entries: Mapping[str, object],
+) -> str:
     links = []
     image = ""
     for label, path in entries.items():
-        href = _relative_href(report_root, path)
+        href = _relative_href(report_root, paths.target(path))
         if href is None:
             continue
         links.append(f'<a href="{escape(href)}">{escape(label)}</a>')
@@ -72,10 +77,11 @@ def _render_plot_files(report_root: Path, title: str, entries: Mapping[str, obje
 
 
 def _render_plot_block(
-    report_root: Path, title: str, svg_path: str | None, pdf_path: str | None, tsv_path: str | None,
+    report_root: Path, paths: ArtifactPaths, title: str,
+    svg_path: str | None, pdf_path: str | None, tsv_path: str | None,
 ) -> str:
     files = _render_plot_files(
-        report_root, title, {"SVG": svg_path, "PDF": pdf_path, "TSV": tsv_path}
+        report_root, paths, title, {"SVG": svg_path, "PDF": pdf_path, "TSV": tsv_path}
     )
     if not files:
         return ""
@@ -112,7 +118,9 @@ def _read_stage_metric(path: Path) -> dict[str, Any] | None:
     return read_json_object(path, description="stage metrics")
 
 
-def _load_stage_metrics(logs_dir: Path, payload: dict[str, Any]) -> list[_StageMetrics]:
+def _load_stage_metrics(
+    logs_dir: Path, payload: dict[str, Any], paths: ArtifactPaths,
+) -> list[_StageMetrics]:
     stages = payload.get("stages")
     # An empty stage list is an explicit record, even after a failed pack.
     if stages == [] or logs_dir.is_symlink():
@@ -134,9 +142,11 @@ def _load_stage_metrics(logs_dir: Path, payload: dict[str, Any]) -> list[_StageM
         for output in outputs if isinstance(outputs, list) else ():
             if not isinstance(output, str) or not output.endswith(".metrics.json"):
                 continue
-            # Only use the basename here. A moved build may still name its old root.
             recorded = Path(output)
             if recorded.parent.name != "logs" or ".." in recorded.parts:
+                continue
+            # Legacy stage lists select local log basenames even without outputs.root.
+            if paths.recorded and recorded.is_absolute() and paths.path(recorded).parent != logs_dir:
                 continue
             path = logs_dir / recorded.name
             if path not in seen:
@@ -146,12 +156,15 @@ def _load_stage_metrics(logs_dir: Path, payload: dict[str, Any]) -> list[_StageM
     return groups
 
 
-def _render_metric_cells(report_root: Path, path: Path, metrics: dict[str, Any]) -> str:
+def _render_metric_cells(
+    report_root: Path, path: Path, metrics: dict[str, Any], paths: ArtifactPaths,
+) -> str:
     log = path.with_name(path.name.removesuffix(".metrics.json") + ".log")
     links = _file_links(report_root, {"metrics": path, "log": None if log.is_symlink() else log})
     details = metrics.get("details")
     pairs = []
     if isinstance(details, dict):
+        details = paths.stage_details(details)
         pairs = [
             escape(f"{key}={details[key]}") for key in sorted(details)[:4]
             if not isinstance(details[key], list | dict)
@@ -172,7 +185,9 @@ def _render_metric_cells(report_root: Path, path: Path, metrics: dict[str, Any])
 
 
 def _render_stage_table(report_root: Path, logs_dir: Path, payload: dict[str, Any]) -> str:
-    groups = _load_stage_metrics(logs_dir.absolute(), payload)
+    logs_dir = logs_dir.absolute()
+    paths = ArtifactPaths(logs_dir.parent, payload)
+    groups = _load_stage_metrics(logs_dir, payload, paths)
     if not groups:
         return "<section class='card'><h2>Stage metrics</h2><p class='muted'>No stage metrics were found.</p></section>"
     columns = (
@@ -189,7 +204,7 @@ def _render_stage_table(report_root: Path, logs_dir: Path, payload: dict[str, An
             if metrics is None:
                 rows.append(f"{empty_cell}{escape(path.name)} is unavailable</td>")
             else:
-                rows.append(_render_metric_cells(report_root, path, metrics))
+                rows.append(_render_metric_cells(report_root, path, metrics, paths))
         if not rows:
             rows.append(f"{empty_cell}No metrics recorded</td>")
         scope = 'scope="row"' if len(rows) == 1 else f'scope="rowgroup" rowspan="{len(rows)}"'
@@ -218,8 +233,9 @@ def _render_busco_section(report_root: Path, payload: dict[str, Any]) -> str:
     comparisons = busco.get("comparisons")
     if not isinstance(comparisons, dict):
         return ""
+    paths = ArtifactPaths(report_root.parent, payload)
     blocks: list[str] = []
-    taxonomy_crosscheck = _relative_href(report_root, busco.get("taxonomy_crosscheck"))
+    taxonomy_crosscheck = _relative_href(report_root, paths.target(busco.get("taxonomy_crosscheck")))
     if taxonomy_crosscheck:
         blocks.append(
             "<section class='card'>"
@@ -261,6 +277,7 @@ def _render_busco_section(report_root: Path, payload: dict[str, Any]) -> str:
             )
         files = _render_plot_files(
             report_root,
+            paths,
             f"BUSCO {name}",
             {
                 "TSV": comparison.get("comparison_tsv"),
@@ -316,10 +333,11 @@ def _render_validation_section(report_root: Path, payload: dict[str, Any]) -> st
         if isinstance(plotted_summary, str):
             summary_path_values.append(plotted_summary)
 
+    paths = ArtifactPaths(report_root.parent, payload)
     summary = None
     summary_candidates: list[Path] = []
     for value in dict.fromkeys(summary_path_values):
-        path = (report_root.parent / value).absolute()
+        path = (report_root.parent / paths.path(Path(value))).absolute()
         if path.is_file():
             summary_candidates.append(path)
     for path in sorted(
@@ -370,7 +388,7 @@ def _render_validation_section(report_root: Path, payload: dict[str, Any]) -> st
             columns = ("Tool", "Version", "Result", "Details")
             parts.append(_render_table("Validation", columns, "".join(rows)))
     if current_outputs:
-        parts.append(_render_link_list(report_root, current_outputs))
+        parts.append(_render_link_list(report_root, paths, current_outputs))
     parts.append("</section>")
     return "".join(parts)
 
@@ -426,7 +444,8 @@ def _render_summary_cards(report_root: Path, payload: dict[str, Any]) -> str:
             link_targets["annotation family summary"] = str(consistency_families["path"])
         if isinstance(consistency_review, dict) and consistency_review.get("path"):
             link_targets["annotation conflict diagnostics"] = str(consistency_review["path"])
-        output_links = _render_link_list(report_root, link_targets)
+        paths = ArtifactPaths(report_root.parent, payload)
+        output_links = _render_link_list(report_root, paths, link_targets)
     body = "".join(
         f"<div class='summary-card'><h3>{escape(str(label))}</h3><p>{escape(str(value))}</p></div>"
         for label, value in cards
@@ -434,7 +453,9 @@ def _render_summary_cards(report_root: Path, payload: dict[str, Any]) -> str:
     return "<section><h2>Pack summary</h2><div class='summary-grid'>" + body + "</div>" + output_links + "</section>"
 
 
-def _render_manifest_assessment(report_root: Path, assessment: dict[str, Any]) -> str:
+def _render_manifest_assessment(
+    report_root: Path, paths: ArtifactPaths, assessment: dict[str, Any],
+) -> str:
     # Keep assessment paths relative to index.html when valid. Plot manifests can
     # also name attachments relative to the output directory, like other plots.
     data = assessment.copy()
@@ -446,7 +467,10 @@ def _render_manifest_assessment(report_root: Path, assessment: dict[str, Any]) -
         if not isinstance(value, str | Path) or not value:
             continue
         path = Path(value)
-        if path.is_absolute() or ".." in path.parts:
+        if path.is_absolute():
+            data[key] = paths.path(path)
+            continue
+        if ".." in path.parts:
             continue
         if _attachment_path(report_root, path) is None:
             data[key] = report_root.parent.absolute() / path
@@ -460,21 +484,23 @@ def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
     pipeline = plots.get("pipeline")
     if not isinstance(pipeline, dict):
         return ""
+    paths = ArtifactPaths(report_root.parent, payload)
     organelles = pipeline.get("organelle_gene_flows", [])
     gene_flow = _render_plot_block(
-            report_root,
-            "Nuclear genome" if organelles else "Pipeline gene flow",
-            pipeline.get("gene_flow_svg"),
-            pipeline.get("gene_flow_pdf"),
-            pipeline.get("gene_flow_tsv"),
-        )
+        report_root, paths,
+        "Nuclear genome" if organelles else "Pipeline gene flow",
+        pipeline.get("gene_flow_svg"),
+        pipeline.get("gene_flow_pdf"),
+        pipeline.get("gene_flow_tsv"),
+    )
     if organelles:
         for flow in organelles:
             gene_flow += _render_plot_block(
-                report_root, str(flow["title"]), flow.get("svg"), flow.get("pdf"), flow.get("tsv"),
+                report_root, paths, str(flow["title"]),
+                flow.get("svg"), flow.get("pdf"), flow.get("tsv"),
             )
             if isinstance(flow.get("assessment"), dict):
-                gene_flow += _render_manifest_assessment(report_root, flow["assessment"])
+                gene_flow += _render_manifest_assessment(report_root, paths, flow["assessment"])
         gene_flow = ('<section class="pipeline-gene-flows"><h3>Pipeline gene flow</h3>'
                      '<p class="muted">Nuclear: genes. Organelles: supplied CDS/RNA features, '
                      'without double-counting gene rows. Each panel uses its own scale.</p>'
@@ -483,6 +509,7 @@ def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
         gene_flow,
         _render_plot_block(
             report_root,
+            paths,
             "Pipeline event counts",
             pipeline.get("event_counts_svg"),
             pipeline.get("event_counts_pdf"),
@@ -490,7 +517,7 @@ def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
         ),
     ]
     maps = "".join(
-        _render_plot_block(report_root, item["title"], item.get("svg"), item.get("pdf"), None)
+        _render_plot_block(report_root, paths, item["title"], item.get("svg"), item.get("pdf"), None)
         for flow in organelles for item in flow.get("gene_maps", [])
     )
     if maps:
@@ -500,6 +527,7 @@ def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
         blocks.append(
             _render_plot_block(
                 report_root,
+                paths,
                 "Coordinate duplicate gene models",
                 coordinate_duplicates.get("svg"),
                 coordinate_duplicates.get("pdf"),
@@ -512,6 +540,7 @@ def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
             [
                 _render_plot_block(
                     report_root,
+                    paths,
                     "Functional annotation name consistency",
                     annotation_consistency.get("name_consistency_svg"),
                     annotation_consistency.get("name_consistency_pdf"),
@@ -519,6 +548,7 @@ def _render_pipeline_plots(report_root: Path, payload: dict[str, Any]) -> str:
                 ),
                 _render_plot_block(
                     report_root,
+                    paths,
                     "Name review rate by evidence source",
                     annotation_consistency.get("source_consistency_svg"),
                     annotation_consistency.get("source_consistency_pdf"),
