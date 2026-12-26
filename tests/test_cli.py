@@ -320,6 +320,9 @@ finally:
         ):
             self.assertEqual(main(["init", "~/starter.toml"]), 0)
             self.assertTrue((Path(tmp) / "starter.toml").is_file())
+            with contextlib.chdir(tmp):
+                self.assertEqual(main(["init", "./~/starter.toml"]), 0)
+                self.assertTrue(Path("~/starter.toml").is_file())
             self.assertEqual(main(["demo", "--output", "~/demo"]), 0)
             self.assertEqual(main(["db", "status", "--config", "~/demo/config.toml"]), 0)
 

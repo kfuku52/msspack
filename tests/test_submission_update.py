@@ -1,7 +1,9 @@
 import csv
+import io
 import json
 import tempfile
 import unittest
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -169,6 +171,40 @@ class SubmissionUpdateTests(unittest.TestCase):
             "--mapping", str(self.mapping), "--output-dir", str(self.output),
         ]), 0)
         self.assertTrue((self.output / "update-manifest.json").is_file())
+
+    def test_cli_expands_home_and_keeps_literal_tilde_relative(self) -> None:
+        work = self.base / "work"
+        work.mkdir()
+        args = [
+            "prepare-update", "--ann", "~/input.ann.txt", "--fasta", "~/input.fasta",
+            "--mapping", "~/mapping.tsv", "--output-dir",
+        ]
+        with chdir(work), patch.dict("os.environ", HOME=str(self.base), USERPROFILE=str(self.base)):
+            for value, expected in (("~/update", self.output), ("./~literal", Path("~literal"))):
+                with self.subTest(value=value), redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(main([*args, value]), 0)
+                    self.assertEqual(stdout.getvalue().splitlines()[0], str(expected))
+                    self.assertTrue((expected / "update-manifest.json").is_file())
+            self.assertFalse(Path("~").exists())
+
+    def test_cli_rejects_unknown_home_and_dangling_output_link(self) -> None:
+        target = self.base / "missing"
+        self.output.symlink_to(target, target_is_directory=True)
+        bad = f"~msspack-missing-{self.base.name}/update"
+        with (
+            chdir(self.base),
+            patch.dict("os.environ", HOME=str(self.base), USERPROFILE=str(self.base), USERNAME="fixture"),
+        ):
+            for value, message in ((bad, "home directory"), ("~/update", "already exists")):
+                with self.subTest(value=value), redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(main([
+                        "prepare-update", "--ann", self.ann.name, "--fasta", self.fasta.name,
+                        "--mapping", self.mapping.name, "--output-dir", value,
+                    ]), 1)
+                    self.assertIn(message, stderr.getvalue())
+                    self.assertFalse(Path(value).parent.exists())
+            self.assertEqual(self.output.readlink(), target)
+            self.assertFalse(target.exists())
 
     def test_writes_mss_terminators_for_plain_fasta(self) -> None:
         self.mapping.write_text(self.mapping.read_text() + "scaffold2\tBAAGII010000002\tscaffold2\n")

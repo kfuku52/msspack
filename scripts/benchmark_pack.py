@@ -19,7 +19,12 @@ from msspack.execution import SYSTEM_ALIASES, check_force_path  # noqa: E402
 from msspack.manifest_io import read_build_manifest  # noqa: E402
 from msspack.output_state import output_directory_lock  # noqa: E402
 from msspack.pipeline import PipelineOutputs, run_pipeline  # noqa: E402
-from msspack.utils import MSSPackError, atomic_text_writer, file_digest  # noqa: E402
+from msspack.utils import (  # noqa: E402
+    MSSPackError,
+    atomic_text_writer,
+    expand_user_path,
+    file_digest,
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -97,7 +102,7 @@ def _protected_paths(writer: WriterConfig) -> tuple[Path, ...]:
     ]
     return (
         writer.source, writer.path, config.database_dir, config.busco_database_dir, config.cache_dir,
-        *(config.base_dir / Path(source).expanduser() for source in local_resources
+        *(config.base_dir / expand_user_path(source) for source in local_resources
           if source.strip()),
     )
 
@@ -132,7 +137,7 @@ def remove_output_dir(config_path: Path) -> None:
     with writing_config(config_path) as writer:
         config = writer.config
         output = config.project.output_dir
-        path = Path(output).expanduser() if output else Path("build") / config.project.name
+        path = expand_user_path(output) if output else Path("build") / config.project.name
         lock = config.base_dir / path / ".msspack-output.lock"
         _check_file(lock, "benchmark cleanup")
         root = writer.root
@@ -180,7 +185,7 @@ def _verify_outputs(outputs: PipelineOutputs, expected: dict[str, str], label: s
 
 
 def _benchmark(args: argparse.Namespace, writer: WriterConfig) -> int:
-    json_out = Path(args.json_out).expanduser().absolute() if args.json_out else None
+    json_out = expand_user_path(args.json_out).absolute() if args.json_out else None
     if json_out:
         _check_json_out(writer, json_out)
 

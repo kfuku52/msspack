@@ -53,9 +53,11 @@ def try_file_lock(path: Path) -> Iterator[bool]:
 
 def expand_user_path(value: str | Path) -> Path:
     """Expand a home prefix without resolving links or making the path absolute."""
-    path = Path(value)
+    # Check the original spelling before Path drops the "./" in "./~literal".
+    if isinstance(value, str) and not value.startswith("~"):
+        return Path(value)
     try:
-        return path.expanduser()
+        return Path(value).expanduser()
     except RuntimeError as exc:
         raise MSSPackError(
             f"Could not expand the home directory in {str(value)!r}. "

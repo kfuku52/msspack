@@ -465,8 +465,10 @@ def _handle_prepare_update(args: argparse.Namespace) -> int:
     from .submission_update import prepare_update
 
     output = prepare_update(
-        ann_path=Path(args.ann), fasta_path=Path(args.fasta),
-        mapping_path=Path(args.mapping), output_dir=Path(args.output_dir),
+        ann_path=expand_user_path(args.ann),
+        fasta_path=expand_user_path(args.fasta),
+        mapping_path=expand_user_path(args.mapping),
+        output_dir=expand_user_path(args.output_dir),
         retain_utr_features=args.retain_utr_features,
     )
     print(output)

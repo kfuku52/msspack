@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -481,6 +481,34 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertIn(flag, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse(self.output.exists())
+
+    def test_unknown_home_fails_before_benchmark_cleanup(self) -> None:
+        self.output.mkdir(parents=True)
+        marker = self.output / "keep"
+        marker.write_text("original")
+        bad = f"~msspack-missing-{self.base.name}/result.json"
+        result = subprocess.run(
+            [sys.executable, SCRIPTS / "benchmark_pack.py", *self.args,
+             "--clean-first", "--json-out", bad],
+            cwd=self.base, capture_output=True, text=True,
+            env=dict(os.environ, HOME=str(self.base), USERPROFILE=str(self.base), USERNAME="fixture"),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(bad, result.stderr)
+        self.assertIn("home directory", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(marker.read_text(), "original")
+        self.assertFalse((self.base / bad).parent.exists())
+
+    def test_benchmark_accepts_literal_tilde_paths(self) -> None:
+        self.config.rename(self.base / "~config.toml")
+        with chdir(self.base), redirect_stdout(io.StringIO()):
+            self.assertEqual(self.main([
+                "--config", "./~config.toml", "--no-validate", "--repeats", "1",
+                "--json-out", "./~result.json",
+            ]), 0)
+            self.assertTrue(Path("~result.json").is_file())
 
     def test_json_rejects_protected_paths_before_cleanup_or_pack(self) -> None:
         self.config.write_text(self.config.read_text() + """

@@ -25,6 +25,10 @@ msspack prepare-update --ann original.ann.txt --fasta original.fasta \
 msspack validate --ann update/update.ann.txt --fasta update/update.fasta
 ```
 
+All four `prepare-update` paths accept a leading `~/` even inside quotes.
+Relative paths start in the working directory. Use `./~literal` for a name
+that starts with a literal tilde.
+
 Install the DDBJ tools before the `validate` step. For custom Java/cache settings,
 pass `--config your_config.toml`; explicit `validate` requests both tools even if
 pipeline validation is disabled. Its logs and results are written beside the
