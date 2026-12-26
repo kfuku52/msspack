@@ -14,6 +14,7 @@ from msspack.database_lock import (
     _assert_regular_file_or_absent,
     acquire_database_lock,
 )
+from msspack.utils import MSSPackError
 
 
 class DatabaseLockTests(unittest.TestCase):
@@ -347,6 +348,21 @@ class DatabaseLockRecoveryTests(unittest.TestCase):
             clock.fromtimestamp.side_effect = OverflowError
             timeout = self._assert_waits(json.dumps(self.owner).encode(), "host=test, pid=123")
             self.assertIn("last_update=unknown", timeout)
+
+    def test_hard_linked_recovery_guard_leaves_dead_owner_in_place(self) -> None:
+        self.alive.return_value = False
+        record = json.dumps(self.owner)
+        self.lock.write_text(record)
+        guard = self.lock.with_name(self.lock.name + ".recovery")
+        guard.hardlink_to(self.lock)
+        with (
+            self.assertRaises(MSSPackError) as error,
+            acquire_database_lock(self.lock, label="database", settings=self.settings),
+        ):
+            self.fail("recovered using an aliased guard")
+        self.assertIn(str(guard), str(error.exception))
+        self.assertTrue(guard.samefile(self.lock))
+        self.assertEqual(self.lock.read_text(), record)
 
     def test_recovers_legacy_dead_pid_and_reused_pid_after_reboot(self) -> None:
         for owner, alive in (

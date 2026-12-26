@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO, Literal, TextIO
 
@@ -29,26 +29,58 @@ class CommandExecutionError(MSSPackError):
         super().__init__(f"Command failed with exit code {returncode}: {shell_join(command)}")
 
 
+def _require_lock_file(path: Path, info: os.stat_result) -> None:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise MSSPackError(f"Lock must be a regular file with a single link: {path}")
+
+
+def _open_lock_file(path: Path) -> int:
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        # Never create through a dangling link, even without O_NOFOLLOW.
+        with suppress(FileExistsError):
+            return os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o666)
+        info = path.lstat()  # Another writer created the lock first.
+    _require_lock_file(path, info)
+    return os.open(path, flags)
+
+
+def _try_lock_descriptor(descriptor: int) -> bool:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK, errno.EWOULDBLOCK):
+            return False
+        raise
+    return True
+
+
 @contextmanager
 def try_file_lock(path: Path) -> Iterator[bool]:
-    """Try a nonblocking OS lock; closing the handle releases it after a crash."""
-    with path.open("a+b") as handle:
+    """Hold a nonblocking OS lock on a persistent file, yielding False on contention."""
+    with ExitStack() as cleanup:
         try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            descriptor = _open_lock_file(path)
+            cleanup.callback(os.close, descriptor)
+            opened = os.fstat(descriptor)
+            _require_lock_file(path, opened)
+            acquired = _try_lock_descriptor(descriptor)
+            current = path.lstat()
+            _require_lock_file(path, current)
+            if not os.path.samestat(opened, current):
+                raise MSSPackError(f"Lock file changed during acquisition: {path}")
         except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                raise
-            yield False
-        else:
-            yield True
+            raise MSSPackError(f"Could not lock {path}: {exc}") from exc
+        yield acquired
 
 
 def expand_user_path(value: str | Path) -> Path:

@@ -204,6 +204,20 @@ class ToolInstallTests(unittest.TestCase):
         self.assertEqual(replacement, list_installed(self.cache)["ume"])
         self.assertFalse(previous.exists())
 
+    def test_reinstall_rejects_symlink_lock_before_download(self) -> None:
+        lock = self.original.root.parent / ".install.lock"
+        target = self.cache / "unrelated"
+        target.write_bytes(b"existing")
+        lock.unlink()
+        lock.symlink_to(target)
+        self.download.reset_mock()
+        with self.assertRaises(MSSPackError) as error:
+            install_component("ume", cache_dir=self.cache, reinstall=True)
+        self.assertIn(str(lock), str(error.exception))
+        self.download.assert_not_called()
+        self.assertTrue(lock.is_symlink())
+        self.assertEqual(target.read_bytes(), b"existing")
+
     def test_reinstall_excludes_other_writers_and_keeps_old_install_visible(self) -> None:
         def unpack(archive: Path, destination: Path) -> Path:
             self.assertEqual(list_installed(self.cache).get("ume"), self.original)

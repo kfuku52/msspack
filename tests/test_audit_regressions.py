@@ -826,6 +826,19 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
                 repaired = result.pipeline.intermediate / "04.gff.semicolons-fixed.gff"
                 self.assertIn("Note=alpha.beta", repaired.read_text())
 
+    def test_pack_rejects_dangling_output_lock_without_creating_target(self) -> None:
+        output = self.base.resolve() / "build/Fixture"
+        output.mkdir(parents=True)
+        lock = output / ".msspack-output.lock"
+        target = self.base / "unrelated"
+        lock.symlink_to(target)
+        with self.assertRaises(MSSPackError) as error:
+            run_pipeline(self.config, validate=False)
+        self.assertIn(str(lock), str(error.exception))
+        self.assertFalse(target.exists())
+        self.assertTrue(lock.is_symlink())
+        self.assertEqual(list(output.iterdir()), [lock])
+
     def test_output_lock_excludes_threads_across_nested_alias_and_releases_on_error(self) -> None:
         root = self.base.resolve()
         alias = root / "alias"

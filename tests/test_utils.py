@@ -12,8 +12,72 @@ from msspack.utils import (
     default_cache_dir,
     expand_path,
     link_or_copy,
+    try_file_lock,
     which,
 )
+
+
+class FileLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.lock = Path(self.enterContext(tempfile.TemporaryDirectory())) / "writer.lock"
+
+    def test_contention_and_reuse_preserve_existing_lock_file(self) -> None:
+        self.lock.write_bytes(b"existing")
+        original = self.lock.stat()
+        with try_file_lock(self.lock) as acquired:
+            self.assertTrue(acquired)
+            with try_file_lock(self.lock) as competing:
+                self.assertFalse(competing)
+        with try_file_lock(self.lock) as acquired:
+            self.assertTrue(acquired)
+        self.assertTrue(os.path.samestat(original, self.lock.stat()))
+        self.assertEqual(self.lock.read_bytes(), b"existing")
+
+    def test_open_permission_error_is_not_contention(self) -> None:
+        with (
+            patch("msspack.utils.os.open", side_effect=PermissionError(errno.EACCES, "denied")),
+            self.assertRaises(MSSPackError) as error,
+            try_file_lock(self.lock),
+        ):
+            self.fail("entered with an inaccessible lock")
+        self.assertIn(str(self.lock), str(error.exception))
+
+    def test_rejects_special_entries_before_open(self) -> None:
+        self.lock.mkdir()
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.lock.with_suffix(".fifo"))
+        for lock in self.lock.parent.iterdir():
+            with self.subTest(lock=lock):
+                with (
+                    patch("msspack.utils.os.open", side_effect=AssertionError("opened special file")),
+                    self.assertRaises(MSSPackError) as error,
+                    try_file_lock(lock),
+                ):
+                    self.fail("entered with a special lock file")
+                self.assertIn(str(lock), str(error.exception))
+
+    @unittest.skipIf(os.name == "nt", "POSIX flock")
+    def test_rechecks_identity_after_locking_and_releases_original(self) -> None:
+        import fcntl
+
+        original = self.lock.with_suffix(".original")
+        flock = fcntl.flock
+
+        def replace_after_lock(fd, flags):
+            flock(fd, flags)
+            self.lock.rename(original)
+            self.lock.write_bytes(b"replacement")
+
+        with (
+            patch("fcntl.flock", side_effect=replace_after_lock),
+            self.assertRaises(MSSPackError) as error,
+            try_file_lock(self.lock),
+        ):
+            self.fail("entered with a replaced lock")
+        self.assertIn(str(self.lock), str(error.exception))
+        self.assertEqual(self.lock.read_bytes(), b"replacement")
+        with try_file_lock(original) as acquired:
+            self.assertTrue(acquired)
 
 
 class UtilsTests(unittest.TestCase):

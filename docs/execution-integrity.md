@@ -81,6 +81,14 @@ Nested stages in a single operation share the lock, and the OS releases it after
 a process exits. Run independent projects with different output directories;
 database sharing continues to use separate database locks.
 
+Output locks, tool installation locks (`.install.lock`) and database recovery
+guards (`*.lock.recovery`) stay in place for reuse. Each must be a regular file
+with a single hard link. A symbolic link (including a dangling one), an extra
+hard link or a special file stops the operation and the error names the lock.
+Writers check that the path still names the opened file after locking. Keep
+lock files in place while writers are active, as this check cannot prevent
+later replacements.
+
 ### Editing a config during a command
 
 Project writers keep the TOML bytes they parsed, the resolved config path and
