@@ -20,7 +20,7 @@ from .utils import MSSPackError, ensure_dir, try_file_lock
 P = ParamSpec("P")
 T = TypeVar("T")
 _guard = threading.Lock()
-_locks: dict[Path, threading.RLock] = {}
+_locks: set[Path] = set()
 _local = threading.local()
 
 
@@ -28,16 +28,17 @@ _local = threading.local()
 def output_directory_lock(root: Path) -> Iterator[None]:
     """Fail promptly on another writer; nested operations in one thread are allowed."""
     root = root.resolve()
-    with _guard:
-        lock = _locks.setdefault(root, threading.RLock())
-    if not lock.acquire(blocking=False):
-        raise MSSPackError(f"Another operation is writing output directory: {root}")
     held: set[Path] = getattr(_local, "held", set())
+    if root in held:
+        yield
+        return
     _local.held = held
+    # Reserve the root from before OS lock acquisition until after its release.
+    with _guard:
+        if root in _locks:
+            raise MSSPackError(f"Another operation is writing output directory: {root}")
+        _locks.add(root)
     try:
-        if root in held:
-            yield
-            return
         ensure_dir(root)
         with try_file_lock(root / ".msspack-output.lock") as acquired:
             if not acquired:
@@ -48,7 +49,8 @@ def output_directory_lock(root: Path) -> Iterator[None]:
             finally:
                 held.remove(root)
     finally:
-        lock.release()
+        with _guard:
+            _locks.remove(root)
 
 
 def locked_output(function: Callable[P, T]) -> Callable[P, T]:

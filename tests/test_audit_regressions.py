@@ -7,9 +7,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+from msspack import output_state
 from msspack.annotation_taxonomy import discover_busco_summary_paths
 from msspack.busco_state import busco_results_available
 from msspack.config import ConfigError, load_config
@@ -529,6 +531,36 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
                 result = run_all(self.config, run_busco=False, validate=False, write_report=False)
                 repaired = result.pipeline.intermediate / "04.gff.semicolons-fixed.gff"
                 self.assertIn("Note=alpha.beta", repaired.read_text())
+
+    def test_output_lock_excludes_threads_across_nested_alias_and_releases_on_error(self) -> None:
+        root = self.base.resolve()
+        alias = root / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+
+        def write(path: Path) -> None:
+            with output_directory_lock(path):
+                pass
+
+        with ThreadPoolExecutor(1) as worker:
+            with self.assertRaisesRegex(RuntimeError, "writer failed"):
+                with output_directory_lock(root):
+                    with patch.object(output_state, "try_file_lock") as os_lock:
+                        write(alias)
+                        with self.assertRaisesRegex(MSSPackError, "Another operation"):
+                            worker.submit(write, alias).result(timeout=5)
+                        os_lock.assert_not_called()
+                    worker.submit(write, root / "independent").result(timeout=5)
+                    raise RuntimeError("writer failed")
+            self.assertNotIn(root, output_state._locks)
+            worker.submit(write, alias).result(timeout=5)
+        self.assertNotIn(root, output_state._locks)
+        self.assertNotIn(root / "independent", output_state._locks)
+
+    def test_output_lock_discards_reservation_if_setup_fails(self) -> None:
+        root = self.config.resolve()
+        with self.assertRaises(FileExistsError), output_directory_lock(root):
+            self.fail("A file cannot be an output directory")
+        self.assertNotIn(root, output_state._locks)
 
     def test_output_lock_excludes_other_process_and_releases_on_failure(self) -> None:
         code = (

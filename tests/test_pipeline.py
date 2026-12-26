@@ -17,6 +17,28 @@ from msspack.utils import MSSPackError
 
 
 class PipelineCacheTests(unittest.TestCase):
+    def test_fingerprint_cache_evicts_cold_paths_and_reuses_hot_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cold, hot, alias = base / "cold", base / "hot", base / "alias"
+            cold.write_bytes(b"old input")
+            hot.write_bytes(b"shared input")
+            alias.symlink_to(hot)
+            original = execution._fingerprint(cold)
+            shared = execution._fingerprint(hot)
+            for i in range(1024):
+                path = base / str(i)
+                path.touch()
+                execution._fingerprint(path)
+                if i % 128 == 0:
+                    self.assertEqual(execution._fingerprint(hot), shared)
+
+            with patch.object(execution, "file_digest", wraps=execution.file_digest) as digest:
+                self.assertEqual(execution._fingerprint(alias), shared)
+                digest.assert_not_called()
+                self.assertEqual(execution._fingerprint(cold), original)
+                digest.assert_called_once_with(cold.resolve())
+
     def test_source_change_during_action_rejects_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

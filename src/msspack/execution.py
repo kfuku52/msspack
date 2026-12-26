@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 from .utils import MSSPackError, file_digest, which, write_text
@@ -21,7 +21,6 @@ STAGE_CACHE_DIR = ".msspack-cache"
 SYSTEM_ALIASES = {
     Path("/") / name: Path("/private") / name for name in ("tmp", "var", "etc")
 } if sys.platform == "darwin" else {}
-_FILE_FINGERPRINT_CACHE: dict[tuple[str, int, int, int], dict[str, object]] = {}
 
 
 @dataclass
@@ -84,28 +83,25 @@ def path_list(*items: object) -> list[Path]:
     return paths
 
 
+@lru_cache(maxsize=1024)
+def _cached_file_digest(path: str, size: int, mtime_ns: int, ctime_ns: int) -> str:
+    """Reuse hashes by resolved path and stat identity, bounding old paths and revisions."""
+    return file_digest(Path(path))
+
+
 def _fingerprint(path: Path) -> dict[str, object] | None:
     if not path.exists():
         return None
     resolved = path.resolve()
     if resolved.is_file():
         stat = resolved.stat()
-        cache_identity = (
-            str(resolved),
-            stat.st_size,
-            stat.st_mtime_ns,
-            stat.st_ctime_ns,
-        )
-        cached = _FILE_FINGERPRINT_CACHE.get(cache_identity)
-        if cached is not None:
-            return cached
-        result: dict[str, object] = {
+        return {
             "kind": "file",
             "size": stat.st_size,
-            "sha256": file_digest(resolved),
+            "sha256": _cached_file_digest(
+                str(resolved), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+            ),
         }
-        _FILE_FINGERPRINT_CACHE[cache_identity] = result
-        return result
     if resolved.is_dir():
         entries: list[dict[str, object]] = []
         for child in sorted(item for item in resolved.rglob("*") if item.is_file()):
