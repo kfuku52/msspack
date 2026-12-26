@@ -119,6 +119,13 @@ For an existing checkout with valuable build artifacts, perform packaging in a
 scratch copy of the current sources instead of deleting them. Build writes
 `build/`, `dist/`, and package metadata; these are not source changes.
 
+To reproduce [CI's archive tests](.github/workflows/ci.yml), run the source
+distribution step in a disposable development environment. It uninstalls the
+editable package before testing the extracted sources. For the macOS wheel
+steps, start in a fresh environment with `PYTHONPATH` unset. Before running
+the installed demo commands, use `export RUNNER_TEMP="$(mktemp -d)"` and
+`cd "$RUNNER_TEMP"` to leave the checkout.
+
 Version/changelog and clean installation checks are in [RELEASE.md](RELEASE.md).
 A failed or unavailable check is a reported gap, never a reason to weaken CI.
 

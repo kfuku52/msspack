@@ -69,8 +69,26 @@ jobs:
         run: |
           sdist_dir="$(mktemp -d)"
           python -m tarfile -e dist/*.tar.gz "$sdist_dir"
-          sdist_root="$(find "$sdist_dir" -mindepth 1 -maxdepth 1 -type d -print -quit)"
-          (cd "$sdist_root" && PYTHONPATH=src python -m unittest discover -s tests -v)
+          # Keep the dependencies, but remove the editable checkout as a fallback.
+          python -I -m pip uninstall -y msspack
+          cd "$sdist_dir"/msspack-*
+          export PYTHONPATH="$PWD/src"
+          python -P - <<'PY'
+          import unittest
+          from pathlib import Path
+
+          import msspack
+
+          expected = Path.cwd() / "src/msspack/__init__.py"
+          origin = Path(msspack.__file__).resolve() if msspack.__file__ else None
+          if origin != expected:
+              raise SystemExit(f"Expected {expected}, imported {origin}")
+          print(f"Testing {origin}", flush=True)
+          suite = unittest.defaultTestLoader.discover("tests")
+          result = unittest.TextTestRunner(verbosity=2, warnings="default").run(suite)
+          if not result.testsRun or not result.wasSuccessful():
+              raise SystemExit(1)
+          PY
 
   minimum-dependencies:
     runs-on: ubuntu-latest
@@ -125,6 +143,8 @@ jobs:
   macos-core:
     runs-on: macos-latest
     timeout-minutes: 20
+    env:
+      PYTHONPATH: ""
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,10 +156,32 @@ jobs:
         run: |
           python -m pip install build
           python -m build --wheel
-          python -m pip install dist/*.whl
+          python -I -m pip install dist/*.whl
       - name: Run core regressions against installed wheel
-        run: python -m unittest discover -s tests -v
+        run: |
+          # The benchmark helper adds its sibling src directory to sys.path.
+          wheel_tests="$(mktemp -d)"
+          cp -R tests scripts examples "$wheel_tests/"
+          cd "$wheel_tests"
+          python -I - <<'PY'
+          import sysconfig
+          import unittest
+          from pathlib import Path
+
+          import msspack
+
+          expected = Path(sysconfig.get_path("purelib")).resolve() / "msspack/__init__.py"
+          origin = Path(msspack.__file__).resolve() if msspack.__file__ else None
+          if origin != expected:
+              raise SystemExit(f"Expected {expected}, imported {origin}")
+          print(f"Testing {origin}", flush=True)
+          suite = unittest.defaultTestLoader.discover("tests")
+          result = unittest.TextTestRunner(verbosity=2, warnings="default").run(suite)
+          if not result.testsRun or not result.wasSuccessful():
+              raise SystemExit(1)
+          PY
       - name: Run installed demo
+        working-directory: ${{ runner.temp }}
         run: |
           msspack demo --output "$RUNNER_TEMP/msspack-demo"
           msspack run --config "$RUNNER_TEMP/msspack-demo/config.toml" --no-busco --no-validate
