@@ -1,10 +1,12 @@
+import csv
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from msspack import submission_update
 from msspack.cli import main
-from msspack.submission_update import prepare_update
 from msspack.utils import MSSPackError
 
 
@@ -40,7 +42,7 @@ class SubmissionUpdateTests(unittest.TestCase):
         )
 
     def run_update(self, **kwargs: bool) -> Path:
-        return prepare_update(
+        return submission_update.prepare_update(
             ann_path=self.ann, fasta_path=self.fasta, mapping_path=self.mapping,
             output_dir=self.output, **kwargs,
         )
@@ -75,6 +77,65 @@ class SubmissionUpdateTests(unittest.TestCase):
         self.run_update()
         with self.assertRaisesRegex(MSSPackError, "already exists"):
             self.run_update()
+
+    def test_refuses_dangling_output_link_before_reading_mapping(self) -> None:
+        target = self.base / "missing"
+        self.output.symlink_to(target, target_is_directory=True)
+        self.mapping.unlink()
+        with self.assertRaisesRegex(MSSPackError, "already exists"):
+            self.run_update()
+        self.assertEqual(self.output.readlink(), target)
+        self.assertFalse(target.exists())
+
+    def test_refuses_output_created_during_staging(self) -> None:
+        rewrite = submission_update._rewrite_fasta
+
+        def create_output(*args, **kwargs):
+            result = rewrite(*args, **kwargs)
+            self.output.mkdir()
+            return result
+
+        with patch.object(submission_update, "_rewrite_fasta", create_output):
+            with self.assertRaisesRegex(MSSPackError, "already exists"):
+                self.run_update()
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(list(self.base.glob(".msspack-update-*")), [])
+
+    def test_quoted_mapping_with_crlf_and_no_final_newline(self) -> None:
+        text = self.mapping.read_text().replace('\tscaffold1\n', '\t"scaff""oldé"')
+        self.mapping.write_text(text, encoding="utf-8", newline="\r\n")
+        self.run_update()
+        ann = (self.output / "update.ann.txt").read_text(encoding="utf-8")
+        self.assertIn('\tsubmitter_seqid\tscaff"oldé\n', ann)
+
+    def test_mapping_errors_identify_file_without_publishing(self) -> None:
+        prefix = self.mapping.read_bytes().rsplit(b"\t", 1)[0] + b"\t"
+        for case, data, line in (
+            ("header", b'"entry"x', 1),
+            ("unterminated", prefix + b'"scaffold1', 2),
+            ("trailing-junk", prefix + b'"scaffold"1', 2),
+            ("multiline", prefix + b'"scaffold\n1', 3),
+            ("nul", prefix + b"scaff\x00old1", 2),
+            ("delete", prefix + b"scaffold\x7f", 2),
+            ("quoted-tab", prefix + b'"scaff\told1"', 2),
+            ("oversized", prefix + b"x" * (csv.field_size_limit() + 1), 2),
+            ("bad-accession", prefix.replace(b"BAAGII010000001", b"x" * 4096) + b"id", 2),
+            ("encoding", prefix + b"x" * 9000 + b"\n\xff", None),
+        ):
+            with self.subTest(case=case):
+                self.output = self.base / case
+                self.mapping.write_bytes(data)
+                with self.assertRaises(MSSPackError) as caught:
+                    self.run_update()
+                message = str(caught.exception)
+                self.assertLess(len(message), len(str(self.mapping)) + 200)
+                self.assertIn(str(self.mapping), message)
+                if line is None:
+                    self.assertIn("UTF-8", message)
+                    self.assertNotIn("line ", message)
+                else:
+                    self.assertIn(f"line {line}", message)
+                self.assertFalse(self.output.exists())
 
     def test_rejects_incomplete_or_duplicate_mapping(self) -> None:
         for extra in (
