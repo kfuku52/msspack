@@ -58,9 +58,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "components",
         nargs="*",
         default=["parser", "transchecker"],
-        help="components to install",
+        help="parser, transchecker or ume (case-insensitive, default: parser transchecker)",
     )
-    tools_install.add_argument("--reinstall", action="store_true")
+    tools_install.add_argument(
+        "--reinstall", action="store_true",
+        help="download again and replace each installation after verification",
+    )
     tools_install.add_argument("--cache-dir")
 
     tools_list = tools_subparsers.add_parser("list", help="show installed DDBJ tools")
@@ -253,7 +256,7 @@ def _handle_doctor(args: argparse.Namespace) -> int:
 
 
 def _handle_tools(args: argparse.Namespace) -> int:
-    from .ddbj_tools import DDBJ_LICENSE_URL, install_component, list_installed
+    from .ddbj_tools import DDBJ_LICENSE_URL, install_component, list_installed, normalize_component
 
     if args.tools_command == "install":
         print(
@@ -261,7 +264,8 @@ def _handle_tools(args: argparse.Namespace) -> int:
             f"is subject to the DDBJ agreement: {DDBJ_LICENSE_URL}",
             file=sys.stderr,
         )
-        for component in args.components:
+        components = [normalize_component(name) for name in args.components]
+        for component in components:
             item = install_component(
                 component,
                 cache_dir=args.cache_dir,

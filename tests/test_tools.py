@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import shutil
 import tarfile
 import tempfile
 import unittest
@@ -25,6 +26,121 @@ from msspack.ddbj_tools import (
 )
 
 FAKE_ARCHIVE_SHA256 = hashlib.sha256(b"archive").hexdigest()
+
+
+class ToolInstallTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cache = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.archive = "UME_unix_V9.99.zip"
+        self.enterContext(patch("msspack.ddbj_tools.fetch_index_html", return_value=self.archive))
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("UME/UME.sh", "#!/bin/sh\n")
+            archive.writestr("UME/helper", "fixture")
+        self.digest = hashlib.sha256(data.getvalue()).hexdigest()
+        self.enterContext(
+            patch.dict("msspack.ddbj_tools.TRUSTED_ARCHIVE_SHA256", {self.archive: self.digest})
+        )
+        self.download = self.enterContext(
+            patch("urllib.request.urlopen", side_effect=lambda *a, **kw: io.BytesIO(data.getvalue()))
+        )
+        self.original = install_component("uMe", cache_dir=self.cache)
+
+    def test_reinstall_preserves_previous_install_on_preparation_failure(self) -> None:
+        for step in ("_download", "_unpack", "_write_installation_metadata"):
+            with self.subTest(step=step):
+                with (
+                    patch(f"msspack.ddbj_tools.{step}", side_effect=OSError("failed")),
+                    self.assertRaisesRegex(OSError, "failed"),
+                ):
+                    install_component("ume", cache_dir=self.cache, reinstall=True)
+                self.assertEqual(list_installed(self.cache).get("ume"), self.original)
+
+    def test_reinstall_rechecks_cached_archive_before_replacement(self) -> None:
+        (self.cache / "downloads" / self.archive).write_bytes(b"changed")
+        with patch("msspack.ddbj_tools._download"), self.assertRaisesRegex(
+            MSSPackError, "Checksum mismatch for cached archive"
+        ):
+            install_component("ume", cache_dir=self.cache, reinstall=True)
+        self.assertEqual(list_installed(self.cache).get("ume"), self.original)
+
+    def test_missing_executable_never_publishes_a_partial_install(self) -> None:
+        def incomplete(archive: Path, destination: Path) -> Path:
+            extracted = _unpack(archive, destination)
+            (extracted / "UME.sh").unlink()
+            return extracted
+
+        empty = self.cache / "empty"
+        with patch("msspack.ddbj_tools._unpack", side_effect=incomplete):
+            for cache in (empty, self.cache):
+                with self.assertRaisesRegex(MSSPackError, "UME.sh"):
+                    install_component("ume", cache_dir=cache, reinstall=True)
+        self.assertFalse((empty / self.original.root.relative_to(self.cache)).exists())
+        self.assertEqual(list_installed(self.cache).get("ume"), self.original)
+
+    def test_failed_switch_restores_previous_install_and_allows_retry(self) -> None:
+        root = self.original.root
+        rename = Path.rename
+
+        def fail_switch(source: Path, target: Path) -> Path:
+            if target == root and source.parent != root.parent:
+                self.assertTrue(source.is_relative_to(root.parent))
+                self.assertIsNotNone(read_installation_metadata(source))
+                raise OSError("switch failed")
+            return rename(source, target)
+
+        with patch.object(Path, "rename", fail_switch), self.assertRaisesRegex(
+            OSError, "switch failed"
+        ):
+            install_component("ume", cache_dir=self.cache, reinstall=True)
+        self.assertEqual(list_installed(self.cache).get("ume"), self.original)
+        replacement = install_component("ume", cache_dir=self.cache, reinstall=True)
+        self.assertEqual(replacement, list_installed(self.cache)["ume"])
+        self.assertEqual([p for p in root.parent.iterdir() if p.is_dir()], [root])
+
+    def test_failed_rollback_leaves_previous_install_recoverable(self) -> None:
+        root = self.original.root
+        rename = Path.rename
+
+        def fail_publication_and_rollback(source: Path, target: Path) -> Path:
+            if target == root:
+                raise OSError("cannot rename")
+            return rename(source, target)
+
+        with patch.object(Path, "rename", fail_publication_and_rollback), self.assertRaisesRegex(
+            OSError, "cannot rename"
+        ):
+            install_component("ume", cache_dir=self.cache, reinstall=True)
+        self.download.reset_mock()
+        self.assertEqual(install_component("ume", cache_dir=self.cache), self.original)
+        self.download.assert_not_called()
+
+    def test_reinstall_after_interrupted_backup_cleanup(self) -> None:
+        root = self.original.root
+        previous = root.with_name(f".previous-{root.name}")
+        shutil.copytree(root, previous)
+        replacement = install_component("ume", cache_dir=self.cache, reinstall=True)
+        self.assertEqual(replacement, list_installed(self.cache)["ume"])
+        self.assertFalse(previous.exists())
+
+    def test_reinstall_excludes_other_writers_and_keeps_old_install_visible(self) -> None:
+        def unpack(archive: Path, destination: Path) -> Path:
+            self.assertEqual(list_installed(self.cache).get("ume"), self.original)
+            with self.assertRaisesRegex(MSSPackError, "Another"):
+                install_component("UME", cache_dir=self.cache)
+            return _unpack(archive, destination)
+
+        self.assertEqual(install_component("ume", cache_dir=self.cache), self.original)
+        self.assertEqual(self.download.call_count, 1)
+        with patch("msspack.ddbj_tools._unpack", side_effect=unpack):
+            installed = install_component("ume", cache_dir=self.cache, reinstall=True)
+        self.assertEqual(self.download.call_count, 2)
+        self.assertEqual(installed, require_installed(["UME"], cache_dir=self.cache)["ume"])
+        metadata = read_installation_metadata(installed)
+        self.assertEqual(metadata["root"], str(self.original.root))
+        self.assertEqual(metadata["executable"], str(self.original.executable))
+        self.assertEqual(metadata["download"]["sha256"], self.digest)
+        self.assertTrue(metadata["download"]["checksum_verified"])
 
 
 class ToolResolutionTests(unittest.TestCase):

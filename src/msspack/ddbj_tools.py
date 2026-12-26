@@ -25,6 +25,7 @@ from .utils import (
     file_digest,
     link_or_copy,
     run_command,
+    try_file_lock,
     write_text,
 )
 
@@ -65,6 +66,13 @@ _PATTERNS = {
     "parser": re.compile(r"(Parser_V(?P<version>[\d.]+)\.tar\.gz)"),
     "transchecker": re.compile(r"(transChecker_V(?P<version>[\d.]+)\.tar\.gz)"),
 }
+
+
+def normalize_component(component: str) -> str:
+    component = component.lower()
+    if component not in _PATTERNS:
+        raise MSSPackError(f"Unsupported component: {component}")
+    return component
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -280,6 +288,7 @@ def _write_installation_metadata(
     version: str,
     archive_name: str,
     root: Path,
+    final_root: Path,
     archive_path: Path | None,
 ) -> dict[str, object]:
     installation = ToolInstallation(
@@ -288,6 +297,10 @@ def _write_installation_metadata(
         archive_name=archive_name,
         root=root,
     )
+    if not installation.executable.is_file():
+        raise MSSPackError(
+            f"Missing DDBJ tool executable in {archive_name}: {installation.executable.name}"
+        )
     archive_metadata = None
     if archive_path is not None:
         archive_metadata = _read_json(_download_metadata_path(archive_path))
@@ -295,8 +308,8 @@ def _write_installation_metadata(
         "component": component,
         "version": version,
         "archive_name": archive_name,
-        "root": str(root),
-        "executable": str(installation.executable),
+        "root": str(final_root),
+        "executable": str(final_root / installation.executable.name),
         "executable_sha256": file_digest(installation.executable),
         "installation_tree_sha256": _installation_tree_sha256(root),
         "installed_at": _iso_utc_now(),
@@ -335,6 +348,22 @@ def _unpack(archive_path: Path, destination: Path) -> Path:
     return entries[0]
 
 
+def _publish_installation(candidate: Path, root: Path, previous: Path) -> None:
+    # Both directories can remain if a prior switch finished but cleanup stopped.
+    if previous.exists() and root.exists():
+        shutil.rmtree(previous)
+    try:
+        if root.exists():
+            root.rename(previous)
+        candidate.rename(root)
+    except BaseException:
+        if previous.exists() and not root.exists():
+            previous.rename(root)
+        raise
+    if previous.exists():
+        shutil.rmtree(previous)
+
+
 def install_component(
     component: str,
     *,
@@ -346,9 +375,7 @@ def install_component(
             "Automated DDBJ validation-tool installation supports Linux and macOS only. "
             "Use WSL on Windows, or install and run the DDBJ Windows tools separately."
         )
-    component = component.lower()
-    if component not in _PATTERNS:
-        raise MSSPackError(f"Unsupported component: {component}")
+    component = normalize_component(component)
 
     resolved = resolve_latest_archives(fetch_index_html())
     if component not in resolved:
@@ -361,40 +388,51 @@ def install_component(
             f"DDBJ archive {archive_name} has no trusted checksum in this msspack release. "
             "Upgrade msspack after the new tool release has been reviewed."
         )
-    root = cache_root(cache_dir) / "ddbj-tools" / component / version
-    if root.exists() and not reinstall and _is_valid_installation(root, component):
-        metadata = read_installation_metadata(root)
-        assert metadata is not None
-        return ToolInstallation(component, version, archive_name, root, metadata)
+    cache = cache_root(cache_dir)
+    parent = ensure_dir(cache / "ddbj-tools" / component)
+    root = parent / version
+    with try_file_lock(parent / ".install.lock") as acquired:
+        if not acquired:
+            raise MSSPackError(f"Another installation of {component} is in progress in {parent}")
 
-    if root.exists():
-        shutil.rmtree(root)
+        # Keep the backup outside temporary storage, even if rollback itself fails.
+        previous = parent / f".previous-{version}"
+        if previous.exists() and not root.exists():
+            previous.rename(root)
+        if not reinstall and _is_valid_installation(root, component):
+            metadata = read_installation_metadata(root)
+            assert metadata is not None
+            return ToolInstallation(component, version, archive_name, root, metadata)
+        if root.is_symlink() or (root.exists() and not root.is_dir()):
+            raise MSSPackError(f"Refusing to replace a non-directory tool installation: {root}")
 
-    archive_path = cache_root(cache_dir) / "downloads" / archive_name
-    _download(
-        f"{DDBJ_TOOL_INDEX}{archive_name}",
-        archive_path,
-        expected_sha256=expected_sha256,
-    )
-    actual_sha256 = file_digest(archive_path)
-    if actual_sha256 != expected_sha256:
-        raise MSSPackError(
-            f"Checksum mismatch for cached archive {archive_name}: expected {expected_sha256}, "
-            f"got {actual_sha256}"
+        archive_path = cache / "downloads" / archive_name
+        _download(
+            f"{DDBJ_TOOL_INDEX}{archive_name}",
+            archive_path,
+            expected_sha256=expected_sha256,
         )
+        actual_sha256 = file_digest(archive_path)
+        if actual_sha256 != expected_sha256:
+            raise MSSPackError(
+                f"Checksum mismatch for cached archive {archive_name}: expected {expected_sha256}, "
+                f"got {actual_sha256}"
+            )
 
-    with TemporaryDirectory(prefix=f"msspack-{component}-") as tmp_dir:
-        extracted_root = _unpack(archive_path, Path(tmp_dir))
-        ensure_dir(root.parent)
-        shutil.move(str(extracted_root), str(root))
-
-    metadata = _write_installation_metadata(
-        component=component,
-        version=version,
-        archive_name=archive_name,
-        root=root,
-        archive_path=archive_path,
-    )
+        with TemporaryDirectory(dir=parent, prefix=".install-") as tmp_dir:
+            staging = Path(tmp_dir)
+            candidate = _unpack(archive_path, staging).rename(staging / version)
+            metadata = _write_installation_metadata(
+                component=component,
+                version=version,
+                archive_name=archive_name,
+                root=candidate,
+                final_root=root,
+                archive_path=archive_path,
+            )
+            if not _is_valid_installation(candidate, component):
+                raise MSSPackError(f"Invalid DDBJ tool installation from {archive_name}")
+            _publish_installation(candidate, root, previous)
     return ToolInstallation(component, version, archive_name, root, metadata)
 
 

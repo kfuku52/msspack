@@ -516,6 +516,22 @@ finally:
         )
         self.assertIn("DDBJ agreement", stderr.getvalue())
 
+    def test_tools_install_checks_all_names_before_reinstalling(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("msspack.ddbj_tools.install_component") as install,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            result = main(["tools", "install", "--reinstall", "ParSER", "unknown"])
+
+        self.assertEqual(result, 1)
+        install.assert_not_called()
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("DDBJ agreement", stderr.getvalue())
+        self.assertIn("Unsupported component: unknown", stderr.getvalue())
+
     def test_main_internal_remove_trailing_ns_runs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             base = Path(tmp_dir)

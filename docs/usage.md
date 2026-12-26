@@ -138,6 +138,13 @@ and set it as `tools.cache_dir` in the TOML. The default is
 `~/Library/Caches/msspack` on macOS, or `$XDG_CACHE_HOME/msspack` on Linux when
 XDG_CACHE_HOME is absolute (otherwise `~/.cache/msspack`).
 
+`tools install` checks all component names before downloading. Names are
+case-insensitive and default to `parser transchecker`. You can also request `ume`.
+The command reuses a valid installation unless you pass `--reinstall`. Each
+component is replaced separately, after its archive, files and metadata pass
+verification. If another installation of the same component is in progress in
+that cache, wait for it to finish and retry.
+
 `validate --ann FILE --fasta FILE` always requests **both** DDBJ tools, even if
 `--config` disables pipeline validation. Its optional config supplies Java/cache
 settings; without it, platform cache and `java` with a `16G` heap are used.
