@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ from .config import MSSPackConfig, load_config
 from .ddbj_tools import ToolInstallation, require_installed, run_parser, run_transchecker
 from .execution import (
     NamedJob,
+    _cache_state_path,
     append_job_if_needed,
     command_fingerprint,
     module_origin,
@@ -253,8 +255,8 @@ class ValidationArtifacts:
         return cls(
             ann_path=ann_path,
             fasta_path=fasta_path,
-            logs_dir=ensure_dir(base / "logs"),
-            output_dir=ensure_dir(base / "validation"),
+            logs_dir=base / "logs",
+            output_dir=base / "validation",
         )
 
     @property
@@ -284,6 +286,14 @@ class ValidationArtifacts:
     @property
     def validation_summary(self) -> Path:
         return self.output_dir / "ddbj-validation-summary.json"
+
+    @property
+    def parser_outputs(self) -> list[Path]:
+        return [self.parser_log, self.parser_result]
+
+    @property
+    def transchecker_outputs(self) -> list[Path]:
+        return [self.transchecker_log, self.aa_fasta, self.nuc_fasta, self.transchecker_result]
 
     def result_paths(
         self,
@@ -693,7 +703,7 @@ def _build_validation_jobs(
         append_job_if_needed(
             jobs,
             name="parser",
-            outputs=[artifacts.parser_log, artifacts.parser_result],
+            outputs=artifacts.parser_outputs,
             dependencies=path_list(
                 artifacts.ann_path,
                 artifacts.fasta_path,
@@ -721,12 +731,7 @@ def _build_validation_jobs(
         append_job_if_needed(
             jobs,
             name="transchecker",
-            outputs=[
-                artifacts.transchecker_log,
-                artifacts.aa_fasta,
-                artifacts.nuc_fasta,
-                artifacts.transchecker_result,
-            ],
+            outputs=artifacts.transchecker_outputs,
             dependencies=path_list(
                 artifacts.ann_path,
                 artifacts.fasta_path,
@@ -782,17 +787,56 @@ def run_validation(
     )
 
 
+def _validation_input(value: str | Path) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise MSSPackError(f"Expected a regular validation input file: {path}")
+    return path.resolve()
+
+
+def _check_standalone_outputs(artifacts: ValidationArtifacts, config_path: Path | None) -> None:
+    inputs = path_list(artifacts.ann_path, artifacts.fasta_path, config_path)
+
+    def check(path: Path, *, directory: bool = False) -> None:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        if directory:
+            if not stat.S_ISDIR(info.st_mode) or path.resolve() != path:
+                raise MSSPackError(f"Expected a validation directory without redirection: {path}")
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise MSSPackError(f"Expected a regular validation output without links: {path}")
+        elif any(path.samefile(source) for source in inputs):
+            raise MSSPackError(f"Refusing to overwrite a validation input: {path}")
+
+    # Check parents before resolving job outputs for their cache identities.
+    check(artifacts.logs_dir, directory=True)
+    check(artifacts.output_dir, directory=True)
+    check(artifacts.validation_summary)
+    for outputs in (artifacts.parser_outputs, artifacts.transchecker_outputs):
+        for output in outputs:
+            check(output)
+        state = _cache_state_path(outputs)
+        check(state.parent, directory=True)
+        check(state)
+
+
 def validate_existing(
     *,
     config_file: str | Path | None,
     ann_path: str | Path,
     fasta_path: str | Path,
 ) -> dict[str, Path]:
-    config = load_config(config_file) if config_file else None
+    artifacts = ValidationArtifacts.for_existing_submission(
+        ann_path=_validation_input(ann_path),
+        fasta_path=_validation_input(fasta_path),
+    )
+    config_path = _validation_input(config_file) if config_file is not None else None
+    # Even a failed tool lookup writes a summary once run_validation starts.
+    _check_standalone_outputs(artifacts, config_path)
+    config = load_config(config_path) if config_path else None
     return run_validation(
         options=ValidationOptions.for_explicit_validate(config),
-        artifacts=ValidationArtifacts.for_existing_submission(
-            ann_path=Path(ann_path).expanduser().resolve(),
-            fasta_path=Path(fasta_path).expanduser().resolve(),
-        ),
+        artifacts=artifacts,
     )

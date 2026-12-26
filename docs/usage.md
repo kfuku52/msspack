@@ -149,7 +149,14 @@ that cache, wait for it to finish and retry.
 `--config` disables pipeline validation. Its optional config supplies Java/cache
 settings; without it, platform cache and `java` with a `16G` heap are used.
 Standalone validation writes `logs/` and `validation/` beside the resolved
-annotation file, not under `project.output_dir`. It does not upload a submission.
+annotation file regardless of `project.output_dir`. It does not upload a submission.
+
+The annotation, FASTA and optional config must be regular files or symlinks to
+regular files. Before creating directories or looking up tools, `validate`
+rejects redirected output directories, linked or special output files, and
+outputs that would overwrite an input. This check covers logs, tool results,
+translated FASTA files, the summary and both cache records under
+`logs/.msspack-cache/`. Existing regular outputs can be reused.
 
 `doctor --config` requires a BUSCO executable and usable database directory
 when either comparison mode is enabled. The demo config disables DDBJ validation

@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -399,6 +400,8 @@ class ValidationTests(unittest.TestCase):
             config_path = base / "msspack.toml"
             fixture = Path(__file__).parent / "fixtures" / "minimal_pack" / "config.toml"
             config_path.write_text(fixture.read_text(encoding="utf-8"), encoding="utf-8")
+            (base / "sample.ann.txt").touch()
+            (base / "sample.fasta").touch()
 
             with patch("msspack.validation.run_validation", return_value={}) as mocked:
                 validate_existing(
@@ -410,6 +413,150 @@ class ValidationTests(unittest.TestCase):
             options = mocked.call_args.kwargs["options"]
             self.assertTrue(options.run_parser)
             self.assertTrue(options.run_transchecker)
+
+    def _assert_unsafe_destination(
+        self, ann: Path, fasta: Path, destination: Path, config: Path | None = None,
+    ) -> None:
+        before = set(ann.parent.rglob("*"))
+        with patch(
+            "msspack.validation.require_installed", side_effect=MSSPackError("missing tools")
+        ) as lookup, self.assertRaises(MSSPackError) as raised:
+            validate_existing(config_file=config, ann_path=ann, fasta_path=fasta)
+        self.assertEqual(set(ann.parent.rglob("*")), before)
+        lookup.assert_not_called()
+        self.assertIn(str(destination), str(raised.exception))
+
+    def test_validate_existing_protects_inputs_before_failure_summary_or_cleanup(self) -> None:
+        for name in (
+            "ddbj-validation-summary.json", "ddbj-parser-result.json",
+            "ddbj-transchecker-result.json", "transChecker.aa.fasta", "transChecker.nuc.fasta",
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                ann = base / "sample.ann"
+                ann.touch()
+                target = base / "validation" / name
+                target.parent.mkdir()
+                target.write_bytes(b">demo\nATG\n")
+                fasta = base / "sample.fasta"
+                fasta.symlink_to(target)
+                self._assert_unsafe_destination(ann, fasta, target)
+                self.assertEqual(fasta.read_bytes(), b">demo\nATG\n")
+
+    def test_validate_existing_still_records_safe_lookup_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            ann, fasta = base / "sample.ann", base / "sample.fasta"
+            ann.touch()
+            fasta.touch()
+            with patch(
+                "msspack.validation.require_installed", side_effect=MSSPackError("missing tools")
+            ), self.assertRaisesRegex(MSSPackError, "missing tools"):
+                validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
+            summary = load_validation_summary(base / "validation/ddbj-validation-summary.json")
+            assert summary is not None
+            self.assertEqual(summary.status, "failed")
+
+    def test_validate_existing_protects_config_and_linked_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            ann, fasta = base / "sample.ann", base / "sample.fasta"
+            ann.write_bytes(b"annotation")
+            fasta.write_bytes(b"sequence")
+            log = base / "logs/parser.log"
+            log.parent.mkdir()
+            fixture = Path(__file__).parent / "fixtures/minimal_pack/config.toml"
+            log.write_bytes(fixture.read_bytes())
+            config = base / "config.toml"
+            config.symlink_to(log)
+            self._assert_unsafe_destination(ann, fasta, log, config)
+            self.assertEqual(config.read_bytes(), fixture.read_bytes())
+            log.unlink()
+            log.hardlink_to(ann)
+            self._assert_unsafe_destination(ann, fasta, log)
+            self.assertTrue(log.samefile(ann))
+            self.assertEqual(ann.read_bytes(), b"annotation")
+            log.unlink()
+            log.symlink_to(fasta)
+            self._assert_unsafe_destination(ann, fasta, log)
+            self.assertTrue(log.is_symlink())
+            self.assertEqual(fasta.read_bytes(), b"sequence")
+
+    def test_validate_existing_rejects_redirected_directories_and_dangling_log(self) -> None:
+        for name in ("validation", "logs", "logs/.msspack-cache", "logs/transchecker.log"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                ann, fasta = base / "sample.ann", base / "sample.fasta"
+                ann.touch()
+                fasta.touch()
+                link = base / name
+                link.parent.mkdir(exist_ok=True)
+                target = base / "elsewhere"
+                if not name.endswith(".log"):
+                    target.mkdir()
+                link.symlink_to(target, target_is_directory=target.is_dir())
+                self._assert_unsafe_destination(ann, fasta, link)
+                self.assertTrue(link.is_symlink())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFOs")
+    def test_validate_existing_refuses_fifo_before_creating_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            ann, fasta = base / "sample.ann", base / "sample.fasta"
+            ann.touch()
+            fasta.touch()
+            target = base / "validation/ddbj-validation-summary.json"
+            target.parent.mkdir()
+            os.mkfifo(target)
+            self._assert_unsafe_destination(ann, fasta, target)
+            self.assertTrue(target.is_fifo())
+
+    def test_validate_existing_reuses_regular_outputs_and_protects_cache_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            submission = base / "submission"
+            submission.mkdir()
+            ann = submission / "sample.ann"
+            ann.write_text("demo\tsource\t1..3\torganism\tDemo\n")
+            fasta = submission / "sample.fasta"
+            fasta.write_bytes(b">demo\nATG\n")
+            ann_link, fasta_link = base / "ann", base / "fasta"
+            ann_link.symlink_to(ann)
+            fasta_link.symlink_to(fasta)
+            tool = SimpleNamespace(version="1", root=base / "tools")
+            tool.root.mkdir()
+
+            def fake_tool(*args: object, log_path: Path, **kwargs: object) -> None:
+                log_path.write_text("finished\n", encoding="utf-8")
+                if "aa_out" in kwargs:
+                    Path(str(kwargs["aa_out"])).touch()
+                    Path(str(kwargs["nuc_out"])).touch()
+
+            with (
+                patch(
+                    "msspack.validation.require_installed",
+                    return_value={"parser": tool, "transchecker": tool},
+                ),
+                patch("msspack.validation.run_parser", side_effect=fake_tool) as parser,
+                patch("msspack.validation.run_transchecker", side_effect=fake_tool) as checker,
+            ):
+                for _ in range(2):
+                    outputs = validate_existing(
+                        config_file=None, ann_path=ann_link, fasta_path=fasta_link,
+                    )
+                    self.assertEqual(outputs["parser_log"], submission / "logs/parser.log")
+                    summary = load_validation_summary(outputs["validation_summary"])
+                    assert summary is not None
+                    self.assertEqual(summary.status, "passed")
+                parser.assert_called_once()
+                checker.assert_called_once()
+
+            records = list((submission / "logs/.msspack-cache").glob("*.json"))
+            self.assertEqual(len(records), 2)
+            for record in records:
+                original = record.read_bytes()
+                self._assert_unsafe_destination(ann, record, record)
+                self.assertEqual(record.read_bytes(), original)
 
     def test_validation_options_from_config_includes_java_command(self) -> None:
         config = SimpleNamespace(

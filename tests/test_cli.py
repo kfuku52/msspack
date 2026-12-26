@@ -499,6 +499,30 @@ finally:
             ],
         )
 
+    def test_validate_requires_file_inputs_before_creating_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            ann, fasta = base / "sample.ann", base / "sample.fasta"
+            ann.touch()
+            fasta.touch()
+            invalid = (("--ann", base / "missing/file"), ("--fasta", base), ("--config", base))
+            for flag, path in invalid:
+                inputs = {"--ann": ann, "--fasta": fasta, flag: path}
+                args = ["validate"]
+                for option, value in inputs.items():
+                    args.extend([option, str(value)])
+                stderr = io.StringIO()
+                with (
+                    self.subTest(flag=flag),
+                    patch("msspack.validation.run_validation", return_value={}) as run,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    status = main(args)
+                    self.assertEqual(status, 1)
+                    self.assertIn(str(path), stderr.getvalue())
+                    run.assert_not_called()
+                    self.assertEqual(set(base.iterdir()), {ann, fasta})
+
     def test_main_validate_dispatches_to_validation_module(self) -> None:
         validation_outputs = {
             "parser_log": Path("/tmp/final/logs/parser.log"),
