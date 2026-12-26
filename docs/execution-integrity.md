@@ -107,6 +107,12 @@ fails, the error identifies the published nuclear output and the active
 organelle generation under `organelles/final/`, if any. A standalone
 `organelles` command updates its own publication outcome.
 
+The validation summary records the outcome of each job, including local cache
+checks. A tool can finish successfully and still have a failed job if an input
+changes during validation. Check the component's `message` in
+`ddbj-validation-summary.json` alongside its log. A skipped check is `not_run`.
+A completed or reused check keeps its own result.
+
 ### Damaged build manifest
 
 Commands that update `build-manifest.json` check it under the output lock before

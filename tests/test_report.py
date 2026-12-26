@@ -8,6 +8,7 @@ from unittest.mock import patch
 from urllib.parse import unquote, urljoin, urlsplit
 
 from msspack.report import _render_html, _render_pipeline_plots, run_html_report
+from msspack.utils import MSSPackError
 
 
 class _ReportLinks(HTMLParser):
@@ -71,6 +72,30 @@ class ReportTests(unittest.TestCase):
                     self.assertIn(message, html)
                     self.assertNotIn("<table", html)
                     self.assertNotIn("PASSED", html)
+
+    def test_malformed_validation_summary_reports_its_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            path = root / "ddbj-validation-summary.json"
+            payload = {"validation": {"enabled": True, "outputs": {"validation_summary": str(path)}}}
+            valid = (
+                b'{"schema_version":1,"status":"passed","attempted":true,"checks":{'
+                b'"parser":{"component":"parser","label":"Parser","status":"passed"},'
+                b'"transchecker":{"component":"transchecker","label":"transChecker","status":"passed"}}}'
+            )
+            for invalid in (
+                valid.replace(b'"passed"', b'[]', 1),
+                valid.replace(b'"Parser","status":"passed"', b'"Parser","status":{}'),
+                valid.replace(b'"schema_version":1', b'"schema_version":true'),
+                valid.replace(b'"schema_version":1', b'"schema_version":1.0'),
+                valid.replace(b'"attempted"', b'"extra":1e9999,"attempted"'),
+                b"\xff",
+            ):
+                with self.subTest(invalid=invalid):
+                    path.write_bytes(invalid)
+                    with self.assertRaises(MSSPackError) as raised:
+                        _render_html(root / "report", payload, root)
+                    self.assertIn(str(path), str(raised.exception))
 
     def test_local_urls_resolve_to_original_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

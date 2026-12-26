@@ -10,11 +10,124 @@ from msspack.config import ToolsConfig
 from msspack.utils import CommandExecutionError, MSSPackError
 from msspack.validation import (
     ValidationArtifacts,
+    ValidationCheckResult,
     ValidationOptions,
     load_validation_summary,
     run_validation,
     validate_existing,
 )
+
+
+class ValidationJobTests(unittest.TestCase):
+    def setUp(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.files = ValidationArtifacts(base / "a.ann", base / "a.fa", base / "logs", base / "results")
+        self.files.ann_path.write_text("COMMON\n")
+        self.files.fasta_path.write_text(">demo\nATG\n")
+        self.tools = {
+            name: SimpleNamespace(version="1", root=base / name)
+            for name in ("parser", "transchecker")
+        }
+        for tool in self.tools.values():
+            tool.root.mkdir()
+        self.enterContext(patch("msspack.validation.require_installed", return_value=self.tools))
+        self.parser = self.enterContext(patch("msspack.validation.run_parser"))
+        self.checker = self.enterContext(patch("msspack.validation.run_transchecker"))
+        self.parser.side_effect = lambda *args, **kwargs: self.files.parser_log.touch()
+        self.checker.side_effect = self.fake_transchecker
+
+    def fake_transchecker(self, *args: object, **kwargs: object) -> None:
+        self.files.transchecker_log.touch()
+        self.files.aa_fasta.touch()
+        self.files.nuc_fasta.touch()
+
+    def failed_checks(self) -> tuple[ValidationCheckResult, ...]:
+        summary = load_validation_summary(self.files.validation_summary)
+        assert summary is not None
+        self.assertEqual(summary.status, "failed")
+        return summary.checks
+
+    def test_parser_pass_then_input_change_fails_parser_and_skips_later_job(self) -> None:
+        def change_input(*args: object, **kwargs: object) -> None:
+            self.files.parser_log.write_text("[WARN] example\n")
+            with self.files.fasta_path.open("a") as fasta:
+                fasta.write("A\n")
+
+        self.parser.side_effect = change_input
+        for enabled in (True, False):
+            with self.subTest(transchecker=enabled):
+                options = ValidationOptions(None, "1G", False, run_transchecker=enabled)
+                with self.assertRaisesRegex(MSSPackError, "dependencies changed") as raised:
+                    run_validation(options=options, artifacts=self.files)
+                parser, checker = self.failed_checks()
+                self.assertEqual(parser.status, "failed")
+                self.assertIn(str(raised.exception), parser.message or "")
+                self.assertEqual(parser.warning_count, 1)
+                self.assertEqual(checker.status, "not_run")
+                self.assertIn("earlier" if enabled else "disabled", checker.message or "")
+                self.checker.assert_not_called()
+
+    def test_parallel_cache_failure_keeps_successful_parser(self) -> None:
+        def change_tool(*args: object, **kwargs: object) -> None:
+            self.fake_transchecker()
+            (self.tools["transchecker"].root / "changed").touch()
+
+        self.checker.side_effect = change_tool
+        with self.assertRaisesRegex(MSSPackError, "dependencies changed"):
+            run_validation(options=ValidationOptions(None, "1G", True), artifacts=self.files)
+        parser, checker = self.failed_checks()
+        self.assertEqual((parser.status, checker.status), ("passed", "failed"))
+        self.assertIn("dependencies changed", checker.message or "")
+        assert checker.record_counts is not None
+        self.assertEqual(checker.record_counts["aa_fasta"], 0)
+
+    def test_interrupted_cache_write_keeps_reused_parser(self) -> None:
+        run_validation(
+            options=ValidationOptions(None, "1G", False, run_transchecker=False), artifacts=self.files,
+        )
+        with patch("msspack.execution._write_cache_state", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                run_validation(options=ValidationOptions(None, "1G", True), artifacts=self.files)
+        self.parser.assert_called_once()
+        parser, checker = self.failed_checks()
+        self.assertEqual((parser.status, checker.status), ("passed", "failed"))
+        self.assertIn("KeyboardInterrupt", checker.message or "")
+
+    def test_scheduling_failure_ignores_previous_success_for_that_job(self) -> None:
+        options = ValidationOptions(None, "1G", False)
+        run_validation(options=options, artifacts=self.files)
+        with patch(
+            "msspack.execution.is_up_to_date", side_effect=[True, MSSPackError("cache lookup failed")],
+        ), self.assertRaisesRegex(MSSPackError, "cache lookup failed"):
+            run_validation(options=options, artifacts=self.files)
+        parser, checker = self.failed_checks()
+        self.assertEqual((parser.status, checker.status), ("passed", "failed"))
+        self.assertIn("cache lookup failed", checker.message or "")
+        self.parser.assert_called_once()
+        self.checker.assert_called_once()
+
+    def test_wrong_component_result_cannot_produce_a_pass(self) -> None:
+        wrong = {"component": "transchecker", "label": "transChecker", "status": "passed"}
+        with patch("msspack.validation._write_check_result",
+                   side_effect=lambda path, result: path.write_text(json.dumps(wrong))):
+            with self.assertRaises(MSSPackError) as raised:
+                run_validation(
+                    options=ValidationOptions(None, "1G", False, run_transchecker=False),
+                    artifacts=self.files,
+                )
+        self.assertIn(str(self.files.parser_result), str(raised.exception))
+        parser, checker = self.failed_checks()
+        self.assertEqual((parser.status, checker.status), ("failed", "not_run"))
+
+    def test_invalid_result_does_not_mask_action_failure(self) -> None:
+        self.parser.side_effect = MSSPackError("original failure")
+        with patch("msspack.validation._write_check_result",
+                   side_effect=lambda path, result: path.write_bytes(b"\xff")):
+            with self.assertRaisesRegex(MSSPackError, "original failure"):
+                run_validation(options=ValidationOptions(None, "1G", False), artifacts=self.files)
+        parser, checker = self.failed_checks()
+        self.assertEqual((parser.status, checker.status), ("failed", "not_run"))
+        self.assertIn("original failure", parser.message or "")
 
 
 class ValidationTests(unittest.TestCase):

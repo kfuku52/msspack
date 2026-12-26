@@ -45,6 +45,14 @@ def _read_object(path: Path) -> dict[str, Any] | None:
     return payload
 
 
+def read_json_object(path: Path, *, description: str) -> dict[str, Any] | None:
+    """Return None only for a missing file, and identify damaged state to the caller."""
+    try:
+        return _read_object(path)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise MSSPackError(f"Invalid {description} JSON: {path}: {exc}") from exc
+
+
 def read_cached_object(path: Path) -> dict[str, object] | None:
     """Unreadable stage records and generation stamps cannot establish reuse."""
     try:

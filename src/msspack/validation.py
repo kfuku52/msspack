@@ -4,7 +4,9 @@ import json
 import re
 import stat
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 
@@ -21,6 +23,7 @@ from .execution import (
     path_list,
     run_named_jobs,
 )
+from .manifest_io import read_json_object
 from .step_logging import count_fasta_records
 from .utils import CommandExecutionError, MSSPackError, ensure_dir, write_text
 
@@ -72,7 +75,7 @@ class ValidationCheckResult:
             raise MSSPackError(f"Invalid DDBJ validation component in {source}")
         if not isinstance(label, str) or not label:
             raise MSSPackError(f"Invalid DDBJ validation label in {source}")
-        if status_value not in {"passed", "failed", "not_run"}:
+        if status_value not in ("passed", "failed", "not_run"):
             raise MSSPackError(f"Invalid DDBJ validation status in {source}")
         status = cast(ValidationStatus, status_value)
         version_value = payload.get("version")
@@ -148,34 +151,34 @@ class ValidationSummary:
         }
 
 
+def _parse_check(payload: object, *, source: Path, component: str) -> ValidationCheckResult:
+    check = ValidationCheckResult.from_dict(payload, source=source)
+    if check.component != component:
+        raise MSSPackError(f"Mismatched DDBJ validation component in {source}")
+    if check.label != VALIDATION_LABELS[component]:
+        raise MSSPackError(f"Mismatched DDBJ validation label in {source}")
+    return check
+
+
 def load_validation_summary(path: Path) -> ValidationSummary | None:
-    if not path.is_file():
+    payload = read_json_object(path, description="DDBJ validation summary")
+    if payload is None:
         return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise MSSPackError(f"Invalid DDBJ validation summary JSON: {path}") from exc
-    if not isinstance(payload, dict):
-        raise MSSPackError(f"Invalid DDBJ validation summary: {path}")
-    if payload.get("schema_version") != VALIDATION_SUMMARY_SCHEMA_VERSION:
+    schema = payload.get("schema_version")
+    if type(schema) is not int or schema != VALIDATION_SUMMARY_SCHEMA_VERSION:
         raise MSSPackError(f"Unsupported DDBJ validation summary schema: {path}")
     status_value = payload.get("status")
-    if status_value not in {"passed", "failed", "not_run"}:
+    if status_value not in ("passed", "failed", "not_run"):
         raise MSSPackError(f"Invalid DDBJ validation summary status: {path}")
     raw_checks = payload.get("checks")
     if not isinstance(raw_checks, dict):
         raise MSSPackError(f"Invalid DDBJ validation checks: {path}")
     if set(raw_checks) != set(VALIDATION_COMPONENTS):
         raise MSSPackError(f"Invalid DDBJ validation check set: {path}")
-    checks: list[ValidationCheckResult] = []
-    for component in VALIDATION_COMPONENTS:
-        check = ValidationCheckResult.from_dict(raw_checks[component], source=path)
-        if check.component != component:
-            raise MSSPackError(f"Mismatched DDBJ validation component in {path}")
-        if check.label != VALIDATION_LABELS[component]:
-            raise MSSPackError(f"Mismatched DDBJ validation label in {path}")
-        checks.append(check)
-    typed_checks = tuple(checks)
+    typed_checks = tuple(
+        _parse_check(raw_checks[component], source=path, component=component)
+        for component in VALIDATION_COMPONENTS
+    )
     expected_status = _summary_status(typed_checks)
     if status_value != expected_status:
         raise MSSPackError(
@@ -408,14 +411,11 @@ def _write_check_result(path: Path, result: ValidationCheckResult) -> Path:
     return path
 
 
-def _read_check_result(path: Path) -> ValidationCheckResult | None:
-    if not path.is_file():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise MSSPackError(f"Invalid DDBJ validation result JSON: {path}") from exc
-    return ValidationCheckResult.from_dict(payload, source=path)
+def _read_check_result(path: Path, component: str) -> ValidationCheckResult:
+    payload = read_json_object(path, description="DDBJ validation result")
+    if payload is None:
+        raise MSSPackError(f"Missing DDBJ validation result: {path}")
+    return _parse_check(payload, source=path, component=component)
 
 
 def _result_for_component(
@@ -591,66 +591,12 @@ def _summary_status(checks: tuple[ValidationCheckResult, ...]) -> ValidationStat
 
 
 def _write_validation_summary(
-    *,
-    options: ValidationOptions,
-    artifacts: ValidationArtifacts,
-    failure_message: str | None = None,
-    ignore_existing_results: bool = False,
+    artifacts: ValidationArtifacts, checks: tuple[ValidationCheckResult, ...],
 ) -> ValidationSummary:
-    requested = {
-        "parser": options.run_parser,
-        "transchecker": options.run_transchecker,
-    }
-    result_paths = {
-        "parser": artifacts.parser_result,
-        "transchecker": artifacts.transchecker_result,
-    }
-    checks: list[ValidationCheckResult] = []
-    missing_requested: list[str] = []
-    for component in VALIDATION_COMPONENTS:
-        if not requested[component]:
-            checks.append(_not_run_result(component, message="disabled by configuration"))
-            continue
-        result = (
-            None
-            if ignore_existing_results
-            else _read_check_result(result_paths[component])
-        )
-        if result is None:
-            missing_requested.append(component)
-        else:
-            checks.append(result)
-
-    has_recorded_failure = any(check.status == "failed" for check in checks)
-    for index, component in enumerate(missing_requested):
-        if failure_message is not None and (has_recorded_failure or index > 0):
-            checks.append(
-                _not_run_result(
-                    component,
-                    message="not executed after an earlier validation failure",
-                )
-            )
-            continue
-        checks.append(
-            ValidationCheckResult(
-                component=component,
-                label=VALIDATION_LABELS[component],
-                status="failed",
-                version=None,
-                log_path=None,
-                output_paths={},
-                error_count=1,
-                message=failure_message or "validation did not produce a result",
-            )
-        )
-        has_recorded_failure = True
-    checks_by_component = {check.component: check for check in checks}
-    checks = [checks_by_component[component] for component in VALIDATION_COMPONENTS]
-    typed_checks = tuple(checks)
     summary = ValidationSummary(
         path=artifacts.validation_summary,
-        status=_summary_status(typed_checks),
-        checks=typed_checks,
+        status=_summary_status(checks),
+        checks=checks,
     )
     write_text(
         artifacts.validation_summary,
@@ -667,93 +613,105 @@ def write_validation_not_run_summary(
     checks = tuple(
         _not_run_result(component, message=reason) for component in VALIDATION_COMPONENTS
     )
-    summary = ValidationSummary(
-        path=artifacts.validation_summary,
-        status="not_run",
-        checks=checks,
-    )
-    write_text(
-        artifacts.validation_summary,
-        json.dumps(summary.to_dict(), indent=2, sort_keys=True) + "\n",
-    )
-    return summary
+    return _write_validation_summary(artifacts, checks)
+
+
+@dataclass
+class _ValidationJob:
+    component: str
+    result_path: Path
+    use_result: bool = False
+    failure: BaseException | None = None
+
+    def run(self, cached_action: Callable[[], object]) -> None:
+        # The tool writes its result before the cache verifies inputs and commits.
+        self.use_result = True
+        try:
+            cached_action()
+        except BaseException as exc:
+            self.failure = exc
+            raise
+
+    def result(self) -> ValidationCheckResult:
+        check = None
+        if self.use_result:
+            try:
+                check = _read_check_result(self.result_path, self.component)
+            except MSSPackError as exc:
+                if self.failure is None:
+                    self.failure = exc
+
+        if self.failure is None:
+            if check is None:
+                return _not_run_result(
+                    self.component, message="not executed after an earlier validation failure",
+                )
+            if check.status == "passed":
+                return check
+            self.failure = MSSPackError(
+                f"Unexpected DDBJ validation status {check.status} in {self.result_path}"
+            )
+        if check is not None and check.status == "failed":
+            return check
+        message = str(self.failure) or type(self.failure).__name__
+        if check is None:
+            return ValidationCheckResult(
+                component=self.component, label=VALIDATION_LABELS[self.component],
+                status="failed", version=None, log_path=None, output_paths={},
+                error_count=1, message=message,
+            )
+        if check.message:
+            message = f"{message} ({check.message})"
+        return replace(check, status="failed", message=message, error_count=max(1, check.error_count))
 
 
 def _build_validation_jobs(
     *,
     options: ValidationOptions,
     artifacts: ValidationArtifacts,
+    requested: dict[str, _ValidationJob],
 ) -> list[NamedJob]:
-    requested_components: list[str] = []
-    if options.run_parser:
-        requested_components.append("parser")
-    if options.run_transchecker:
-        requested_components.append("transchecker")
-    if not requested_components:
+    if not requested:
         return []
 
-    tools = require_installed(
-        requested_components,
-        cache_dir=options.cache_dir,
-    )
+    tools = require_installed(list(requested), cache_dir=options.cache_dir)
     jobs: list[NamedJob] = []
-
-    if options.run_parser:
-        job_count = len(jobs)
-        append_job_if_needed(
-            jobs,
-            name="parser",
-            outputs=artifacts.parser_outputs,
-            dependencies=path_list(
-                artifacts.ann_path,
-                artifacts.fasta_path,
-                tools["parser"].root,
-                module_origin("msspack.validation"),
-                module_origin("msspack.ddbj_tools"),
-            ),
-            cache_key={
-                "component": "parser",
-                "review_trans_splicing_overlaps": options.review_trans_splicing_overlaps,
+    for component, job in requested.items():
+        try:
+            parser = component == "parser"
+            runner = _run_parser_with_result if parser else _run_transchecker_with_result
+            cache_key: dict[str, object] = {
+                "component": component,
                 "heap": options.heap,
                 "java": command_fingerprint(options.java_cmd),
-            },
-            action=lambda: _run_parser_with_result(
-                installation=tools["parser"],
-                artifacts=artifacts,
-                options=options,
-            ),
-        )
-        if len(jobs) > job_count:
-            artifacts.parser_result.unlink(missing_ok=True)
-
-    if options.run_transchecker:
-        job_count = len(jobs)
-        append_job_if_needed(
-            jobs,
-            name="transchecker",
-            outputs=artifacts.transchecker_outputs,
-            dependencies=path_list(
-                artifacts.ann_path,
-                artifacts.fasta_path,
-                tools["transchecker"].root,
-                module_origin("msspack.validation"),
-                module_origin("msspack.ddbj_tools"),
-            ),
-            cache_key={
-                "component": "transchecker",
-                "heap": options.heap,
-                "java": command_fingerprint(options.java_cmd),
-            },
-            action=lambda: _run_transchecker_with_result(
-                installation=tools["transchecker"],
-                artifacts=artifacts,
-                options=options,
-            ),
-        )
-        if len(jobs) > job_count:
-            artifacts.transchecker_result.unlink(missing_ok=True)
-
-    return jobs
+            }
+            if parser:
+                cache_key["review_trans_splicing_overlaps"] = options.review_trans_splicing_overlaps
+            job_count = len(jobs)
+            append_job_if_needed(
+                jobs,
+                name=component,
+                outputs=artifacts.parser_outputs if parser else artifacts.transchecker_outputs,
+                dependencies=path_list(
+                    artifacts.ann_path,
+                    artifacts.fasta_path,
+                    tools[component].root,
+                    module_origin("msspack.validation"),
+                    module_origin("msspack.ddbj_tools"),
+                ),
+                cache_key=cache_key,
+                action=partial(
+                    runner, installation=tools[component], artifacts=artifacts, options=options,
+                ),
+            )
+            if len(jobs) == job_count:
+                job.use_result = True
+            else:
+                job.result_path.unlink(missing_ok=True)
+        except BaseException as exc:
+            job.failure = exc
+            raise
+    return [(name, partial(requested[name].run, action)) for name, action in jobs]
 
 
 def run_validation(
@@ -763,24 +721,41 @@ def run_validation(
 ) -> dict[str, Path]:
     ensure_dir(artifacts.logs_dir)
     ensure_dir(artifacts.output_dir)
-    failure_message: str | None = None
-    jobs: list[NamedJob] | None = None
+    requested = {}
+    if options.run_parser:
+        requested["parser"] = _ValidationJob("parser", artifacts.parser_result)
+    if options.run_transchecker:
+        requested["transchecker"] = _ValidationJob("transchecker", artifacts.transchecker_result)
+
+    jobs: list[NamedJob] = []
+    failure = None
     try:
-        jobs = _build_validation_jobs(options=options, artifacts=artifacts)
-        run_named_jobs(
-            jobs,
-            parallel=options.parallel,
-        )
-    except Exception as exc:
-        failure_message = str(exc) or type(exc).__name__
+        jobs = _build_validation_jobs(options=options, artifacts=artifacts, requested=requested)
+        run_named_jobs(jobs, parallel=options.parallel)
+    except BaseException as exc:
+        failure = exc
+        if requested and not any(job.failure is not None for job in requested.values()):
+            # A tool lookup or scheduler interruption can precede any job error.
+            candidates = [requested[name] for name, _ in jobs] or list(requested.values())
+            interrupted = next((job for job in candidates if not job.use_result), candidates[-1])
+            interrupted.failure = exc
         raise
     finally:
-        _write_validation_summary(
-            options=options,
-            artifacts=artifacts,
-            failure_message=failure_message,
-            ignore_existing_results=jobs is None,
+        checks = tuple(
+            requested[name].result() if name in requested
+            else _not_run_result(name, message="disabled by configuration")
+            for name in VALIDATION_COMPONENTS
         )
+        try:
+            _write_validation_summary(artifacts, checks)
+        except (OSError, MSSPackError) as exc:
+            if failure is None:
+                raise
+            failure.add_note(f"Could not write {artifacts.validation_summary}: {exc}")
+
+    for job in requested.values():
+        if job.failure is not None:
+            raise job.failure
     return artifacts.result_paths(
         include_parser=options.run_parser,
         include_transchecker=options.run_transchecker,
