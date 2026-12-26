@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from .busco_state import busco_results_available
-from .config import MSSPackConfig, load_config
+from .config import MSSPackConfig
 from .manifest_io import read_build_manifest, read_json_object, write_build_manifest
 from .organelle_assessment import render_assessment_html
-from .output_state import locked_output
+from .output_state import locked_config, locked_output
 from .pipeline_plots import run_pipeline_plots
 from .report_html import (
     REPORT_LAYOUT_CSS,
@@ -592,7 +592,8 @@ def run_html_report(
     *,
     force: bool = False,
 ) -> ReportArtifacts:
-    config = load_config(config_file)
+    writer = locked_config(config_file)
+    config = writer.config
     output_root = config.output_dir
     logs_dir = output_root / "logs"
     if not logs_dir.exists():
@@ -600,6 +601,7 @@ def run_html_report(
             f"Build logs are missing under {logs_dir}. Run 'msspack pack --config {config_file}' first."
         )
     run_pipeline_plots(config_file, force=force)
+    writer.check()
     return _write_html_report(config)
 
 

@@ -461,8 +461,15 @@ def load_functional_annotation_config(data: dict[str, Any]) -> FunctionalAnnotat
 
 
 def read_config_data(config_path: Path) -> dict[str, Any]:
+    data, _ = _read_config_data_with_bytes(config_path)
+    return data
+
+
+def _read_config_data_with_bytes(config_path: Path) -> tuple[dict[str, Any], bytes]:
+    """Keep the original bytes for provenance and parse with universal newlines."""
     try:
-        text = config_path.read_text(encoding="utf-8")
+        raw = config_path.read_bytes()
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except OSError as exc:
         raise ConfigError(f"Could not read config file {config_path}: {exc}") from exc
     except UnicodeDecodeError as exc:
@@ -477,7 +484,7 @@ def read_config_data(config_path: Path) -> dict[str, Any]:
         raise ConfigError(f"Invalid TOML in {config_path}: number exceeds parser limits") from exc
     if not isinstance(payload, dict):
         raise ConfigError(f"TOML root must be a table in {config_path}")
-    return payload
+    return payload, raw
 
 
 def load_sections(data: dict[str, Any]) -> dict[str, Any]:

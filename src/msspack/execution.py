@@ -15,6 +15,7 @@ from functools import cache, lru_cache
 from pathlib import Path
 from stat import S_ISREG
 
+from .config import active_writer
 from .manifest_io import read_cached_object
 from .utils import MSSPackError, file_digest, which, write_text
 
@@ -123,7 +124,13 @@ def _fingerprint(path: Path) -> dict[str, object] | None:
 
 def _fingerprints(paths: list[Path]) -> dict[str, dict[str, object]] | None:
     fingerprints: dict[str, dict[str, object]] = {}
+    writer = active_writer()
     for path in paths:
+        if writer is not None and path == writer.path:
+            # A stage using parsed settings must identify the exact bytes parsed.
+            writer.check()
+            fingerprints[str(path)] = {"kind": "file", "size": len(writer.raw), "sha256": writer.sha256}
+            continue
         fingerprint = _fingerprint(path)
         if fingerprint is None:
             return None
@@ -254,6 +261,11 @@ def run_if_needed(
 ) -> bool:
     if not outputs:
         raise MSSPackError("Cached actions must declare at least one output")
+    writer = active_writer()
+    if writer is not None and not outputs[0].is_relative_to(writer.root):
+        writer = None
+    if writer is not None:
+        writer.check()
     if is_up_to_date(outputs, dependencies, cache_key=cache_key):
         return False
     # A cache miss can bypass the key comparison. Validate before invalidating the record.
@@ -265,6 +277,8 @@ def run_if_needed(
         missing = [str(path) for path in dependencies if not path.exists()]
         raise MSSPackError("Action dependencies are missing: " + ", ".join(missing))
     action()
+    if writer is not None:
+        writer.check()
     implementation_after = implementation_fingerprint()
     if implementation_before != implementation_after:
         raise MSSPackError("Implementation changed while the step was running; rerun the step")

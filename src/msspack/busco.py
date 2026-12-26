@@ -31,13 +31,13 @@ from .chart_primitives import (
 from .chart_primitives import (
     pdf_top_to_bottom as _pdf_top_to_bottom,
 )
-from .config import BuscoConfig, MSSPackConfig, load_config
+from .config import BuscoConfig, MSSPackConfig
 from .config_validation import validate_busco_config
 from .database_lock import DatabaseLockSettings, acquire_database_lock, database_lock_path
 from .execution import module_origin, run_if_needed
 from .functional_annotation import write_translated_protein_fasta
 from .manifest_io import read_build_manifest, write_build_manifest
-from .output_state import locked_output, output_directory_lock
+from .output_state import locked_config, locked_output, output_directory_lock
 from .padding_tools import write_spliced_cds_fasta
 from .pipeline import PipelineOutputs, prepare_pipeline_for_busco, run_pipeline
 from .step_logging import count_fasta_records
@@ -1247,7 +1247,7 @@ def _update_busco_manifest(
     busco: BuscoConfig,
     artifacts: BuscoArtifacts,
     taxonomy_crosscheck_path: Path | None = None,
-    provenance_paths: Sequence[Path] = (),
+    input_provenance: dict[str, str] | None = None,
 ) -> None:
     payload = read_build_manifest(manifest_path)
     comparisons: dict[str, object] = {}
@@ -1269,8 +1269,8 @@ def _update_busco_manifest(
         "threads": busco.threads,
         "comparisons": comparisons,
     }
-    if provenance_paths:
-        busco_payload["input_provenance"] = busco_input_provenance(provenance_paths)
+    if input_provenance:
+        busco_payload["input_provenance"] = input_provenance
     if taxonomy_crosscheck_path is not None:
         busco_payload["taxonomy_crosscheck"] = str(taxonomy_crosscheck_path)
     payload["busco"] = busco_payload
@@ -1291,7 +1291,8 @@ def run_busco_comparison(
     run_cds: bool | None = None,
     prepare_only: bool = False,
 ) -> BuscoArtifacts:
-    config = load_config(config_file)
+    writer = locked_config(config_file)
+    config, config_path = writer.config, writer.path
     busco = _resolved_busco_config(
         config,
         lineage_dataset=lineage_dataset,
@@ -1309,6 +1310,7 @@ def run_busco_comparison(
             "busco.run_genome in the config, or pass --cds or --genome."
         )
     _prepare_busco_lineage_database(config=config, busco=busco)
+    writer.check()
     if clean_cache:
         cleanup_busco_cache(config.output_dir)
     outputs = (
@@ -1321,7 +1323,6 @@ def run_busco_comparison(
     input_gff, processed_gff = _stage_gffs(outputs)
     busco_module = module_origin("msspack.busco")
     padding_tools_module = module_origin("msspack.padding_tools")
-    config_path = Path(config_file).expanduser().resolve()
     busco_binary = which(busco.command)
     busco_dependencies = [config_path, busco_module]
     if busco_binary:
@@ -1462,14 +1463,15 @@ def run_busco_comparison(
             cache_dir=config.database_dir / "taxonomy",
             config=config.functional_annotation.taxonomy,
         )
+    provenance = busco_input_provenance([
+        config.fasta_path, config.gff_path, input_fasta, processed_fasta, input_gff, processed_gff,
+    ])
+    writer.check()
     _update_busco_manifest(
         outputs.manifest_path,
         busco=busco,
         artifacts=artifacts,
         taxonomy_crosscheck_path=taxonomy_crosscheck_path,
-        provenance_paths=[
-            config_path, config.fasta_path, config.gff_path,
-            input_fasta, processed_fasta, input_gff, processed_gff,
-        ],
+        input_provenance={**provenance, str(config_path): writer.sha256},
     )
     return artifacts

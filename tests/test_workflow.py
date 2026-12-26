@@ -283,7 +283,13 @@ class WorkflowTests(unittest.TestCase):
 
     def test_run_all_orders_full_workflow_and_preserves_databases_on_force(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = write_demo_dataset(tmp_dir)
+            config_path = root / "config.toml"
+            config_path.write_text(
+                config_path.read_text().replace("MSSPackDemo", "Demo")
+                .replace("validate_with_parser = false", "validate_with_parser = true")
+                .replace("validate_with_transchecker = false", "validate_with_transchecker = true")
+            )
             output_root = root / "build" / "Demo"
             prepared = output_root / "intermediate" / "prepared"
             prepared.parent.mkdir(parents=True)
@@ -356,20 +362,6 @@ class WorkflowTests(unittest.TestCase):
                 index_html=output_root / "report" / "index.html",
             )
             status = DatabaseStatus(root=database_root, mode="shared", resources=())
-            config = SimpleNamespace(
-                output_dir=output_root,
-                project=SimpleNamespace(output_dir="build/Demo"),
-                base_dir=root,
-                database_dir=database_root,
-                busco_database_dir=database_root / "busco",
-                cache_dir=root / "tools-cache",
-                organelles=[],
-                busco=SimpleNamespace(run_cds=True, run_genome=False),
-                pipeline=SimpleNamespace(
-                    validate_with_parser=True,
-                    validate_with_transchecker=True,
-                ),
-            )
             calls: list[str] = []
 
             def run_busco(*args, **kwargs):
@@ -384,9 +376,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertCountEqual(validated, ["parser", "transchecker"])
                 return pipeline
 
-            with patch("msspack.workflow.load_config", return_value=config), patch(
-                "msspack.workflow._preflight",
-            ), patch(
+            with patch("msspack.workflow._preflight"), patch(
                 "msspack.workflow.run_busco_comparison",
                 side_effect=run_busco,
             ) as busco_mock, patch(
@@ -423,6 +413,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(manifest["run"]["status"], "completed")
             self.assertEqual(manifest["run"]["database_mode"], "shared")
             self.assertTrue(manifest["run"]["force_compute"])
+            self.assertTrue(manifest["run"]["validation_enabled"])
             self.assertIsNone(manifest["run"]["error"])
 
     def test_force_compute_refuses_output_root_containing_protected_paths(self) -> None:
@@ -453,27 +444,12 @@ class WorkflowTests(unittest.TestCase):
 
     def test_failed_run_updates_run_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            output_root = root / "build" / "Demo"
+            root = write_demo_dataset(tmp_dir)
+            output_root = root / "build" / "MSSPackDemo"
             manifest_path = output_root / "build-manifest.json"
             pipeline = SimpleNamespace(manifest_path=manifest_path)
             status = DatabaseStatus(root=root / "database", mode="project", resources=())
-            config = SimpleNamespace(
-                output_dir=output_root,
-                base_dir=root,
-                database_dir=root / "database",
-                busco_database_dir=root / "database/busco",
-                cache_dir=root / "tools-cache",
-                busco=SimpleNamespace(run_cds=True, run_genome=False),
-                pipeline=SimpleNamespace(
-                    validate_with_parser=False,
-                    validate_with_transchecker=False,
-                ),
-            )
-
-            with patch("msspack.workflow.load_config", return_value=config), patch(
-                "msspack.workflow._preflight",
-            ), patch(
+            with patch("msspack.workflow._preflight"), patch(
                 "msspack.workflow.run_pipeline",
                 return_value=pipeline,
             ), patch(

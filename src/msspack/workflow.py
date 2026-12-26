@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .busco import BuscoArtifacts, run_busco_comparison
-from .config import MSSPackConfig, load_config
+from .config import MSSPackConfig, writing_config
 from .config_models import database_directory_override as database_directory_override
 from .databases import (
     DatabaseStatus,
@@ -178,8 +178,8 @@ def run_all(
 ) -> RunArtifacts:
     started_at = datetime.now(UTC)
     started = time.perf_counter()
-    with database_directory_override(database_dir):
-        config = load_config(config_file)
+    with database_directory_override(database_dir), writing_config(config_file) as writer:
+        config = writer.config
         if force_compute:
             # Relative and default outputs are already resolved by config.output_dir.
             output = config.project.output_dir
@@ -191,9 +191,10 @@ def run_all(
                 protected_trees=(config.database_dir, config.busco_database_dir, config.cache_dir),
             )
             check_force_path(config.output_dir / ".msspack-output.lock")
-        with output_directory_lock(config.output_dir):
+        with output_directory_lock(writer.root):
+            writer.check()
             database_status = collect_database_status(config)
-            manifest_path = config.output_dir / "build-manifest.json"
+            manifest_path = writer.root / "build-manifest.json"
             effective_busco = run_busco and (config.busco.run_cds or config.busco.run_genome)
             effective_validation = validate and (
                 config.pipeline.validate_with_parser
@@ -216,6 +217,7 @@ def run_all(
                     validate=effective_validation,
                     run_busco=effective_busco,
                 )
+                writer.check()
                 if force_compute:
                     _check_force_compute_links(
                         config, run_busco=effective_busco, write_report=write_report,
@@ -233,16 +235,19 @@ def run_all(
                     pipeline_outputs = run_pipeline(config_file, validate=validate)
                     # Stage refresh also covers plots, without unlinking them up front.
                     plot_artifacts = run_pipeline_plots(config_file)
+                writer.check()
                 database_status = pipeline_outputs.database_status or collect_database_status(config)
                 # Refresh existing shared snapshots for the 0.8.x migration period.
                 if database_status.mode == "project" or (database_status.root / "manifest.json").is_file():
                     write_database_manifest(config, status=database_status)
+                writer.check()
                 report_artifacts = (
                     _write_html_report(config) if write_report else None
                 )
+                writer.check()
                 duration_seconds = time.perf_counter() - started
                 _update_run_manifest(
-                    pipeline_outputs.manifest_path,
+                    manifest_path,
                     status="completed",
                     started_at=started_at,
                     duration_seconds=duration_seconds,

@@ -8,13 +8,16 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import copy_context
 from pathlib import Path
 from unittest.mock import patch
 
-from msspack import output_state
+from msspack import output_state, pipeline, workflow
 from msspack.annotation_taxonomy import discover_busco_summary_paths
-from msspack.busco_state import busco_results_available
-from msspack.config import ConfigError, load_config
+from msspack.busco_state import busco_input_provenance, busco_results_available
+from msspack.config import ConfigError, load_config, writing_config
+from msspack.config_loading import read_config_data
 from msspack.doctor import _input_checks
 from msspack.execution import run_if_needed
 from msspack.fasta import iter_fasta, reverse_complement
@@ -50,6 +53,173 @@ class AuditRegressionTests(unittest.TestCase):
         self.base = Path(temporary.name)
         shutil.copytree(FIXTURE, self.base, dirs_exist_ok=True)
         self.config = self.base / "config.toml"
+
+    def test_crlf_config_returns_dict_and_records_original_bytes(self) -> None:
+        raw = self.config.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8")
+        self.config.write_bytes(raw)
+        data = read_config_data(self.config)
+        self.assertIsInstance(data, dict)
+        self.assertEqual(data["project"]["name"], "Fixture")
+
+        outputs = run_pipeline(self.config, validate=False)
+        manifest = read_build_manifest(outputs.manifest_path)
+        self.assertEqual(manifest["config"]["sha256"], hashlib.sha256(raw).hexdigest())
+
+    def test_writer_repr_omits_config_contents(self) -> None:
+        self.config.write_bytes(b"# private comment\n" + self.config.read_bytes())
+        with writing_config(self.config) as writer:
+            self.assertNotIn("private comment", repr(writer))
+            self.assertNotIn(writer.config.sample.scientific_name, repr(writer))
+
+    def test_config_switch_under_output_lock_never_enters_new_root(self) -> None:
+        original = self.config.read_bytes()
+        replacement = self.base / "replacement.toml"
+        replacement.write_bytes(original.replace(b"build/Fixture", b"build/Changed"))
+        root = load_config(self.config).output_dir
+        other = load_config(replacement).output_dir
+        lock = output_state.try_file_lock
+
+        @contextmanager
+        def switch(path):
+            with lock(path) as acquired:
+                self.assertTrue(acquired)
+                replacement.replace(self.config)
+                yield acquired
+
+        with patch("msspack.output_state.try_file_lock", switch), self.assertRaisesRegex(
+            MSSPackError, "config.*changed.*rerun"
+        ):
+            run_pipeline(config_file=self.config, validate=False)
+        self.assertFalse(other.exists())
+        self.assertFalse((root / "intermediate").exists())
+        self.assertEqual(run_pipeline(self.config, validate=False).root, other)
+
+    def test_config_switch_after_preflight_keeps_forced_run_in_checked_root(self) -> None:
+        original = self.config.read_bytes()
+        good = run_all(self.config, run_busco=False, validate=False).pipeline
+        records = {p: p.read_bytes() for p in (good.intermediate / ".msspack-cache").glob("*.json")}
+        self.assertTrue(records)
+        preflight = workflow._preflight
+
+        def switch(*args, **kwargs):
+            preflight(*args, **kwargs)
+            self.config.write_bytes(original.replace(b"build/Fixture", b"build/Changed"))
+            self.assertEqual(load_config(self.config).output_dir.name, "Changed")
+
+        with patch("msspack.workflow._preflight", switch), self.assertRaisesRegex(
+            MSSPackError, "config.*changed.*rerun"
+        ):
+            run_all(self.config, run_busco=False, validate=False, force_compute=True)
+        self.assertFalse((good.root.parent / "Changed").exists())
+        manifest = read_build_manifest(good.manifest_path)
+        self.assertEqual(manifest["run"]["status"], "failed")
+        self.assertTrue(manifest["run"]["force_compute"])
+        self.assertEqual(manifest["publications"]["nuclear"]["status"], "not_run")
+        for path, saved in records.items():
+            self.assertEqual(path.read_bytes(), saved)
+        self.config.write_bytes(original)
+        run_all(self.config, run_busco=False, validate=False)
+        manifest = read_build_manifest(good.manifest_path)
+        self.assertEqual(manifest["run"]["status"], "completed")
+        self.assertEqual(manifest["stage_summary"]["ran"], 0)
+
+    def test_config_switch_between_pack_and_plots_fails_in_original_manifest(self) -> None:
+        root = load_config(self.config).output_dir
+        original = self.config.read_bytes()
+
+        def switch(*args, **kwargs):
+            outputs = run_pipeline(*args, **kwargs)
+            self.config.write_bytes(original.replace(b"build/Fixture", b"build/Changed"))
+            return outputs
+
+        with patch("msspack.workflow.run_pipeline", switch), self.assertRaisesRegex(
+            MSSPackError, "config.*changed.*rerun"
+        ):
+            run_all(self.config, run_busco=False, validate=False)
+        self.assertFalse((root.parent / "Changed").exists())
+        manifest = read_build_manifest(root / "build-manifest.json")
+        self.assertEqual(manifest["status"], "completed")
+        self.assertEqual(manifest["publications"]["nuclear"]["status"], "published")
+        self.assertEqual(manifest["run"]["status"], "failed")
+        self.assertEqual(manifest["config"]["sha256"], hashlib.sha256(original).hexdigest())
+
+    def test_config_link_retargeted_before_nested_plots_changes_base_even_with_same_bytes(self) -> None:
+        link = self.base / "link.toml"
+        link.symlink_to(self.config)
+        other = self.base / "other"
+        shutil.copytree(FIXTURE, other)
+        run_pipeline(link, validate=False)
+        contexts = []
+
+        def switch(*args, **kwargs):
+            contexts.append(copy_context())
+            link.unlink()
+            link.symlink_to(other / "config.toml")
+            return workflow.run_pipeline_plots(*args, **kwargs)
+
+        with patch("msspack.report.run_pipeline_plots", switch), self.assertRaisesRegex(
+            MSSPackError, "config.*changed.*rerun"
+        ):
+            run_html_report(link)
+        self.assertFalse((other / "build").exists())
+        result = contexts[0].run(run_pipeline, link, validate=False)
+        self.assertEqual(result.root, (other / "build/Fixture").resolve())
+
+    def test_config_edit_between_stages_cannot_cache_old_header_under_new_bytes(self) -> None:
+        good = run_pipeline(self.config, validate=False)
+        published = good.ann_path.read_bytes()
+        original = self.config.read_bytes().replace(b"10x", b"20x")
+        self.config.write_bytes(original)
+        edited = original.replace(b"20x", b"30x")
+        build = pipeline._build_annotation_artifacts
+
+        def switch(*args, **kwargs):
+            artifacts = build(*args, **kwargs)
+            info = self.config.stat()
+            self.config.write_bytes(edited)
+            os.utime(self.config, ns=(info.st_atime_ns, info.st_mtime_ns))
+            return artifacts
+
+        with patch("msspack.pipeline._build_annotation_artifacts", switch), self.assertRaisesRegex(
+            MSSPackError, "config.*changed.*rerun"
+        ):
+            run_pipeline(self.config, validate=False)
+        self.assertEqual(good.ann_path.read_bytes(), published)
+        failed = read_build_manifest(good.manifest_path)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["config"]["sha256"], hashlib.sha256(original).hexdigest())
+        for record in good.root.rglob(".msspack-cache/*.json"):
+            self.assertNotIn(hashlib.sha256(edited).hexdigest(), record.read_text())
+        updated = run_pipeline(self.config, validate=False)
+        self.assertIn("\tGenome Coverage\t30x\n", updated.ann_path.read_text())
+        expected = updated.ann_path.read_bytes()
+        self.assertEqual(run_pipeline(self.config, validate=False).ann_path.read_bytes(), expected)
+        self.assertEqual(read_build_manifest(good.manifest_path)["stage_summary"]["ran"], 0)
+
+    def test_config_disappearing_before_publication_preserves_original_failure(self) -> None:
+        good = run_pipeline(self.config, validate=False)
+        published = good.ann_path.read_bytes()
+        original = self.config.read_bytes().replace(b"10x", b"20x")
+        summary = pipeline.write_validation_not_run_summary
+        for error in (None, RuntimeError("original error")):
+            with self.subTest(error=error):
+                self.config.write_bytes(original)
+
+                def remove(*, artifacts, failure=error):
+                    summary(artifacts=artifacts)
+                    self.config.unlink()
+                    if failure:
+                        raise failure
+
+                with patch("msspack.pipeline.write_validation_not_run_summary", remove), self.assertRaisesRegex(
+                    RuntimeError if error else MSSPackError, "original error" if error else "config.*changed.*rerun"
+                ):
+                    run_pipeline(self.config, validate=False)
+                self.assertEqual(good.ann_path.read_bytes(), published)
+                failed = read_build_manifest(good.manifest_path)
+                self.assertEqual(failed["status"], "failed")
+                self.assertEqual(failed["config"]["sha256"], hashlib.sha256(original).hexdigest())
+                self.assertEqual(failed["publications"]["nuclear"]["status"], "failed")
 
     def test_path_valued_locus_tag_is_rejected_before_creating_outputs(self) -> None:
         victim = self.base / "victim.fasta"
@@ -236,6 +406,27 @@ with (Path(__file__).parent / 'captured.jsonl').open('a') as handle:
             {"mode": "proteins", "fasta": ">tx1\nMK\n"},
         ])
         self.assertTrue(busco_results_available(artifacts.pipeline.root))
+
+    def test_config_change_during_busco_provenance_cannot_stamp_comparison(self) -> None:
+        self._configure_fake_busco()
+        root = load_config(self.config).output_dir
+        edited = self.config.read_bytes() + b"\n# edited\n"
+
+        def switch(paths):
+            self.config.write_bytes(edited)
+            return busco_input_provenance(paths)
+
+        with patch("msspack.busco.busco_input_provenance", switch), self.assertRaisesRegex(
+            MSSPackError, "config.*changed.*rerun"
+        ):
+            run_all(self.config, validate=False)
+        manifest = read_build_manifest(root / "build-manifest.json")
+        self.assertEqual(manifest["run"]["status"], "failed")
+        self.assertNotIn("busco", manifest)
+        run_all(self.config, validate=False)
+        manifest = read_build_manifest(root / "build-manifest.json")
+        self.assertEqual(manifest["busco"]["input_provenance"][str(self.config.resolve())],
+                         hashlib.sha256(edited).hexdigest())
 
     def test_stale_and_skipped_busco_results_are_excluded_from_all_consumers(self) -> None:
         self._write_coding_model("ATGAAATAA", [(1, 9, 0)])

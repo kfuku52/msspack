@@ -17,7 +17,7 @@ from Bio.SeqFeature import AfterPosition, BeforePosition, ExactPosition, SeqFeat
 from Bio.SeqRecord import SeqRecord
 
 from . import __version__
-from .config import MSSPackConfig, OrganelleConfig, load_config
+from .config import MSSPackConfig, OrganelleConfig
 from .execution import implementation_fingerprint
 from .fasta import write_wrapped_sequence
 from .manifest_io import read_build_manifest, write_build_manifest
@@ -26,7 +26,7 @@ from .organelle_assessment import render_assessment_html
 from .organelle_inputs import GffParentId, feature_qualifiers, load_organelle_records
 from .organelle_maps import OrganelleGeneMap
 from .organelle_plots import write_organelle_gene_flows
-from .output_state import locked_output, publication_state, publish_submission
+from .output_state import locked_config, locked_output, publication_state, publish_submission
 from .report_html import REPORT_LAYOUT_CSS, _render_downloads, _render_table
 from .submission_render import render_header, render_st_comment
 from .submission_review import SUBMISSION_REVIEW_NAME, write_submission_review
@@ -545,7 +545,7 @@ def _prepare_organelle_submission(
 def prepare_organelles(
     config_file: str | Path, *, validate: bool = True, nuclear_annotation: str | Path | None = None,
 ) -> OrganelleArtifacts:
-    config = load_config(config_file)
+    config = locked_config(config_file).config
     manifest = config.output_dir / "build-manifest.json"
     payload = read_build_manifest(manifest)
     publications = payload.setdefault("publications", {})

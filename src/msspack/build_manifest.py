@@ -52,6 +52,7 @@ class ManifestRecorder:
     output_root: Path
     ann_path: Path
     fasta_path: Path
+    config_sha256: str | None = field(default=None, kw_only=True)
     started_at: str = field(default_factory=_iso_utc_now)
     started_perf: float = field(default_factory=time.perf_counter, repr=False)
     stages: list[StageRecord] = field(default_factory=list)
@@ -167,7 +168,7 @@ class ManifestRecorder:
             },
             "config": {
                 "path": str(self.config_path),
-                "sha256": file_digest(self.config_path),
+                "sha256": self.config_sha256 or file_digest(self.config_path),
             },
             "inputs": {
                 "fasta": _file_info(self.config.fasta_path),

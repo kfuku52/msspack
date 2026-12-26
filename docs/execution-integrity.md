@@ -81,6 +81,26 @@ Nested stages in a single operation share the lock, and the OS releases it after
 a process exits. Run independent projects with different output directories;
 database sharing continues to use separate database locks.
 
+### Editing a config during a command
+
+Project writers keep the TOML bytes they parsed, the resolved config path and
+the output root together for one command. Nested writers use the same settings.
+For example, `run` checks the config after taking the lock and after preflight,
+before starting BUSCO or pack. An edit that redirects output stops the command
+without creating a lock or other files in the newly configured directory.
+
+Keep the config in place until the command finishes. Even a comment edit or
+retargeting a config symlink can stop a run. Writers check for changes at stage
+boundaries and before switching `final/`. Cache entries that depend on the TOML
+and the pack manifest identify the bytes used to build the results. If the
+file changes, check the intended config and rerun the command. The next command
+reads the file afresh.
+
+The output lock does not lock the TOML against editors. These checks cannot
+detect every transient change between checks or prevent a concurrent filesystem
+change during a write. Work already completed in the original directory can
+remain, including a pair published before a later plot or report failure.
+
 ## Recovering from a failed run
 
 1. **Identify the attempt.** Check the command's exit status and error first.

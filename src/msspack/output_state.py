@@ -15,7 +15,7 @@ from functools import wraps
 from pathlib import Path
 from typing import ParamSpec, TypeVar
 
-from .config import load_config
+from .config import WriterConfig, active_writer, writing_config
 from .execution import _fingerprint
 from .manifest_io import read_build_manifest, read_cached_object
 from .utils import MSSPackError, ensure_dir, try_file_lock
@@ -58,17 +58,28 @@ def output_directory_lock(root: Path) -> Iterator[None]:
             _locks.remove(root)
 
 
+def locked_config(config_file: str | Path) -> WriterConfig:
+    """Get the configuration that selected the current writer's lock."""
+    writer = active_writer()
+    if writer is None or writer.source != Path(config_file).expanduser().absolute():
+        raise MSSPackError(f"No active writer for config {config_file}")
+    writer.check()
+    return writer
+
+
 def locked_output(function: Callable[P, T]) -> Callable[P, T]:
     @wraps(function)
     def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
         config_file = args[0] if args else kwargs.get("config_file")
         if not isinstance(config_file, str | Path):
             raise TypeError("Expected a config file path")
-        root = load_config(config_file).output_dir
-        with output_directory_lock(root):
+        with writing_config(config_file) as writer, output_directory_lock(writer.root):
+            writer.check()
             # Check before preparing workspaces, removing plots or publishing final/.
-            read_build_manifest(root / "build-manifest.json")
-            return function(*args, **kwargs)
+            read_build_manifest(writer.root / "build-manifest.json")
+            result = function(*args, **kwargs)
+            writer.check()
+            return result
     return wrapped
 
 
@@ -179,6 +190,9 @@ def _write_generation(
 def publish_submission(root: Path, files: list[Path]) -> Path:
     """Publish a complete directory, keeping older generations available to readers."""
     root = root.resolve()
+    writer = active_writer()
+    if writer is not None:
+        writer.check()
     generations = ensure_dir(root / ".msspack-generations")
     final = root / "final"
     backup = root / ".msspack-previous-final"
@@ -202,6 +216,8 @@ def publish_submission(root: Path, files: list[Path]) -> Path:
     try:
         destination = final if sys.platform == "win32" else generation
         _write_generation(files, source_signatures, generation, destination)
+        if writer is not None:
+            writer.check()
         if sys.platform == "win32":
             # Directory renames preserve a complete pair on platforms without symlinks.
             if final.exists():

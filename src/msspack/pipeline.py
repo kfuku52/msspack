@@ -16,7 +16,7 @@ from .annotation_taxonomy import (
     resolve_annotation_taxonomy,
 )
 from .build_manifest import ManifestRecorder
-from .config import MSSPackConfig, load_config
+from .config import MSSPackConfig
 from .databases import (
     CDD_DATA_FILES,
     DatabaseStatus,
@@ -43,7 +43,7 @@ from .gff_cleanup import (
     trim_gff_to_fasta_bounds,
 )
 from .organelles import _prepare_organelle_submission
-from .output_state import locked_output, publication_state, publish_submission
+from .output_state import locked_config, locked_output, publication_state, publish_submission
 from .padding_tools import write_padding_log_for_gff
 from .pipeline_actions import (
     copy_input_fasta,
@@ -226,13 +226,14 @@ def _build_outputs(config: MSSPackConfig, *, staged: bool = False) -> PipelineOu
 def _initialize_pipeline(
     config_file: str | Path, *, staged: bool = False,
 ) -> PipelineContext:
-    config_path = Path(config_file).expanduser().resolve()
-    config = load_config(config_file)
+    writer = locked_config(config_file)
+    config_path, config = writer.path, writer.config
     outputs = _build_outputs(config, staged=staged)
     modules = _resolve_modules()
     manifest = ManifestRecorder(
         config=config,
         config_path=config_path,
+        config_sha256=writer.sha256,
         output_root=outputs.root,
         ann_path=outputs.ann_path,
         fasta_path=outputs.fasta_path,
@@ -1306,6 +1307,7 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
                 "summary": str(organelles.summary_path), "report": str(organelles.report_path),
             }
         outputs.database_status = collect_database_status(config)
+        locked_config(config_file)
         manifest.mark_completed()
         return outputs
     except BaseException as exc:

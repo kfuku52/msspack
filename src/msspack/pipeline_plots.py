@@ -12,7 +12,6 @@ from .annotation_consistency_plots import (
     write_source_consistency_pdf,
     write_source_consistency_svg,
 )
-from .config import load_config
 from .coordinate_duplicate_plots import (
     build_coordinate_duplicate_plot_data,
     coordinate_duplicate_plot_summary,
@@ -22,7 +21,7 @@ from .coordinate_duplicate_plots import (
 )
 from .execution import run_if_needed
 from .organelle_plots import prepare_organelle_gene_flows
-from .output_state import locked_output
+from .output_state import locked_config, locked_output
 from .pipeline_plot_data import (
     collect_pipeline_plot_data,
     parse_pipeline_plot_metrics,
@@ -60,7 +59,8 @@ def run_pipeline_plots(
     *,
     force: bool = False,
 ) -> PipelinePlotArtifacts:
-    config = load_config(config_file)
+    writer = locked_config(config_file)
+    config = writer.config
     output_root = config.output_dir
     log_dir = output_root / "logs"
     manifest_path = output_root / "build-manifest.json"
@@ -309,6 +309,7 @@ def run_pipeline_plots(
             ),
         )
     organelle_flows = prepare_organelle_gene_flows(config, force=force)
+    writer.check()
     update_plot_manifest(
         manifest_path,
         artifacts=artifacts,
