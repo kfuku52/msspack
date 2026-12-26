@@ -1,18 +1,23 @@
+import hashlib
 import io
 import json
 import os
 import runpy
 import shutil
 import stat
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
 from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from msspack.utils import MSSPackError, try_file_lock
+from msspack.pipeline import PipelineOutputs, run_pipeline
+from msspack.utils import MSSPackError, file_digest, try_file_lock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -235,13 +240,118 @@ class BenchmarkTests(unittest.TestCase):
         self.main = script["main"]
         self.remove = script["remove_output_dir"]
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        fixture = Path(__file__).parent / "fixtures/minimal_pack"
+        self.fixture = Path(__file__).parent / "fixtures/minimal_pack"
         for name in ("config.toml", "input.fa", "input.gff3"):
-            shutil.copy(fixture / name, self.base)
+            shutil.copy(self.fixture / name, self.base)
         self.config = self.base / "config.toml"
         self.output = self.base / "build/Fixture"
         self.enterContext(patch.dict(os.environ, MSSPACK_DB_DIR=""))
         self.args = ["--config", str(self.config), "--no-validate", "--repeats", "2"]
+
+    def test_defaults_show_stage_reuse_and_effective_validation_without_hashing(self) -> None:
+        summary = self.base / "result.json"
+        args = ["--config", str(self.config), "--json-out", str(summary)]
+        digest = Mock(side_effect=AssertionError("unexpected benchmark output read"))
+        with patch.dict(self.main.__globals__, file_digest=digest), redirect_stdout(io.StringIO()):
+            self.assertEqual(self.main(args), 0)
+        result = json.loads(summary.read_text())
+        self.assertEqual(result["warmups"], 0)
+        self.assertEqual(result["repeats"], 3)
+        self.assertFalse(result["verify_outputs"])
+        self.assertTrue(result["validate"])  # Both tools are disabled in the fixture config.
+        samples = result["samples"]
+        self.assertEqual(len(samples), 3)
+        self.assertTrue(all(not sample["validation_enabled"] for sample in samples))
+        self.assertGreater(samples[0]["stage_summary"]["ran"], 0)
+        for sample in samples[1:]:
+            self.assertEqual(sample["stage_summary"]["ran"], 0)
+            self.assertGreater(sample["stage_summary"]["reused"], 0)
+
+    def test_warmup_cleanup_timing_and_verified_summary(self) -> None:
+        summary = self.base / "result.json"
+        args = [*self.args, "--warmups", "1", "--verify-outputs", "--json-out", str(summary)]
+        expected = {
+            name: hashlib.sha256((self.fixture / filename).read_bytes()).hexdigest()
+            for name, filename in (("annotation", "expected.ann.txt"), ("fasta", "expected.fasta"))
+        }
+        for flag in ("--clean-first", "--clean-between-runs"):
+            events = Mock()
+            events.clean.side_effect = self.remove
+            events.pack.side_effect = run_pipeline
+            events.digest.side_effect = file_digest
+            events.perf_counter.side_effect = [10, 13, 20, 21]
+            events.process_time.side_effect = [2, 2.5, 3, 3.25]
+            with (
+                self.subTest(flag=flag),
+                patch.dict(
+                    self.main.__globals__, time=events, run_pipeline=events.pack,
+                    remove_output_dir=events.clean, file_digest=events.digest,
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(self.main([*args, flag]), 0)
+                clean = ["clean"] if flag == "--clean-between-runs" else []
+                timed = [
+                    *clean, "perf_counter", "process_time", "pack", "process_time",
+                    "perf_counter", "digest", "digest",
+                ]
+                self.assertEqual(
+                    [name for name, _, _ in events.method_calls],
+                    ["clean", "pack", "digest", "digest", *timed, *timed],
+                )
+                result = json.loads(summary.read_text())
+                self.assertEqual(result["warmups"], 1)
+                self.assertTrue(result["verify_outputs"])
+                self.assertEqual(result["output_sha256"], expected)
+                self.assertEqual(result["runs_seconds"], [3, 1])
+                self.assertEqual(result["min_seconds"], 1)
+                self.assertEqual(result["max_seconds"], 3)
+                self.assertEqual(result["mean_seconds"], 2)
+                self.assertEqual(result["median_seconds"], 2)
+                samples = result["samples"]
+                self.assertEqual([s["wall_seconds"] for s in samples], [3, 1])
+                self.assertEqual([s["process_cpu_seconds"] for s in samples], [0.5, 0.25])
+                for sample in samples:
+                    self.assertEqual(sample["stage_summary"]["ran"] == 0, flag == "--clean-first")
+
+    def test_output_drift_stops_at_first_mismatch_and_preserves_summary(self) -> None:
+        outputs = run_pipeline(self.config, validate=False)
+        summary = self.base / "result.json"
+        summary.write_text("{}")
+        for warmups, field, message in (
+            (2, "ann_path", "warmup 2: annotation"),
+            (1, "fasta_path", "run 1: fasta"),
+            (0, "ann_path", "run 2: annotation"),
+        ):
+            changed = self.base / "different-line-endings"
+            changed.write_bytes(getattr(outputs, field).read_bytes().replace(b"\n", b"\r\n"))
+            pipeline = Mock(side_effect=[outputs, replace(outputs, **{field: changed})])
+            with (
+                self.subTest(warmups=warmups),
+                patch.dict(self.main.__globals__, run_pipeline=pipeline),
+                redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(MSSPackError, message + " SHA-256 mismatch"),
+            ):
+                self.main([
+                    *self.args, "--warmups", str(warmups), "--verify-outputs",
+                    "--json-out", str(summary),
+                ])
+            self.assertEqual(pipeline.call_count, 2)
+            self.assertEqual(summary.read_text(), "{}")
+
+    def test_benchmark_cli_reports_operational_errors_without_tracebacks(self) -> None:
+        for flag, value in (
+            ("--warmups", "-1"), ("--repeats", "0"), ("--json-out", str(self.config)),
+        ):
+            with self.subTest(flag=flag):
+                result = subprocess.run(
+                    [sys.executable, SCRIPTS / "benchmark_pack.py", *self.args, flag, value],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(flag, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(self.output.exists())
 
     def test_json_rejects_protected_paths_before_cleanup_or_pack(self) -> None:
         self.config.write_text(self.config.read_text() + """
@@ -302,9 +412,10 @@ assessment_json = "assessment.json"
         summary = self.base / "result.json"
         original = self.config.read_bytes()
 
-        def redirect(*args, **kwargs) -> None:
+        def redirect(*args, **kwargs) -> PipelineOutputs:
             if not summary.is_symlink():
                 summary.symlink_to(self.config)
+            return run_pipeline(*args, **kwargs)
 
         with patch.dict(self.main.__globals__, run_pipeline=redirect), redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(ValueError, "--json-out"):
@@ -315,8 +426,9 @@ assessment_json = "assessment.json"
     def test_json_replace_failure_preserves_previous_summary(self) -> None:
         summary = self.base / "result.json"
         summary.write_text("{}")
+        outputs = run_pipeline(self.config, validate=False)
         with (
-            patch.dict(self.main.__globals__, run_pipeline=Mock()),
+            patch.dict(self.main.__globals__, run_pipeline=Mock(return_value=outputs)),
             patch("msspack.utils.os.replace", side_effect=OSError("replace failed")),
             redirect_stdout(io.StringIO()),
             self.assertRaisesRegex(OSError, "replace failed"),

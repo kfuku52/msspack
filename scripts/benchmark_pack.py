@@ -16,9 +16,10 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from msspack.config import WriterConfig, writing_config  # noqa: E402
 from msspack.execution import SYSTEM_ALIASES, check_force_path  # noqa: E402
+from msspack.manifest_io import read_build_manifest  # noqa: E402
 from msspack.output_state import output_directory_lock  # noqa: E402
-from msspack.pipeline import run_pipeline  # noqa: E402
-from msspack.utils import MSSPackError, atomic_text_writer  # noqa: E402
+from msspack.pipeline import PipelineOutputs, run_pipeline  # noqa: E402
+from msspack.utils import MSSPackError, atomic_text_writer, file_digest  # noqa: E402
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -33,6 +34,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Number of timed runs to execute",
     )
     parser.add_argument(
+        "--warmups",
+        type=int,
+        default=0,
+        help="Number of untimed runs before measurement (default: 0)",
+    )
+    parser.add_argument(
+        "--verify-outputs",
+        action="store_true",
+        help="Compare annotation and FASTA SHA-256 after every run, including warmups",
+    )
+    parser.add_argument(
         "--no-validate",
         action="store_true",
         help="Skip Parser/transChecker during the benchmark",
@@ -40,12 +52,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--clean-first",
         action="store_true",
-        help="Clear the configured output directory before the first run",
+        help="Clear the output directory once before the first warmup or timed run",
     )
     parser.add_argument(
         "--clean-between-runs",
         action="store_true",
-        help="Clear the configured output directory before every timed run",
+        help="Clear the output directory before every run, including warmups",
     )
     parser.add_argument(
         "--json-out",
@@ -151,8 +163,20 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.repeats <= 0:
         raise ValueError("--repeats must be greater than zero")
+    if args.warmups < 0:
+        raise ValueError("--warmups must be nonnegative")
     with writing_config(args.config) as writer:
         return _benchmark(args, writer)
+
+
+def _verify_outputs(outputs: PipelineOutputs, expected: dict[str, str], label: str) -> None:
+    for name, path in (("annotation", outputs.ann_path), ("fasta", outputs.fasta_path)):
+        digest = file_digest(path)
+        baseline = expected.setdefault(name, digest)
+        if digest != baseline:
+            raise MSSPackError(
+                f"{label}: {name} SHA-256 mismatch (expected {baseline}, got {digest})"
+            )
 
 
 def _benchmark(args: argparse.Namespace, writer: WriterConfig) -> int:
@@ -161,22 +185,49 @@ def _benchmark(args: argparse.Namespace, writer: WriterConfig) -> int:
         _check_json_out(writer, json_out)
 
     runs: list[float] = []
-    for run_index in range(args.repeats):
-        if args.clean_between_runs or (run_index == 0 and args.clean_first):
+    samples = []
+    output_sha256: dict[str, str] = {}
+    for index in range(args.warmups + args.repeats):
+        if args.clean_between_runs or (index == 0 and args.clean_first):
             remove_output_dir(writer.source)
-        started = time.perf_counter()
-        run_pipeline(writer.source, validate=not args.no_validate)
-        elapsed = time.perf_counter() - started
+        warmup = index < args.warmups
+        label = f"warmup {index + 1}" if warmup else f"run {len(runs) + 1}"
+        # Keep the manifest and published pair together until sampling is complete.
         writer.check()
-        runs.append(elapsed)
-        print(f"run {run_index + 1}: {elapsed:.3f}s")
+        with output_directory_lock(writer.root):
+            if not warmup:
+                started = time.perf_counter()
+                cpu_started = time.process_time()
+            outputs = run_pipeline(writer.source, validate=not args.no_validate)
+            if not warmup:
+                cpu_elapsed = time.process_time() - cpu_started
+                elapsed = time.perf_counter() - started
+            if args.verify_outputs:
+                _verify_outputs(outputs, output_sha256, label)
+            writer.check()
+            if warmup:
+                print(f"{label}: done")
+                continue
+            manifest = read_build_manifest(outputs.manifest_path, required=True)
+            runs.append(elapsed)
+            samples.append({
+                "wall_seconds": elapsed,
+                "process_cpu_seconds": cpu_elapsed,
+                "stage_summary": manifest["stage_summary"],
+                "validation_enabled": manifest["validation"]["enabled"],
+            })
+            print(f"{label}: {elapsed:.3f}s")
 
     summary = {
         "config": str(writer.path),
         "repeats": args.repeats,
+        "warmups": args.warmups,
+        "verify_outputs": args.verify_outputs,
+        "output_sha256": output_sha256,
         "validate": not args.no_validate,
         "clean_first": args.clean_first,
         "clean_between_runs": args.clean_between_runs,
+        "samples": samples,
         "runs_seconds": runs,
         "min_seconds": min(runs),
         "max_seconds": max(runs),
@@ -197,4 +248,7 @@ def _benchmark(args: argparse.Namespace, writer: WriterConfig) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (MSSPackError, OSError, ValueError) as exc:
+        raise SystemExit(f"error: {exc}") from None

@@ -167,8 +167,28 @@ For repeatable offline sequence workloads and recorded comparisons, see
 Additional assembly-memory, transcript, annotation, and cached-workflow workloads
 are available through `python scripts/benchmark_followup.py --help`.
 Use a disposable output directory and leave the config unchanged across repeats.
-`--clean-first` clears it once and `--clean-between-runs` clears it before every
-run, including the first. Both preserve the output lock and stop on a busy writer.
+To measure stage reuse on the offline demo, run one untimed warmup followed by
+three timed runs and check the published files across all four iterations.
+
+```bash
+bench_dir=$(mktemp -d)
+msspack demo --output "$bench_dir/demo" &&
+python scripts/benchmark_pack.py --config "$bench_dir/demo/config.toml" \
+  --no-validate --clean-first --warmups 1 --repeats 3 --verify-outputs \
+  --json-out "$bench_dir/summary.json"
+```
+
+`--warmups` defaults to zero. `--clean-first` clears the output once before the
+first iteration. For a fresh output tree each time, use `--clean-between-runs`,
+which clears it before every warmup and timed run. Both preserve the output lock
+and stop on a busy writer. Neither clears OS caches.
+
+Each timed entry in `samples` reports wall time, Python process CPU time
+(excluding child processes), and manifest counts of stages run and reused.
+`validate` allows the configured checks, while `validation_enabled` shows whether
+any were enabled for that sample. `--verify-outputs` hashes the annotation and
+FASTA outside the timers, records the first pair of SHA-256 digests in
+`output_sha256`, and stops on a mismatch before writing the summary.
 Keep `--json-out` separate from the config, inputs, databases, tool caches and
 output tree. Reruns atomically replace an ordinary summary file. Avoid symlinks
 in either path, including parents. Standard macOS aliases such as `/tmp` work.
