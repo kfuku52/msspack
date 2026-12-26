@@ -1,14 +1,17 @@
 import hashlib
 import io
 import json
+import os
 import shutil
 import tarfile
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from msspack.cli import main
 from msspack.ddbj_tools import (
     MSSPackError,
     ToolInstallation,
@@ -45,6 +48,84 @@ class ToolInstallTests(unittest.TestCase):
             patch("urllib.request.urlopen", side_effect=lambda *a, **kw: io.BytesIO(data.getvalue()))
         )
         self.original = install_component("uMe", cache_dir=self.cache)
+
+    def test_damaged_metadata_does_not_hide_another_component(self) -> None:
+        root = self.cache / "ddbj-tools" / "parser" / "6.80"
+        root.mkdir(parents=True)
+        (root / "jParser.sh").write_bytes(b"fixture")
+        metadata = root / ".msspack-install.json"
+        self.download.reset_mock()
+        for label, data in (
+            ("encoding", b'{"bad":"\xff"}'),
+            ("integer", b'{"bad":' + b"9" * 5000 + b"}"),
+            ("nesting", b'{"bad":' + b"[" * 100_000 + b"]" * 100_000 + b"}"),
+            ("nonfinite", b'{"bad":1e9999}'),
+        ):
+            with self.subTest(label=label):
+                metadata.write_bytes(data)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(main(["tools", "list", "--cache-dir", str(self.cache)]), 0)
+                self.assertEqual(output.getvalue(), f"ume\t9.99\t{self.original.root}\n")
+                self.assertIsNone(read_installation_metadata(root))
+        self.download.assert_not_called()
+
+    def test_discovery_isolates_directory_and_executable_errors(self) -> None:
+        (self.cache / "ddbj-tools" / "parser").touch()
+        self.assertEqual(list_installed(self.cache), {"ume": self.original})
+        with patch("msspack.ddbj_tools.file_digest", side_effect=PermissionError):
+            self.assertEqual(list_installed(self.cache), {})
+
+    def test_damaged_newer_version_does_not_enable_an_older_one(self) -> None:
+        newer = self.original.root.with_name("10.0")
+        newer.symlink_to(self.cache / "missing", target_is_directory=True)
+        self.assertEqual(list_installed(self.cache), {})
+        newer.unlink()
+        newer.mkdir()
+        (newer / "UME.sh").write_bytes(b"fixture")
+        (newer / ".msspack-install.json").write_bytes(b"\xff")
+        self.assertEqual(list_installed(self.cache), {})
+
+    def test_present_download_must_prove_the_trusted_checksum(self) -> None:
+        metadata = read_installation_metadata(self.original)
+        download = metadata["download"]
+        for invalid in (
+            None, [], "bad", {},
+            {**download, "checksum_verified": 1},
+            {**download, "sha256": "0" * 64},
+            {**download, "expected_sha256": None},
+        ):
+            with self.subTest(download=invalid):
+                metadata["download"] = invalid
+                self.original.metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+                self.assertNotIn("ume", list_installed(self.cache))
+
+    def test_reinstall_does_not_discard_damaged_download_metadata(self) -> None:
+        sidecar = self.cache / "downloads" / f"{self.archive}.json"
+        sidecar.write_bytes(b"\xff")
+        with patch("msspack.ddbj_tools._download"), self.assertRaisesRegex(
+            MSSPackError, "download metadata"
+        ):
+            install_component("ume", cache_dir=self.cache, reinstall=True)
+        self.assertEqual(list_installed(self.cache), {"ume": self.original})
+
+    def test_discovery_rejects_linked_directories_and_metadata(self) -> None:
+        link = self.original.root / "extra"
+        link.symlink_to(self.cache, target_is_directory=True)
+        self.assertNotIn("ume", list_installed(self.cache))
+        link.unlink()
+        metadata = self.original.metadata_path
+        target = metadata.rename(self.cache / "metadata")
+        metadata.symlink_to(target)
+        self.assertNotIn("ume", list_installed(self.cache))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFOs")
+    def test_discovery_does_not_open_metadata_fifo(self) -> None:
+        self.original.metadata_path.unlink()
+        os.mkfifo(self.original.metadata_path)
+        with patch("builtins.open", side_effect=AssertionError("opened FIFO")) as opened, patch(
+            "io.open", opened,
+        ):
+            self.assertEqual(list_installed(self.cache), {})
 
     def test_reinstall_preserves_previous_install_on_preparation_failure(self) -> None:
         for step in ("_download", "_unpack", "_write_installation_metadata"):
@@ -307,26 +388,67 @@ class ToolResolutionTests(unittest.TestCase):
             self.assertIn("sha256", metadata)
 
     def test_download_rejects_checksum_mismatch_without_publishing_archive(self) -> None:
-        class FakeResponse(io.BytesIO):
-            def __enter__(self) -> "FakeResponse":
-                return self
+        cache = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        destination = cache / "Parser_V9.99.tar.gz"
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    destination.write_bytes(b"original")
+                with (
+                    patch("urllib.request.urlopen", return_value=io.BytesIO(b"tampered")),
+                    self.assertRaisesRegex(MSSPackError, "Checksum mismatch"),
+                ):
+                    _download(
+                        "https://example.test/Parser_V9.99.tar.gz",
+                        destination,
+                        expected_sha256="0" * 64,
+                    )
+                if existing:
+                    self.assertEqual(destination.read_bytes(), b"original")
+                else:
+                    self.assertFalse(destination.exists())
+                self.assertEqual(list(cache.iterdir()), [destination] if existing else [])
 
-            def __exit__(self, exc_type, exc, tb) -> None:
-                self.close()
+    def test_failed_download_closes_descriptor_once_and_preserves_cache(self) -> None:
+        cache = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        destination = cache / "tool.zip"
+        sidecar = cache / "tool.zip.json"
+        destination.write_bytes(b"original")
+        sidecar.write_bytes(b"original metadata")
+        close = os.close
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            destination = Path(tmp_dir) / "Parser_V9.99.tar.gz"
-            with patch(
-                "urllib.request.urlopen",
-                return_value=FakeResponse(b"tampered"),
-            ), self.assertRaisesRegex(MSSPackError, "Checksum mismatch"):
-                _download(
-                    "https://example.test/Parser_V9.99.tar.gz",
-                    destination,
-                    expected_sha256="0" * 64,
-                )
+        def close_live_descriptor(fd: int) -> None:
+            # An already closed number could now identify an unrelated open file.
+            try:
+                os.fstat(fd)
+            except OSError:
+                self.fail("second close of a released descriptor")
+            close(fd)
 
-            self.assertFalse(destination.exists())
+        for step, error in (
+            ("urllib.request.urlopen", OSError("connection failed")),
+            ("os.fdopen", KeyboardInterrupt()),
+            ("shutil.copyfileobj", OSError("copy failed")),
+            ("file_digest", KeyboardInterrupt()),
+            ("os.replace", OSError("replace failed")),
+        ):
+            with self.subTest(step=step):
+                fd, name = tempfile.mkstemp(dir=cache, suffix=".part")
+                response = io.BytesIO(b"replacement")
+                with (
+                    patch("msspack.ddbj_tools.mkstemp", return_value=(fd, name)),
+                    patch("urllib.request.urlopen", return_value=response),
+                    patch(f"msspack.ddbj_tools.{step}", side_effect=error),
+                    patch("os.close", close_live_descriptor),
+                    self.assertRaises(type(error)) as raised,
+                ):
+                    _download("https://example.test/tool.zip", destination)
+                self.assertIs(raised.exception, error)
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                self.assertCountEqual(cache.iterdir(), [destination, sidecar])
+                self.assertEqual(destination.read_bytes(), b"original")
+                self.assertEqual(sidecar.read_bytes(), b"original metadata")
 
     def test_install_rejects_unreviewed_archive_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir, patch(

@@ -11,6 +11,27 @@ from msspack.doctor import doctor_succeeded, run_doctor
 
 
 class DoctorTests(unittest.TestCase):
+    def test_damaged_tool_reports_recovery_and_respects_validation_settings(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = load_config(write_demo_dataset(base / "demo") / "config.toml")
+        config.busco.run_cds = config.busco.run_genome = False
+        config.tools.cache_dir = str(base / "tool cache")
+        root = config.cache_dir / "ddbj-tools" / "parser" / "6.80"
+        root.mkdir(parents=True)
+        (root / "jParser.sh").write_bytes(b"fixture")
+        (root / ".msspack-install.json").write_bytes(b"\xff")
+        for required in (False, True):
+            with self.subTest(required=required), patch("msspack.doctor.which", return_value="tool"):
+                config.pipeline.validate_with_parser = required
+                checks = run_doctor(config)
+                parser = next(check for check in checks if check.name == "DDBJ parser")
+                self.assertFalse(parser.ok)
+                self.assertEqual(parser.required, required)
+                self.assertEqual(doctor_succeeded(checks), not required)
+                self.assertIn(str(config.cache_dir), parser.detail)
+                self.assertIn("tools install", parser.detail)
+                self.assertIn("--reinstall", parser.detail)
+
     def test_run_doctor_rejects_unusable_project_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = write_demo_dataset(Path(tmp_dir) / "demo")

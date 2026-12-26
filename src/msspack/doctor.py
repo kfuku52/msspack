@@ -4,6 +4,7 @@ import gzip
 import importlib.util
 import os
 import platform
+import shlex
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +14,7 @@ from .databases import cdd_data_directory_ready, require_cdd_prefix
 from .ddbj_tools import list_installed
 from .fasta import iter_fasta
 from .gff import GFFRecord, repair_attributes
-from .utils import MSSPackError, expand_path, which
+from .utils import MSSPackError, default_cache_dir, expand_path, which
 
 
 @dataclass
@@ -238,34 +239,23 @@ def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
         )
     )
 
-    installed = list_installed(config.cache_dir if config else None)
-    for component in ("parser", "transchecker"):
+    cache = config.cache_dir if config else None
+    installed = list_installed(cache)
+    cache = cache or default_cache_dir()
+    for component, required in (
+        ("parser", config is None or config.pipeline.validate_with_parser),
+        ("transchecker", config is None or config.pipeline.validate_with_transchecker),
+        ("ume", False),
+    ):
         item = installed.get(component)
-        required = validation_required and (
-            (component == "parser" and (config is None or config.pipeline.validate_with_parser))
-            or (
-                component == "transchecker"
-                and (config is None or config.pipeline.validate_with_transchecker)
+        detail = str(item.root) if item else "not installed"
+        if item is None and os.path.lexists(cache / "ddbj-tools" / component):
+            detail = (
+                "No verified installation. Check cache permissions or run "
+                f"msspack tools install --reinstall {component} --cache-dir {shlex.quote(str(cache))}"
             )
-        )
-        checks.append(
-            Check(
-                f"DDBJ {component}",
-                item is not None,
-                str(item.root) if item else "not installed",
-                required=required,
-            )
-        )
-
-    ume = installed.get("ume")
-    checks.append(
-        Check(
-            "DDBJ ume (optional)",
-            ume is not None,
-            str(ume.root) if ume else "not installed",
-            required=False,
-        )
-    )
+        name = "DDBJ ume (optional)" if component == "ume" else f"DDBJ {component}"
+        checks.append(Check(name, item is not None, detail, required=required))
 
     if config is not None:
         output_ok, output_detail = _directory_target_check(config.output_dir)

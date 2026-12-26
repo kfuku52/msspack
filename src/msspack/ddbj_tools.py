@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkstemp
 
+from .manifest_io import read_cached_object, read_json_object
 from .utils import (
     MSSPackError,
     default_cache_dir,
@@ -113,14 +114,17 @@ def _installation_tree_sha256(root: Path) -> str:
     digest = hashlib.sha256()
     metadata_path = root / ".msspack-install.json"
     for child in sorted(root.rglob("*"), key=lambda path: str(path.relative_to(root))):
-        if child == metadata_path or child.is_dir():
+        if child == metadata_path:
             continue
-        if child.is_symlink() or not child.is_file():
+        mode = child.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            continue
+        if not stat.S_ISREG(mode):
             raise MSSPackError(f"Unsupported file in DDBJ tool installation: {child}")
         relative = str(child.relative_to(root)).encode("utf-8")
         digest.update(relative)
         digest.update(b"\0")
-        digest.update(f"{stat.S_IMODE(child.stat().st_mode):o}".encode("ascii"))
+        digest.update(f"{stat.S_IMODE(mode):o}".encode("ascii"))
         digest.update(b"\0")
         with child.open("rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -135,13 +139,12 @@ def _write_json(path: Path, payload: dict[str, object]) -> Path:
 
 
 def _read_json(path: Path) -> dict[str, object] | None:
-    if not path.exists():
-        return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if path.is_symlink():
+            return None
+    except OSError:
         return None
-    return payload if isinstance(payload, dict) else None
+    return read_cached_object(path)
 
 
 def _download_metadata_path(archive_path: Path) -> Path:
@@ -162,10 +165,15 @@ def _download(
     )
     temporary = Path(temporary_name)
     try:
-        with urllib.request.urlopen(url, timeout=120) as response, os.fdopen(
-            descriptor, "wb"
-        ) as handle:
-            shutil.copyfileobj(response, handle)
+        # Keep ownership even if opening the response or wrapping the descriptor fails.
+        try:
+            with (
+                os.fdopen(descriptor, "wb", closefd=False) as handle,
+                urllib.request.urlopen(url, timeout=120) as response,
+            ):
+                shutil.copyfileobj(response, handle)
+        finally:
+            os.close(descriptor)
         actual_sha256 = file_digest(temporary)
         if expected_sha256 is not None and actual_sha256 != expected_sha256:
             raise MSSPackError(
@@ -174,10 +182,6 @@ def _download(
             )
         os.replace(temporary, destination)
     except BaseException:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
         temporary.unlink(missing_ok=True)
         raise
     _write_json(
@@ -225,24 +229,18 @@ def _extract_tar_safely(archive: tarfile.TarFile, destination: Path) -> None:
             archive.extract(member, destination)
 
 
-def _is_valid_installation(root: Path, component: str) -> bool:
-    if not root.exists() or not root.is_dir():
-        return False
-    executable = ToolInstallation(
-        component=component,
-        version="",
-        archive_name="",
-        root=root,
-    ).executable
-    if not (executable.exists() and executable.is_file()):
-        return False
-    metadata = read_installation_metadata(root)
+def _verified_installation(root: Path, component: str) -> ToolInstallation | None:
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            return None
+        metadata = read_installation_metadata(root)
+    except OSError:
+        return None
     if metadata is None:
-        return False
-    archive_name_value = metadata.get("archive_name")
-    if not isinstance(archive_name_value, str):
-        return False
-    archive_name = archive_name_value
+        return None
+    archive_name = metadata.get("archive_name")
+    if not isinstance(archive_name, str):
+        return None
     match = _PATTERNS[component].fullmatch(archive_name)
     if (
         metadata.get("component") != component
@@ -251,30 +249,38 @@ def _is_valid_installation(root: Path, component: str) -> bool:
         or match.group("version") != root.name
         or archive_name not in TRUSTED_ARCHIVE_SHA256
     ):
-        return False
-    expected_executable_sha256 = metadata.get("executable_sha256")
-    if not isinstance(expected_executable_sha256, str):
-        return False
-    if expected_executable_sha256 != file_digest(executable):
-        return False
-    expected_tree_sha256 = metadata.get("installation_tree_sha256")
-    if not isinstance(expected_tree_sha256, str):
-        return False
-    try:
-        if expected_tree_sha256 != _installation_tree_sha256(root):
-            return False
-    except (MSSPackError, OSError):
-        return False
-    download = metadata.get("download")
-    if isinstance(download, dict):
+        return None
+    # Older installs can lack download provenance, but a present record must verify.
+    if "download" in metadata:
+        download = metadata["download"]
         trusted_sha256 = TRUSTED_ARCHIVE_SHA256[archive_name]
         if (
-            download.get("checksum_verified") is not True
+            not isinstance(download, dict)
+            or download.get("checksum_verified") is not True
             or download.get("expected_sha256") != trusted_sha256
             or download.get("sha256") != trusted_sha256
         ):
-            return False
-    return True
+            return None
+    expected_executable = metadata.get("executable_sha256")
+    expected_tree = metadata.get("installation_tree_sha256")
+    if not isinstance(expected_executable, str) or not isinstance(expected_tree, str):
+        return None
+    installation = ToolInstallation(component, root.name, archive_name, root, metadata)
+    executable = installation.executable
+    try:
+        if not stat.S_ISREG(executable.lstat().st_mode):
+            return None
+        if expected_executable != file_digest(executable):
+            return None
+        if expected_tree != _installation_tree_sha256(root):
+            return None
+    except (MSSPackError, OSError, UnicodeError):
+        return None
+    return installation
+
+
+def _is_valid_installation(root: Path, component: str) -> bool:
+    return _verified_installation(root, component) is not None
 
 
 def read_installation_metadata(root: Path | ToolInstallation) -> dict[str, object] | None:
@@ -303,7 +309,9 @@ def _write_installation_metadata(
         )
     archive_metadata = None
     if archive_path is not None:
-        archive_metadata = _read_json(_download_metadata_path(archive_path))
+        archive_metadata = read_json_object(
+            _download_metadata_path(archive_path), description="DDBJ download metadata"
+        )
     payload: dict[str, object] = {
         "component": component,
         "version": version,
@@ -399,10 +407,10 @@ def install_component(
         previous = parent / f".previous-{version}"
         if previous.exists() and not root.exists():
             previous.rename(root)
-        if not reinstall and _is_valid_installation(root, component):
-            metadata = read_installation_metadata(root)
-            assert metadata is not None
-            return ToolInstallation(component, version, archive_name, root, metadata)
+        if not reinstall:
+            existing = _verified_installation(root, component)
+            if existing is not None:
+                return existing
         if root.is_symlink() or (root.exists() and not root.is_dir()):
             raise MSSPackError(f"Refusing to replace a non-directory tool installation: {root}")
 
@@ -436,42 +444,35 @@ def install_component(
     return ToolInstallation(component, version, archive_name, root, metadata)
 
 
+def _latest_version_root(component_dir: Path) -> Path | None:
+    latest = None
+    latest_version: tuple[int, ...] = ()
+    try:
+        for entry in component_dir.iterdir():
+            try:
+                version = _version_key(entry.name)
+            except ValueError:
+                continue
+            mode = entry.lstat().st_mode
+            # Even a dangling link must not silently expose an older version.
+            if version > latest_version and (stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+                latest, latest_version = entry, version
+    except OSError:
+        return None
+    return latest
+
+
 def list_installed(cache_dir: str | Path | None = None) -> dict[str, ToolInstallation]:
     installations: dict[str, ToolInstallation] = {}
     base = cache_root(cache_dir) / "ddbj-tools"
-    if not base.exists():
-        return installations
-
     for component in _PATTERNS:
-        component_dir = base / component
-        if not component_dir.exists():
+        # Only verify the newest version. A failed check must not select an older one.
+        root = _latest_version_root(base / component)
+        if root is None:
             continue
-        versions = []
-        for entry in component_dir.iterdir():
-            if not entry.is_dir():
-                continue
-            try:
-                _version_key(entry.name)
-            except ValueError:
-                continue
-            versions.append(entry.name)
-        if not versions:
-            continue
-        version = max(versions, key=_version_key)
-        root = component_dir / version
-        if not _is_valid_installation(root, component):
-            continue
-        metadata = read_installation_metadata(root)
-        archive_name = ""
-        if metadata is not None:
-            archive_name = str(metadata.get("archive_name", ""))
-        installations[component] = ToolInstallation(
-            component=component,
-            version=version,
-            archive_name=archive_name,
-            root=root,
-            metadata=metadata,
-        )
+        installation = _verified_installation(root, component)
+        if installation is not None:
+            installations[component] = installation
     return installations
 
 

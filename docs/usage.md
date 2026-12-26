@@ -145,6 +145,12 @@ component is replaced separately, after its archive, files and metadata pass
 verification. If another installation of the same component is in progress in
 that cache, wait for it to finish and retry.
 
+`tools list` checks the newest cached version of each component. If its files
+or `.msspack-install.json` fail verification, the list omits that component
+and keeps other verified tools. It never falls back to an older version.
+Use `doctor --config` with your project TOML to check the cache location and
+see how to reinstall a damaged tool. Disabled checks remain optional.
+
 `validate --ann FILE --fasta FILE` always requests **both** DDBJ tools, even if
 `--config` disables pipeline validation. Its optional config supplies Java/cache
 settings; without it, platform cache and `java` with a `16G` heap are used.
