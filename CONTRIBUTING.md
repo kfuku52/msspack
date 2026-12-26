@@ -112,7 +112,10 @@ python -m twine check dist/*
 
 The audit queries vulnerability services; build isolation can download build
 requirements. All commands must exit zero; distribution verification prints each
-verified archive. Keep the original archive names so the checker can match the
+verified archive. Use the checker from a complete checkout or unpacked sdist.
+It requires every `.py` file under `src/msspack/` in both archive layouts,
+including untracked files. Without that tree it checks only the explicit file list.
+Keep the original archive names so the checker can match the
 sdist root and wheel license directory to the package version. Use fresh
 packaging outputs so stale wheels are not checked.
 For an existing checkout with valuable build artifacts, perform packaging in a

@@ -15,18 +15,21 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 class DistributionTests(unittest.TestCase):
     def setUp(self) -> None:
-        checker = runpy.run_path(str(SCRIPTS / "check_distribution.py"))
-        self.verify = checker["verify_distribution"]
-        self.wheel_files = checker["_WHEEL_FILES"]
-        self.sdist_files = checker["_SDIST_FILES"]
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scripts = root / "scripts"
+        scripts.mkdir()
+        script = shutil.copy(SCRIPTS / "check_distribution.py", scripts)
+        checker = runpy.run_path(str(script))
+        self.verify = checker["verify_distribution"]
+        self.package_files = set(checker["_PACKAGE_FILES"])
+        self.sdist_files = checker["_SDIST_FILES"]
         self.wheel = root / "msspack-0.3.0-py3-none-any.whl"
         self.sdist = root / "msspack-0.3.0.tar.gz"
 
     def _write_wheel(self, omit: str = "", extra: str | zipfile.ZipInfo | None = None) -> None:
         with zipfile.ZipFile(self.wheel, "w") as archive:
             for name in (
-                *self.wheel_files,
+                *sorted(self.package_files),
                 "msspack-0.3.0.dist-info/licenses/LICENSE",
                 "msspack-0.3.0.dist-info/licenses/THIRD_PARTY_NOTICES.md",
             ):
@@ -37,7 +40,8 @@ class DistributionTests(unittest.TestCase):
 
     def _write_sdist(self, omit: str = "", extra: tarfile.TarInfo | None = None) -> None:
         with tarfile.open(self.sdist, "w:gz") as archive:
-            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", *self.sdist_files):
+            package = (f"src/{name}" for name in sorted(self.package_files))
+            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", *self.sdist_files, *package):
                 if name != omit:
                     archive.addfile(tarfile.TarInfo(f"msspack-0.3.0/{name}"))
             if extra is not None:
@@ -48,6 +52,40 @@ class DistributionTests(unittest.TestCase):
         self._write_sdist()
         self.verify(self.wheel)
         self.verify(self.sdist)
+
+    def test_both_layouts_require_source_modules_and_runtime_files(self) -> None:
+        modules = (
+            "msspack/__init__.py",
+            "msspack/cli.py",
+            "msspack/report_html.py",
+            "msspack/mss_converter/render.py",
+            "msspack/new_package/future.py",
+        )
+        for name in modules:
+            source = self.wheel.parent / "src" / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text("raise AssertionError('must not import')\n")
+        self.package_files.update(modules)
+        self._write_wheel()
+        self._write_sdist()
+        self.verify(self.wheel)
+        self.verify(self.sdist)
+
+        for name in (
+            *modules,
+            "msspack/submission_update.py",
+            "msspack/py.typed",
+            "msspack/templates/msspack.example.toml",
+            "msspack/demo_data/config.toml",
+        ):
+            with self.subTest(wheel=name):
+                self._write_wheel(omit=name)
+                with self.assertRaisesRegex(ValueError, name):
+                    self.verify(self.wheel)
+            with self.subTest(sdist=name):
+                self._write_sdist(omit=f"src/{name}")
+                with self.assertRaisesRegex(ValueError, f"msspack-0.3.0/src/{name}"):
+                    self.verify(self.sdist)
 
     def test_later_link_cannot_replace_a_required_file(self) -> None:
         link = zipfile.ZipInfo("msspack/py.typed")

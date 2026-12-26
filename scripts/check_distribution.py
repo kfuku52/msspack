@@ -9,14 +9,15 @@ import zipfile
 from pathlib import Path
 
 _LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
+# Keep these guarantees even when scripts are copied without the source tree.
 _PACKAGE_FILES = (
+    "msspack/__init__.py",
     "msspack/annotation_consistency.py",
     "msspack/annotation_consistency_plots.py",
     "msspack/annotation_taxonomy.py",
+    "msspack/cli.py",
     "msspack/database_lock.py",
     "msspack/databases.py",
-    "msspack/functional_annotation.py",
-    "msspack/product_names.py",
     "msspack/demo_data/README.md",
     "msspack/demo_data/annotation.gff3",
     "msspack/demo_data/config.functional.toml",
@@ -24,15 +25,14 @@ _PACKAGE_FILES = (
     "msspack/demo_data/expected-summary.json",
     "msspack/demo_data/genome.fa",
     "msspack/demo_data/reference.faa",
-    "msspack/workflow.py",
-)
-_WHEEL_FILES = (
-    *_PACKAGE_FILES,
-    "msspack/py.typed",
-    "msspack/templates/msspack.example.toml",
-    "msspack/submission_update.py",
+    "msspack/functional_annotation.py",
     "msspack/output_state.py",
+    "msspack/product_names.py",
+    "msspack/py.typed",
+    "msspack/submission_update.py",
+    "msspack/templates/msspack.example.toml",
     "msspack/transcript_models.py",
+    "msspack/workflow.py",
 )
 _SDIST_FILES = (
     "CHANGELOG.md",
@@ -46,7 +46,6 @@ _SDIST_FILES = (
     "docs/assets/sample-pipeline-gene-flow.sankey.svg",
     "examples/msspack.example.toml",
     "scripts/check_distribution.py",
-    *(f"src/{name}" for name in _PACKAGE_FILES),
     "tests/test_annotation_consistency.py",
     "tests/test_annotation_taxonomy.py",
     "tests/test_database_lock.py",
@@ -62,6 +61,15 @@ _SDIST_FILES = (
     "tests/fixtures/minimal_pack/input.fa",
     "tests/fixtures/minimal_pack/input.gff3",
 )
+
+
+def _package_files() -> list[str]:
+    src = Path(__file__).resolve().parents[1] / "src"
+    files = set(_PACKAGE_FILES)
+    for module in (src / "msspack").rglob("*.py"):
+        if module.is_file():
+            files.add(module.relative_to(src).as_posix())
+    return sorted(files)
 
 
 # ZIP and tar lookups use the last member with a given name, even if it's a link.
@@ -92,15 +100,17 @@ def verify_distribution(path: Path) -> None:
         licenses = f"msspack-{fields[1]}.dist-info/licenses"
         members = _wheel_members(path)
         required = [f"{licenses}/{name}" for name in _LICENSE_FILES]
-        required.extend(_WHEEL_FILES)
+        package_prefix = ""
     elif path.name.endswith(".tar.gz"):
         root = path.name.removesuffix(".tar.gz")
         if not root.startswith("msspack-") or root == "msspack-":
             raise ValueError(f"Invalid msspack sdist name: {path}")
         members = _sdist_members(path)
         required = [f"{root}/{name}" for name in (*_LICENSE_FILES, *_SDIST_FILES)]
+        package_prefix = f"{root}/src/"
     else:
         raise ValueError(f"Unsupported distribution file: {path}")
+    required.extend(package_prefix + name for name in _package_files())
     missing = [name for name in required if not members.get(name)]
     if missing:
         raise ValueError(f"{path} is missing required files: {', '.join(missing)}")
