@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.8.27 - 2026-12-27
+
+- Defer pipeline imports at CLI startup and show the offline demo in `--help`.
+  `doctor` now flags unwritable output paths and damaged manifests.
+- Check locks and detect config changes before writing project outputs.
+  Preserve reusable stage results when a forced rebuild stops early.
+- Keep completed validation results and distinguish failed checks from
+  checks that never ran.
+- Check database manifests before overwriting them and keep previous tool
+  installations recoverable during updates.
+- Show stage timings in mobile-friendly HTML reports and keep local links
+  working when a project moves.
+- Isolate benchmark cleanup and summaries from project files. Strengthen
+  distribution checks and verify in CI that tests import `msspack` from the
+  installed wheel or unpacked sdist without falling back to the source checkout.
+
 ## 0.8.26 - 2026-12-26
 
 - Add a square project logo for software listings.
