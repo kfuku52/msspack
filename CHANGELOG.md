@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.26 - 2026-12-26
+
+- Add a square project logo for software listings.
+
 ## 0.8.25 - 2026-12-10
 
 - Consolidate linked, gap-disrupted coding models consistently during MSS
