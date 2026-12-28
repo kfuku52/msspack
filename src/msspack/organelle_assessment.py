@@ -5,7 +5,6 @@ import csv
 import hashlib
 import html
 import json
-import os
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -15,6 +14,7 @@ from .config import MSSPackConfig
 from .config_models import OrganelleConfig
 from .pipeline_plot_models import EventCount
 from .pipeline_plot_render import write_event_counts_pdf, write_event_counts_svg
+from .report_html import _attachment_path, _render_downloads, _render_table
 from .utils import MSSPackError, expand_path, file_digest, write_text
 
 STATES = {
@@ -235,13 +235,24 @@ def write_organelle_assessment(
     return data
 
 
+def _assessment_figure(base: Path, target: object, label: str) -> str:
+    path = _attachment_path(base, target)
+    svg = ""
+    if path is not None:
+        try:
+            svg = path.read_text(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            # The attachment disappeared between stat and read.
+            pass
+    content = svg or f"<p>{html.escape(label)} figure unavailable.</p>"
+    return f'<div class="figure">{content}</div>'
+
+
 def render_assessment_html(data: dict[str, Any], root: Path) -> str:
-    def path(key: str) -> Path:
-        value = Path(data[key])
-        return value if value.is_absolute() else root / value
     charts = ('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:16px">'
-              + "".join('<div class="figure">' + path(key).read_text(encoding="utf-8").replace('<svg ', '<svg style="max-width:100%;height:auto" ', 1) + '</div>'
-                        for key in ("functional_svg", "gene_content_svg")) + '</div>')
+              + _assessment_figure(root, data.get("functional_svg"), "Functional annotation")
+              + _assessment_figure(root, data.get("gene_content_svg"), "Reference gene-set recovery")
+              + '</div>')
     score = data["complete_percent"]
     label = f"{score:.1f}% ({data['state_counts'].get('complete', 0)}/{data['marker_count']})" if score is not None else "Not assessed"
     detected = data["detected_percent"]
@@ -250,11 +261,22 @@ def render_assessment_html(data: dict[str, Any], root: Path) -> str:
                  if detected is not None else "Marker detection percentage is not assessed.")
     panel = data.get("marker_set")
     description: str = html.escape(panel["definition"] + " [" + panel["id"] + ", " + panel["version"] + "]") if panel else "No reference set supplied."
-    rows = "".join('<tr>' + ''.join('<td>' + html.escape(str(value)) + '</td>' for value in
-                   (marker["gene"], marker["status"], ', '.join(m["locus_tag"] for m in marker.get("matches", [])), marker["evidence"])) + '</tr>'
-                   for marker in data["markers"])
-    links = ' | '.join('<a href="' + html.escape(os.path.relpath(path(key), root)) + '">' + label + '</a>'
-                       for key, label in [("functional_pdf", "Functions PDF"), ("gene_content_pdf", "Gene-content PDF"), ("gene_content_tsv", "Per-gene TSV")])
+    rows = "".join(
+        f'<tr><th scope="row">{html.escape(str(marker["gene"]))}</th>'
+        f'<td>{html.escape(str(marker["status"]))}</td>'
+        f'<td>{html.escape(", ".join(m["locus_tag"] for m in marker.get("matches", [])))}</td>'
+        f'<td>{html.escape(str(marker["evidence"]))}</td></tr>'
+        for marker in data["markers"]
+    )
+    evidence = _render_table(
+        "Reference genes and evidence", ("Gene", "Status", "Matched loci", "Evidence"), rows,
+    ) if rows else "<p>No reference genes were recorded.</p>"
+    downloads = _render_downloads(root, {
+        "Functions PDF": data.get("functional_pdf"),
+        "Gene-content PDF": data.get("gene_content_pdf"),
+        "Per-gene TSV": data.get("gene_content_tsv"),
+        "Swiss-Prot CDS evidence TSV": data.get("swissprot_tsv"),
+    })
     swiss = data.get("swissprot", {})
     swiss_html: str
     if swiss.get("database"):
@@ -265,14 +287,12 @@ def render_assessment_html(data: dict[str, Any], root: Path) -> str:
                       + html.escape(swiss["method"]) + ' Product names were not reassigned.</p>')
     else:
         swiss_html = '<p>Swiss-Prot: not assessed. Supplied gene/product labels do not establish Swiss-Prot matches.</p>'
-    if data.get("swissprot_tsv"):
-        links += ' | <a href="' + html.escape(os.path.relpath(path("swissprot_tsv"), root)) + '">Swiss-Prot CDS evidence TSV</a>'
     method: str = data.get("method") or "External functional classification and gene-content evaluation were not supplied."
     return ('<section class="organelle-assessment"><h4>Functional annotation and reference gene-set recovery</h4>'
-            + swiss_html + charts + '<p>' + links + '</p><p>Complete reference-gene models: <strong>' + label + '</strong>. '
+            + swiss_html + charts + downloads + '<p>Complete reference-gene models: <strong>' + label + '</strong>. '
             'This does not establish complete assembly structure or validated mature proteins.</p><p>' + description + '</p>'
             + '<p>' + html.escape(detection) + '</p>'
             + '<p>' + html.escape(method) + '</p>'
             + ''.join('<p>' + html.escape(str(note)) + '</p>' for note in data.get("limitations", []))
-            + '<details><summary>Reference genes and evidence</summary><table><tr><th>Gene</th><th>Status</th><th>Matched loci</th><th>Evidence</th></tr>'
-            + rows + '</table></details></section>')
+            + '<details><summary>Reference genes and evidence</summary>'
+            + evidence + '</details></section>')

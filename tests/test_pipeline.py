@@ -1,4 +1,7 @@
+import hashlib
+import importlib.metadata
 import json
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,6 +20,74 @@ from msspack.utils import MSSPackError
 
 
 class PipelineCacheTests(unittest.TestCase):
+    def test_implementation_digest_preserves_source_paths_and_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = root / "package"
+            nested = package / ".hidden" / "nested"
+            nested.mkdir(parents=True)
+            helper = nested / ".helper.py"
+            helper.write_bytes(b"old")
+            target = root / "target"
+            target.write_bytes(b"linked")
+            link = package / "link.py"
+            link.symlink_to(target)
+            (package / "alias").symlink_to(nested, target_is_directory=True)
+            (package / "ignored.txt").touch()
+            identity = {
+                "sources": {
+                    str(helper.relative_to(package)): execution._fingerprint(helper),
+                    "link.py": execution._fingerprint(target),
+                },
+                "python": list(sys.version_info[:3]),
+                "dependencies": {
+                    name: importlib.metadata.version(name) for name in ("biopython", "reportlab")
+                },
+            }
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            with patch.object(execution, "__file__", str(package / "execution.py")):
+                self.assertEqual(execution.implementation_fingerprint(), digest)
+                added = nested / "new.py"
+                added.touch()
+                self.assertNotEqual(execution.implementation_fingerprint(), digest)
+                added.unlink()
+                self.assertEqual(execution.implementation_fingerprint(), digest)
+                target.unlink()
+                self.assertNotEqual(execution.implementation_fingerprint(), digest)
+
+    def test_unreadable_package_directory_cannot_look_like_an_empty_package(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp)
+            (package / "helper.py").touch()
+            with (
+                patch.object(execution, "__file__", str(package / "execution.py")),
+                patch("os.scandir", side_effect=PermissionError),
+                self.assertRaises(PermissionError),
+            ):
+                execution.implementation_fingerprint()
+
+    def test_fingerprint_cache_evicts_cold_paths_and_reuses_hot_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cold, hot, alias = base / "cold", base / "hot", base / "alias"
+            cold.write_bytes(b"old input")
+            hot.write_bytes(b"shared input")
+            alias.symlink_to(hot)
+            original = execution._fingerprint(cold)
+            shared = execution._fingerprint(hot)
+            for i in range(1024):
+                path = base / str(i)
+                path.touch()
+                execution._fingerprint(path)
+                if i % 128 == 0:
+                    self.assertEqual(execution._fingerprint(hot), shared)
+
+            with patch.object(execution, "file_digest", wraps=execution.file_digest) as digest:
+                self.assertEqual(execution._fingerprint(alias), shared)
+                digest.assert_not_called()
+                self.assertEqual(execution._fingerprint(cold), original)
+                digest.assert_called_once_with(cold.resolve())
+
     def test_source_change_during_action_rejects_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -71,6 +142,7 @@ class PipelineCacheTests(unittest.TestCase):
             self.assertEqual(output.read_text(), "first")
             self.assertFalse(is_up_to_date([output], [source]))
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_manifest_write_preserves_out_of_band_sections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             base = Path(tmp_dir)

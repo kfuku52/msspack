@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import csv
-import json
 import re
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from .gff import child_ids, iter_gff_records
+from .manifest_io import read_build_manifest, read_json_object
 from .pipeline_plot_models import (
     GENE_SET_SPECS,
     SANKEY_COLORS,
@@ -40,28 +42,79 @@ CONSISTENCY_THRESHOLD_RE = re.compile(
     r"mutual coverage>=(?P<coverage>[0-9]+(?:\.[0-9]+)?)%"
 )
 
+GENE_SET_PATH_KEYS = {
+    "duplicate_removed_genes": "removed_gene_ids_path",
+    "transcript_changed_genes": "changed_gene_ids_path",
+    "inframe_updated_genes": "updated_gene_ids_path",
+    "padding_updated_genes": "updated_genes_path",
+    "genes_with_stops": "genes_with_stops_path",
+    "converted_to_misc_genes": "converted_gene_ids_path",
+}
+STAGE_PATH_KEYS = {*GENE_SET_PATH_KEYS.values(), "duplicate_map_path", "linked_fasta", "linked_gff"}
 
-def _parse_count(value: object | None) -> int | None:
+
+class ArtifactPaths:
+    """Interpret recorded artifact fields for plots and reports without changing the pack."""
+
+    def __init__(self, root: Path, manifest: Mapping[str, object] | None = None) -> None:
+        if manifest is None:
+            manifest = read_build_manifest(root / "build-manifest.json")
+        outputs = manifest.get("outputs")
+        value = outputs.get("root") if isinstance(outputs, dict) else None
+        old = Path(value) if isinstance(value, str) else None
+        self.root = root
+        self.recorded = old if old and old.is_absolute() and old != old.parent else None
+
+    def path(self, path: Path) -> Path:
+        # Match components lexically. Resolving final/ would pin a generation, and
+        # testing existence could select a different project's copy of the file.
+        old = self.recorded
+        if old is None or ".." in path.parts or not path.is_relative_to(old):
+            return path
+        # A nested copy can also contain newly generated paths under the old prefix.
+        if self.root.is_relative_to(old) and path.is_relative_to(self.root):
+            return path
+        return self.root / path.relative_to(old)
+
+    def target(self, value: object) -> object:
+        if isinstance(value, str | Path) and value:
+            path = Path(value)
+            local = self.path(path)
+            if local != path:
+                return str(local)
+        return value
+
+    def stage_details(self, details: dict[str, object]) -> dict[str, object]:
+        return {
+            key: self.target(value) if key in STAGE_PATH_KEYS else value
+            for key, value in details.items()
+        }
+
+
+def _parse_count(value: object | None, label: str, path: Path) -> int | None:
     if value is None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float):
+    if isinstance(value, str):
+        value = value.strip()
+        if value.lower() == "n/a":
+            return None
+        value = value.replace(",", "")
+    elif not isinstance(value, float):
+        raise MSSPackError(
+            f"Invalid {label} in {path}: unsupported count type {type(value).__name__}"
+        )
+    try:
         return int(value)
-    if not isinstance(value, str):
-        raise MSSPackError(f"Unsupported count value type: {type(value).__name__}")
-    stripped = value.strip()
-    if stripped.lower() == "n/a":
+    except (ValueError, OverflowError) as exc:
+        raise MSSPackError(f"Invalid {label} in {path}: {exc}") from exc
+
+
+def _parse_step_metrics(path: Path) -> ParsedStepRecord | None:
+    payload = read_json_object(path, description="stage metrics")
+    if payload is None:
         return None
-    return int(stripped.replace(",", ""))
-
-
-def _parse_step_metrics(path: Path) -> ParsedStepRecord:
-    if not path.exists():
-        raise MSSPackError(f"Required step metrics are missing: {path}")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise MSSPackError(f"Invalid step metrics payload: {path}")
     details = payload.get("details")
     if not isinstance(details, dict):
         details = {}
@@ -72,9 +125,9 @@ def _parse_step_metrics(path: Path) -> ParsedStepRecord:
         path=path,
         step=step,
         count_unit=str(payload.get("count_unit", "n/a")),
-        input_total=_parse_count(payload.get("input_total")),
-        changed_total=_parse_count(payload.get("changed_total")),
-        output_total=_parse_count(payload.get("output_total")),
+        input_total=_parse_count(payload.get("input_total"), "input_total", path),
+        changed_total=_parse_count(payload.get("changed_total"), "changed_total", path),
+        output_total=_parse_count(payload.get("output_total"), "output_total", path),
         details=details,
     )
 
@@ -105,13 +158,13 @@ def parse_step_log(path: Path) -> ParsedStepRecord:
             count_unit = value
             continue
         if label == "Input total":
-            input_total = _parse_count(value)
+            input_total = _parse_count(value, label, path)
             continue
         if label == "Changed total":
-            changed_total = _parse_count(value)
+            changed_total = _parse_count(value, label, path)
             continue
         if label == "Output total":
-            output_total = _parse_count(value)
+            output_total = _parse_count(value, label, path)
             continue
         if label in STANDARD_LOG_FIELDS or label == "Summary table":
             continue
@@ -130,10 +183,8 @@ def parse_step_log(path: Path) -> ParsedStepRecord:
 
 
 def _load_step_record(log_dir: Path, stem: str) -> ParsedStepRecord:
-    metrics_path = log_dir / f"{stem}.metrics.json"
-    if metrics_path.exists():
-        return _parse_step_metrics(metrics_path)
-    return parse_step_log(log_dir / f"{stem}.log")
+    metrics = _parse_step_metrics(log_dir / f"{stem}.metrics.json")
+    return metrics if metrics is not None else parse_step_log(log_dir / f"{stem}.log")
 
 
 def _required_count(value: int | None, label: str, path: Path) -> int:
@@ -165,7 +216,7 @@ def _detail_count(
             joined = ", ".join(keys)
             raise MSSPackError(f"Missing detail '{joined}' in {record.path}")
         raise MSSPackError(f"Missing detail starting with '{prefix}' in {record.path}")
-    parsed = _parse_count(value)
+    parsed = _parse_count(value, keys[0] if keys else prefix or "detail", record.path)
     if parsed is None:
         raise MSSPackError(f"Could not parse count detail from {record.path}")
     return parsed
@@ -304,18 +355,10 @@ def _build_gene_sets(
         "genes_with_stops": records["update_gff_with_padding"],
         "converted_to_misc_genes": records["mss_cds_to_misc"],
     }
-    detail_keys = {
-        "duplicate_removed_genes": ("removed_gene_ids_path",),
-        "transcript_changed_genes": ("changed_gene_ids_path",),
-        "inframe_updated_genes": ("updated_gene_ids_path",),
-        "padding_updated_genes": ("updated_genes_path",),
-        "genes_with_stops": ("genes_with_stops_path",),
-        "converted_to_misc_genes": ("converted_gene_ids_path",),
-    }
     groups: list[PipelineGeneSet] = []
     for key, label, color, fallback_name in GENE_SET_SPECS:
         record = record_for_key[key]
-        path = _detail_path(record, *detail_keys[key])
+        path = _detail_path(record, GENE_SET_PATH_KEYS[key])
         if path is None:
             base_dir = intermediate_dir if fallback_name.startswith("11.") else log_dir
             path = base_dir / fallback_name
@@ -610,7 +653,11 @@ def load_annotation_consistency_summary(
 
 
 def collect_pipeline_plot_data(output_root: Path, log_dir: Path) -> PipelinePlotDataBundle:
-    records = _parse_step_records(log_dir)
+    paths = ArtifactPaths(output_root)
+    records = {
+        key: replace(record, details=paths.stage_details(record.details))
+        for key, record in _parse_step_records(log_dir).items()
+    }
     metrics = _build_metrics_from_records(records)
     gene_sets = _build_gene_sets(output_root, records)
     functional_annotation = load_functional_annotation_summary(output_root)
@@ -631,7 +678,7 @@ def collect_pipeline_plot_data(output_root: Path, log_dir: Path) -> PipelinePlot
             "Functional annotation consistency evidence contains "
             f"{annotation_consistency.total:,} genes; expected {metrics.genes_after_padding:,}"
         )
-    validation_summary = load_pipeline_validation_summary(output_root)
+    validation_summary = load_pipeline_validation_summary(output_root, paths=paths)
     return PipelinePlotDataBundle(
         records=records,
         metrics=metrics,
@@ -649,7 +696,9 @@ def collect_pipeline_plot_data(output_root: Path, log_dir: Path) -> PipelinePlot
     )
 
 
-def load_pipeline_validation_summary(output_root: Path) -> ValidationSummary | None:
+def load_pipeline_validation_summary(
+    output_root: Path, *, paths: ArtifactPaths | None = None,
+) -> ValidationSummary | None:
     """Load the newest validation summary produced by pack or explicit validate."""
     final_dir = output_root / "final"
     candidates = (
@@ -660,7 +709,19 @@ def load_pipeline_validation_summary(output_root: Path) -> ValidationSummary | N
     if not existing:
         return None
     newest = max(existing, key=lambda path: path.stat().st_mtime_ns)
-    return load_validation_summary(newest)
+    summary = load_validation_summary(newest)
+    if summary is None:
+        return None
+    paths = paths or ArtifactPaths(output_root)
+    checks = tuple(
+        replace(
+            check,
+            log_path=paths.path(check.log_path) if check.log_path else None,
+            output_paths={key: paths.path(path) for key, path in check.output_paths.items()},
+        )
+        for check in summary.checks
+    )
+    return replace(summary, checks=checks)
 
 
 def parse_pipeline_plot_metrics(log_dir: Path) -> PipelinePlotMetrics:

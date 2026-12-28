@@ -13,11 +13,21 @@ scaffold1	BAAGII010000001	scaffold1
 The row above illustrates the format; provide the complete verified mapping for
 your own dataset. Do not infer accession correspondence from row order alone.
 
+Use UTF-8 and separate fields with tabs. Double-quoted fields, CRLF line endings
+and a final row without a newline are supported. Identifiers must be nonempty
+and contain no whitespace or nonprinting characters. TSV errors name the
+file and give the physical line when known. UTF-8 decoding can read ahead, so
+decoding errors omit the line number.
+
 ```bash
 msspack prepare-update --ann original.ann.txt --fasta original.fasta \
   --mapping entries.tsv --output-dir update
 msspack validate --ann update/update.ann.txt --fasta update/update.fasta
 ```
+
+All four `prepare-update` paths accept a leading `~/` even inside quotes.
+Relative paths start in the working directory. Use `./~literal` for a name
+that starts with a literal tilde.
 
 Install the DDBJ tools before the `validate` step. For custom Java/cache settings,
 pass `--config your_config.toml`; explicit `validate` requests both tools even if
@@ -29,8 +39,14 @@ The command writes a new directory with `update.ann.txt`, `update.fasta`, and
 sets explicit original `submitter_seqid` values, and preserves sequence bases,
 CDS locations, locus tags, and existing `protein_id` qualifiers. Each output FASTA entry ends with `//`, including when the input omitted the terminator. The manifest
 records per-sequence lengths/SHA-256 values and feature counts. Mapping rows must
-be unique and match both input files exactly; conflicting source identifiers and
-existing output directories are rejected. Input files are never overwritten.
+be unique and match both input files exactly. Conflicting source identifiers are
+rejected. Input files are never overwritten.
+
+Choose an unused output name. The command checks for existing files, directories
+and symlinks (including dangling links) before reading inputs and again before
+renaming the staged directory. Failed checks publish no files. Avoid concurrent
+writers because another process can still create the destination between the
+last check and the rename.
 
 Before updating, expand any `@@[entry]@@` values in `COMMON` into individual
 entries using the original entry names. These macros are rejected because leaving

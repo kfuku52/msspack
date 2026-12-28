@@ -22,8 +22,10 @@ preserving the existing biological and submission contracts.
 ## Reproducing the measurements
 
 Use a supported development environment from [CONTRIBUTING](../CONTRIBUTING.md).
-The benchmark creates and removes only its own temporary synthetic data. It
-never uses a user config, genome, database or existing output directory.
+The synthetic benchmarks create and remove only their own temporary data.
+They never use a user config, genome, database or existing output directory.
+Both `pack` cases and the follow-up `workflow` case use a private database root
+beside the temporary config, even when the caller sets `MSSPACK_DB_DIR`.
 
 ```bash
 python scripts/benchmark_sequence_hotspots.py --case attributes --size 2000 --repeats 5
@@ -259,3 +261,43 @@ pack           88322cfd93529a2b9d863a692f1469b61a590819872baced5d74bed013bcfd4e
 All regressions use offline fixtures or generated data. No expected biological
 fixture outputs were regenerated. Real genomes, DDBJ validation and BUSCO remain
 outside these measurements and require the tools/data described in CONTRIBUTING.
+
+## Local synthetic pack comparison (2026-12-27)
+
+Across 20 timed samples per revision, median process CPU time fell from
+0.8393 s (A) to 0.7597 s (B), a 9.5% reduction. Changes included lazy CLI
+imports and reuse of directory entry metadata when scanning package sources
+for each implementation check. The comparison cannot isolate the effect of
+any one change.
+
+- A (baseline) `b62730b4c37238d4595c89090016fcd6cb531668`
+- B (candidate) `bdfa495b704a8a8ae8d96dfbef1fd8f47712ca22`
+
+The runs used an arm64 Mac with macOS 27.3.1, Python 3.14.8, Biopython 1.89
+and ReportLab 5.2.0. Follow the [archive workflow](#reproducing-the-measurements)
+to export A and B into separate fresh directories for each batch. Copy B's
+`scripts/benchmark_sequence_hotspots.py` into A's `scripts/` directory so both
+use the same driver. Leave `PYTHONPATH` unset and export `PYTHONHASHSEED=0`
+and `MSSPACK_DB_DIR=""`.
+
+Run ABBA first, then BAAB with new exports. For each letter, run this command
+in a fresh process from the corresponding export root.
+
+```bash
+python scripts/benchmark_sequence_hotspots.py --case pack --size 2000 --repeats 5
+```
+
+Exclude one warmup per process and pool the ten timed samples per revision
+in each batch. All output checks passed with the existing pack SHA-256
+`167f2b79edd1b0f0cd16f25bd9c597a50f5b093cab0ecb4e50f19611789533e3`.
+
+| Batch | Median process CPU (s), A → B | Median wall time (s), A → B |
+| --- | --- | --- |
+| ABBA | 0.9245 → 0.8106 | 1.0863 → 1.1506 |
+| BAAB | 0.8081 → 0.7340 | 0.8266 → 0.7567 |
+
+Wall time rose in ABBA and fell in BAAB. Peak RSS ranges overlapped
+(A 83.4–96.9 MiB, B 85.3–92.0 MiB). These runs establish neither a stable
+wall-time speedup nor a memory improvement. The results apply only to this
+local synthetic workload and do not predict performance on real data, in CI
+or with external tools.

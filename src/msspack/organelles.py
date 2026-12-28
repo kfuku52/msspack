@@ -17,18 +17,27 @@ from Bio.SeqFeature import AfterPosition, BeforePosition, ExactPosition, SeqFeat
 from Bio.SeqRecord import SeqRecord
 
 from . import __version__
-from .config import MSSPackConfig, OrganelleConfig, load_config
+from .config import MSSPackConfig, OrganelleConfig
 from .execution import implementation_fingerprint
 from .fasta import write_wrapped_sequence
+from .manifest_io import read_build_manifest, write_build_manifest
 from .mss_converter.render import render_source_feature
 from .organelle_assessment import render_assessment_html
 from .organelle_inputs import GffParentId, feature_qualifiers, load_organelle_records
 from .organelle_maps import OrganelleGeneMap
 from .organelle_plots import write_organelle_gene_flows
-from .output_state import locked_output, publication_state, publish_submission
+from .output_state import locked_config, locked_output, publication_state, publish_submission
+from .report_html import REPORT_LAYOUT_CSS, _render_downloads, _render_table
 from .submission_render import render_header, render_st_comment
 from .submission_review import SUBMISSION_REVIEW_NAME, write_submission_review
-from .utils import MSSPackError, ensure_dir, expand_path, file_digest, write_text
+from .utils import (
+    MSSPackError,
+    ensure_dir,
+    expand_path,
+    file_digest,
+    resolve_user_path,
+    write_text,
+)
 from .validation import (
     ValidationArtifacts,
     ValidationOptions,
@@ -330,15 +339,27 @@ def _write_report(
     svg = "".join(svg_parts)
     write_text(work / "sequences.svg", svg)
     columns = ("entry", "organelle", "length", "topology", "completeness", "feature_counts")
-    rows = "".join("<tr>" + "".join(f"<td>{html.escape(str(row[k]))}</td>" for k in columns)
-                   + "</tr>" for row in records)
+    rows = "".join(
+        f'<tr><th scope="row">{html.escape(row["entry"])}</th>'
+        f'<td class="short-label">{html.escape(str(row["organelle"]))}</td>'
+        + "".join(f"<td>{html.escape(str(row[k]))}</td>" for k in columns[2:])
+        + "</tr>" for row in records
+    )
     notes = "".join(f"<li>{html.escape(note)}</li>" for note in warnings) or "<li>No annotation warnings.</li>"
-    checks_html = "".join(
-        f"<tr><td>{html.escape(check.label)}</td><td>{check.status}</td>"
-        f"<td>{check.error_count}</td><td>{check.warning_count}</td>"
-        f"<td>{html.escape(str(check.record_counts or {}))}</td></tr>"
-        for check in validation.checks
-    ) if validation else ""
+    validation_html = ""
+    if validation is None or validation.status == "not_run":
+        validation_html = "<p>Validation was not run.</p>"
+    if validation and validation.checks:
+        checks_html = "".join(
+            f'<tr><th scope="row" class="short-label">{html.escape(check.label)}</th><td>{check.status}</td>'
+            f"<td>{check.error_count}</td><td>{check.warning_count}</td>"
+            f"<td>{html.escape(str(check.record_counts or {}))}</td></tr>"
+            for check in validation.checks
+        )
+        validation_html += _render_table(
+            "Official DDBJ validation", ("Tool", "Status", "Errors", "Warnings", "Record counts"),
+            checks_html,
+        )
     flow_html = "<h2>Pipeline gene flow</h2>" + "".join(
         "<section><h3>" + html.escape(str(flow["title"])) + "</h3>"
         + (work / str(flow["svg"])).read_text(encoding="utf-8")
@@ -346,23 +367,26 @@ def _write_report(
     )
     maps_html = "".join(
         f'<section><h3>{html.escape(item["title"])}</h3>'
-        f'<p><a href="{html.escape(item["svg"])}">SVG</a> | '
-        f'<a href="{html.escape(item["pdf"])}">PDF</a></p>'
-        f'<img src="data:image/svg+xml;base64,{b64encode((work / item["svg"]).read_bytes()).decode("ascii")}"'
+        + _render_downloads(work, {"SVG": item["svg"], "PDF": item.get("pdf")})
+        + f'<img src="data:image/svg+xml;base64,{b64encode((work / item["svg"]).read_bytes()).decode("ascii")}"'
         f' alt="{html.escape(item["title"])}"></section>'
         for flow in flows for item in cast(list[OrganelleGeneMap], flow.get("gene_maps", []))
     )
     if maps_html:
         maps_html = "<h2>Circular gene maps</h2>" + maps_html
-    write_text(work / "index.html", "<!doctype html><meta charset='utf-8'><title>Organelle MSS review</title>"
-               "<style>body{font:16px system-ui;margin:32px;max-width:1200px}"
-               "table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:8px}"
-               "svg,img{max-width:100%;height:auto}</style><h1>Organelle MSS candidate review</h1>"
-               "<p>MISC submission; nuclear analysis is separate. No external submission performed.</p>"
-               + svg + "<table><tr>" + "".join(f"<th>{c}</th>" for c in columns) + "</tr>"
-               + rows + "</table>" + maps_html + flow_html + "<h2>Official DDBJ validation</h2><table>"
-               "<tr><th>Tool</th><th>Status</th><th>Errors</th><th>Warnings</th><th>Record counts</th></tr>"
-               + checks_html + "</table><h2>Review notes</h2><ul>" + notes + "</ul>")
+    write_text(
+        work / "index.html",
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        "<title>Organelle MSS review</title>"
+        "<style>body{font:16px system-ui;margin:0}main{padding:32px;max-width:1200px}"
+        "table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:8px;text-align:left;vertical-align:top}"
+        f"{REPORT_LAYOUT_CSS}</style></head><body><main><h1>Organelle MSS candidate review</h1>"
+        "<p>MISC submission; nuclear analysis is separate. No external submission performed.</p>"
+        + svg + _render_table("Organelle sequences", columns, rows)
+        + maps_html + flow_html + "<h2>Official DDBJ validation</h2>" + validation_html
+        + "<h2>Review notes</h2><ul>" + notes + "</ul></main></body></html>",
+    )
 
 
 def _prepare_organelle_submission(
@@ -480,7 +504,7 @@ def _prepare_organelle_submission(
                 )
     nuclear_check: dict[str, str] | None = None
     if nuclear_annotation is not None:
-        nuclear_annotation = nuclear_annotation.expanduser().resolve()
+        nuclear_annotation = resolve_user_path(nuclear_annotation)
         with nuclear_annotation.open(encoding="utf-8") as handle:
             collisions = {
                 fields[4] for line in handle
@@ -529,9 +553,9 @@ def _prepare_organelle_submission(
 def prepare_organelles(
     config_file: str | Path, *, validate: bool = True, nuclear_annotation: str | Path | None = None,
 ) -> OrganelleArtifacts:
-    config = load_config(config_file)
+    config = locked_config(config_file).config
     manifest = config.output_dir / "build-manifest.json"
-    payload = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+    payload = read_build_manifest(manifest)
     publications = payload.setdefault("publications", {})
     publications.setdefault("nuclear", publication_state(config.output_dir, "not_run"))
     root = config.output_dir / "organelles"
@@ -542,8 +566,8 @@ def prepare_organelles(
         )
     except BaseException:
         publications["organelles"] = publication_state(root, "failed")
-        write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        write_build_manifest(manifest, payload)
         raise
     publications["organelles"] = publication_state(root, "published")
-    write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    write_build_manifest(manifest, payload)
     return artifacts

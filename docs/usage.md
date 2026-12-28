@@ -1,7 +1,8 @@
 # Inputs, configuration, and outputs
 
-Start with the [README quick start](../README.md#quick-start). This guide describes
-local behavior; successful file generation is not confirmation of DDBJ acceptance.
+Start with the [offline demo](../README.md#run-the-offline-demo) or
+[your own submission](../README.md#start-your-own-submission). Generating files
+locally does not establish DDBJ acceptance.
 
 ## Inputs
 
@@ -17,8 +18,10 @@ for unavailable fields, not CSV-style empty cells or `NA`; CDS phase should be
 `0`, `1`, or `2` and coding strand `+` or `-`. `ID` and `Parent` attributes express
 the feature hierarchy; a gene row is not required for a coding transcript.
 Parent lists and percent-escaped IDs follow the rules in
-[input integrity](execution-integrity.md). `doctor` checks columns, coordinates,
-FASTA IDs, and sequence-ID correspondence, but is not a full biological validator.
+[input integrity](execution-integrity.md). `doctor --config` checks columns,
+coordinates, FASTA IDs, and sequence-ID correspondence. It names the input file
+when it encounters a format or gzip error. It stops reading GFF3 at `##FASTA`
+and does not perform full biological validation.
 
 The main pipeline selects one mRNA/transcript per parent gene; the ranking is
 [described in the README](../README.md#gff3-feature-handling). It also trims trailing
@@ -27,14 +30,44 @@ not a sequence-preserving annotation update. Use
 [`prepare-update`](annotation-updates.md) for an existing assembly whose bases
 and CDS locations must remain unchanged.
 
-`msspack busco --clean-cache` cleans temporary BUSCO workspaces belonging to
-the configured output directory while holding its project lock.
+## Avoiding overwrites
+
+Rerunning in the same `project.output_dir` can replace logs, plots and reports.
+Keep your own files outside `final/`. `prepare-update` requires a new output
+directory. Choose a new TSV path for `review-submission` because it can replace
+an existing file.
+
+For `msspack internal`, give each output a distinct path, including `--output-gff`.
+Keep `--log`, `--output-log`, `--extract-log`, `--genes-with-stops` and
+`--updated-genes` separate from all inputs, including `--padding-log`.
+Before writing, the command checks resolved paths and detects hard links to
+the same existing file. On macOS, it treats missing paths that differ only in
+case or Unicode composition as the same path. This precaution can reject
+distinct names such as `out` and `OUT` on case-sensitive macOS volumes.
+In-place transformations still work. For example, `gapjust` can write its
+FASTA and GFF back to their respective input paths.
+
+`init` and `demo` refuse to overwrite files, including dangling symlinks.
+With `--force` they can replace regular files and symlinks at output filenames
+without following the links. Parent directories may be symlinks. Neither
+command replaces directories or special files such as FIFOs. `demo` checks all
+destination filenames and reads the entire bundle before writing. It replaces
+only bundled files, one at a time, leaving unrelated files and old results in place.
+
+Without `--force`, both commands stop if another process creates a destination
+file after the initial check. On filesystems without hard links, they still
+create files exclusively, but readers may see a partial file during the copy.
 
 ## Configuration and overrides
 
-Config files are TOML. Unknown sections/keys, wrong value types, and non-finite
-numbers are rejected. Missing optional keys use loader defaults; required keys
-must be present. Empty strings are accepted only for settings that allow them,
+Use a regular TOML file or a symlink to one for `--config`. Commands may reread
+the file to check for changes. Named pipes (FIFOs) are unsupported. If a script
+generates the config, save it to a temporary TOML file and keep it in place
+until the command finishes.
+
+The loader rejects unknown sections and keys, wrong value types, and non-finite
+numbers. Missing optional keys use loader defaults. Required keys must be
+present. Empty strings are accepted only for settings that allow them,
 not as a general missing-value convention. Quote dates and genetic codes as in
 the starter file. TOML date literals are not accepted for string-valued dates.
 
@@ -46,6 +79,18 @@ the config. Set `project.output_dir` explicitly to write elsewhere.
 CLI file paths such as `--config`, `--ann`, and `--output-dir` are relative to
 the working directory.
 
+Project writers refuse an output directory that resolves to the filesystem
+root or your home directory, including through a symlink. They stop before
+creating a lock or writing any files. A subdirectory such as `~/build/demo` is valid.
+
+`doctor --config` reports unsafe targets and checks that the project output
+and database directories or their nearest existing ancestors are writable and
+searchable. It checks the output directory's
+[`build-manifest.json`](execution-integrity.md#damaged-build-manifest) and the
+database root's [`manifest.json`](execution-integrity.md#database-root-snapshots)
+when present and reports problems with both in one pass. These read-only checks
+create no directories, locks or test files and cannot guarantee later writes.
+
 Database-root precedence, highest first:
 
 1. Nonempty `--db-dir` on `run` or `db status`.
@@ -56,16 +101,24 @@ Relative database-root overrides, including `--db-dir`, are also resolved from
 the config directory. An explicit `busco.download_path` independently overrides
 `<database-root>/busco`. There is no general environment-to-TOML override mapping.
 
-`run --no-busco` skips BUSCO, and `run`/`pack --no-validate` skip configured DDBJ
-validation without editing the config. `run --no-report` skips only HTML; plots
-are still generated. `pack` does not run BUSCO, plots, or the HTML report.
-The standalone `busco` command prepares intermediates for the comparisons and preserves
-the published submission. It has its own lineage, thread, mode-selection, and auto-lineage overrides;
-use `msspack busco --help` for their names and choices. Set both `busco.run_cds`
-and `busco.run_genome` to `false` to disable BUSCO in the config. Explicit `busco`
-requires at least one comparison mode after CLI overrides (`--cds` or `--genome`
-can enable a mode disabled in the config). Other config validation still occurs
-before overrides.
+Use a dedicated database directory. If `manifest.json` belongs to another
+application, leave it in place and choose a different database root.
+
+`run --no-busco` skips BUSCO. Both `run` and `pack` accept `--no-validate` to
+skip configured DDBJ validation without editing the config. `run --no-report`
+still generates plots. `pack` omits BUSCO, plots and the HTML report.
+Use `plot` for standalone figures or `report` to create or reuse the plots
+and write the HTML report.
+
+Set both `busco.run_cds` and `busco.run_genome` to `false` to disable BUSCO in
+the config. Standalone `busco` requires at least one comparison mode after
+overrides. Use `--cds` or `--genome` to enable a disabled mode. Other config
+validation still occurs before overrides.
+
+Standalone `busco` prepares intermediates and preserves the published submission.
+Its `--clean-cache` flag removes temporary BUSCO workspaces for the configured
+output directory under the project lock before the comparison. See
+`msspack busco --help` for lineage, thread, mode and auto-lineage overrides.
 
 The starter config is not an exhaustive schema or a list of omission defaults.
 In particular, its BUSCO `threads = 8`, `sample.linkage_evidence = "proximity ligation"`,
@@ -96,13 +149,12 @@ not estimated probabilities of a correct biological assignment.
 
 ## External tools and validation
 
-The pip install supplies Python dependencies, not Java, BUSCO, DIAMOND, HMMER,
-RPS-BLAST, or DDBJ tools. The core demo needs none of these external tools.
-Default `run` settings enable CDS BUSCO and DDBJ validation; use the quick-start
-skip flags when these tools/data have not been prepared. Functional annotation
-is off by default; enabled remote database sources and taxonomy lookup can
-require network access. The bundled functional demo uses only a local reference
-but still requires DIAMOND.
+See the [full run setup](../README.md#prepare-the-tools-for-a-full-run) for
+external tools and the DDBJ agreement. If you enable functional annotation,
+remote databases and taxonomy lookup can require network access even with
+`--no-busco --no-validate`.
+The optional demo `config.functional.toml` uses the bundled local protein
+reference without downloading annotation databases, but requires DIAMOND.
 
 DDBJ validation requires Java, bash, and separately installed Parser/transChecker.
 `tools install` and `tools list` accept `--cache-dir`, but do not read a project
@@ -111,17 +163,45 @@ and set it as `tools.cache_dir` in the TOML. The default is
 `~/Library/Caches/msspack` on macOS, or `$XDG_CACHE_HOME/msspack` on Linux when
 XDG_CACHE_HOME is absolute (otherwise `~/.cache/msspack`).
 
+`tools install` checks all component names before downloading. Names are
+case-insensitive and default to `parser transchecker`. You can also request `ume`.
+The command reuses a valid installation unless you pass `--reinstall`. Each
+component is replaced separately, after its archive, files and metadata pass
+verification. If another installation of the same component is in progress in
+that cache, wait for it to finish and retry.
+
+`tools list` checks the newest cached version of each component. If its files
+or `.msspack-install.json` fail verification, the list omits that component
+and keeps other verified tools. It never falls back to an older version.
+Use `doctor --config` with your project TOML to check the cache location and
+see how to reinstall a damaged tool. Disabled checks remain optional.
+
 `validate --ann FILE --fasta FILE` always requests **both** DDBJ tools, even if
 `--config` disables pipeline validation. Its optional config supplies Java/cache
 settings; without it, platform cache and `java` with a `16G` heap are used.
 Standalone validation writes `logs/` and `validation/` beside the resolved
-annotation file, not under `project.output_dir`. It does not upload a submission.
+annotation file regardless of `project.output_dir`. It does not upload a submission.
 
-`doctor --config` requires the BUSCO executable and usable database directory
-when either configured comparison mode is enabled. Both checks are optional when
-both modes are disabled; `run --no-busco` also makes them optional for that run.
-Without a config, doctor treats BUSCO as optional. These checks do not execute
-BUSCO or verify the contents of a lineage dataset.
+Even different pairs share those outputs. Standalone `validate` holds
+`.msspack-output.lock` in the resolved annotation directory through the summary
+write. If another msspack writer holds the lock, validation stops before tool
+lookup and leaves the outputs unchanged. Wait for the writer to finish and
+retry the same command. Leave the lock file in place after release. To validate
+pairs concurrently, put their annotations in separate directories.
+
+The annotation, FASTA and optional config must be regular files or symlinks to
+regular files. Before creating the lock file or directories, `validate`
+rejects redirected output directories, linked or special output files, and
+outputs that would overwrite an input. This check covers the lock file, logs,
+tool results, translated FASTA files, the summary and both cache records under
+`logs/.msspack-cache/`. Existing regular outputs can be reused.
+
+`doctor --config` requires a BUSCO executable and usable database directory
+when either comparison mode is enabled. The demo config disables DDBJ validation
+but inherits `busco.run_cds = true`. Standalone `doctor` can therefore report
+BUSCO missing even when the offline demo succeeds. Both BUSCO checks are optional
+with both modes disabled or during `run --no-busco` preflight. Without a config,
+`doctor` treats BUSCO as optional. It neither runs BUSCO nor verifies lineage contents.
 
 ## Submission review
 
@@ -177,11 +257,11 @@ Paths below are relative to `project.output_dir`:
 | --- | --- |
 | `final/<sample.locus_tag>.ann.txt` | Headerless, five-column MSS annotation: entry, feature, location, qualifier, value; blank cells continue the current entry/feature |
 | `final/<sample.locus_tag>.fasta` | MSS nucleotide sequences with `//` after each entry, not plain FASTA for arbitrary downstream tools |
-| `final/ddbj-validation-summary.json` | Structured validation status, including a skipped result when validation was disabled |
+| `final/ddbj-validation-summary.json` | Published validation status and individual tool checks. Disabled validation records `not_run` |
 | `final/submission-review.tsv` | Advisory warnings with entry, feature, locus tag and location |
 | `intermediate/` | Numbered prepared FASTA/GFF and annotation tables (`ID`, `Description`, `Locus_tag` for the core annotation tables) |
 | `logs/` | Per-stage logs, metrics JSON, and ID/duplicate audit tables |
-| `build-manifest.json` | Latest build status, stage execution/cache decisions, timings, and optional orchestration/plot/report metadata |
+| `build-manifest.json` | Recorded pack and run outcomes, publications, stage execution/cache decisions, timings and optional plot/report metadata |
 | `plots/pipeline-flow-summary.tsv` | Columns `metric`, `value`, `unit`, `description` |
 | `plots/pipeline-event-counts.tsv` | Columns `metric`, `label`, `count`, `unit` |
 | `plots/pipeline-gene-flow.tsv` | Columns `source`, `target`, `count`, `source_label`, `target_label`, `source_stage`, `target_stage` |
@@ -190,24 +270,40 @@ Paths below are relative to `project.output_dir`:
 | `report/index.html` | HTML report linked to the other outputs; keep the output directory together when moving it |
 | `busco/` | Optional CDS/genome comparison summaries and figures |
 
+To regenerate plots or the report after a move or copy, keep the complete
+output tree, including `logs/`, `intermediate/`, hidden generation directories
+and the `final/` symlink where present. Use a config whose `project.output_dir`
+selects the new location. A relative setting follows the copied config.
+
+For `plot` and `report`, absolute artifact paths under the `outputs.root`
+recorded in `build-manifest.json` refer to the same locations under the current
+output directory. A missing local file can leave a link out or stop plotting,
+even if the original still exists. Relative and external paths keep their
+usual meaning. This does not rewrite pack history, relocate inputs or change
+BUSCO input checks. Without a recorded absolute root, older paths cannot be
+reliably mapped to a new location.
+
 Event counts mix genes and transcripts as indicated by `unit`. Events at different
 stages can affect the same gene; do not sum them to obtain unique affected genes.
 Gene-flow `count` values describe transitions between stages, not independent
 biological replicates. A missing optional BUSCO or annotation result is not a zero
-score. A skipped validation status is not PASS. See the README's
+score. Check each tool in the validation summary. Only `passed` indicates
+success for that tool. See the README's
 [validation description](../README.md#example-outputs) for the tool count checks.
 
-For cache inspection, each manifest stage has `ran` and `duration_seconds`;
-`ran = false` denotes reuse. The top-level `status` describes the pack operation;
-`run.status`, when present, describes the enclosing `run` operation. Later
-standalone commands can retain earlier orchestration metadata, so also check
-timestamps. Final-file existence alone cannot establish that the latest run passed.
+Check `build-manifest.json` for the command you ran. Look for `completed` in
+`run.status` for the whole workflow or top-level `status` for `pack`. Files in
+`final/` can survive a failed attempt. See [failure recovery](execution-integrity.md#recovering-from-a-failed-run)
+to match timestamps and published generations.
 
-Unchanged reruns reuse stage caches; reruns may publish another complete final
-generation. `--force-compute` invalidates analysis caches, retains databases and
-published generations, and reruns enabled work. It is not an output cleanup command.
-`init` and `demo` refuse to replace their files unless `--force` is passed; demo
-force replaces bundled files rather than clearing unrelated files or old results.
-`prepare-update` requires a new output directory. See
-[execution integrity](execution-integrity.md) for atomic publication, concurrent
-writers, failure recovery, and cache invalidation.
+In `report/index.html`, **Pack summary** and **Stage metrics** describe the
+recorded pack. The table follows manifest order and groups each stage's metrics
+under one execution time. For **Reused** stages, that time covers the cache
+check. Counts and metric status come from the original computation. A stage can
+run and record a `skipped` step. Older manifests without stage output lists
+show unverified files from `logs/`, which can include leftovers.
+
+Each recorded stage has `duration_seconds` and `ran`. A value of `ran = false`
+indicates cache reuse. An unchanged rerun can still publish
+another complete generation. See [cache integrity](execution-integrity.md#cache-identity-and-database-integrity)
+for invalidation rules and `run --force-compute`.

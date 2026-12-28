@@ -45,11 +45,15 @@ VALID_DIAMOND_SENSITIVITY = {
 }
 
 
+def ensure_no_control_characters(value: str, label: str) -> None:
+    if any(character in value for character in ("\x00", "\r", "\n", "\t")):
+        raise ConfigError(f"{label} must not contain control characters")
+
+
 def ensure_nonempty(value: str, key: str) -> None:
     if not value.strip():
         raise ConfigError(f"Config value '{key}' must not be empty")
-    if any(character in value for character in ("\x00", "\r", "\n", "\t")):
-        raise ConfigError(f"Config value '{key}' must not contain control characters")
+    ensure_no_control_characters(value, f"Config value '{key}'")
 
 
 def ensure_nonnegative(value: int, key: str) -> None:
@@ -105,6 +109,10 @@ def ensure_string_list(values: list[str], key: str) -> None:
 
 def normalize_genome_coverage(value: str) -> str:
     """Return DDBJ's numeric coverage format or its explicit unknown value."""
+    return _normalize_genome_coverage(value, "st_comment.genome_coverage")
+
+
+def _normalize_genome_coverage(value: str, key: str) -> str:
     if not value:
         return ""
     if value.strip().casefold() == "unknown":
@@ -112,7 +120,7 @@ def normalize_genome_coverage(value: str) -> str:
     match = GENOME_COVERAGE_RE.fullmatch(value.strip())
     if match is None or float(match.group("coverage")) <= 0:
         raise ConfigError(
-            "Config value 'st_comment.genome_coverage' must be a positive number "
+            f"Config value '{key}' must be a positive number "
             "followed by 'x' (for example 30x), or 'Unknown'"
         )
     return f"{match.group('coverage')}x"
@@ -156,7 +164,8 @@ def validate_submission_config(submission: SubmissionConfig) -> None:
 
 def validate_organelle_configs(organelles: list[OrganelleConfig]) -> None:
     names: set[str] = set()
-    for item in organelles:
+    for index, item in enumerate(organelles):
+        prefix = f"organelles[{index}]"
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,15}", item.name):
             raise ConfigError("organelle.name must be 1-16 letters/digits/underscores, starting with a letter")
         if item.name in names:
@@ -174,16 +183,16 @@ def validate_organelle_configs(organelles: list[OrganelleConfig]) -> None:
                 raise ConfigError(f"Unknown organelle genetic code: {code}")
         if item.gff and not item.genetic_code:
             raise ConfigError("organelle.genetic_code is required for GFF input")
-        for value in item.topology.values():
-            ensure_choice(value, "organelle.topology", {"linear", "circular"})
-        for value in item.completeness.values():
-            ensure_choice(value, "organelle.completeness", {"complete", "partial", "unknown"})
-        for value in item.ff_definition.values():
-            ensure_nonempty(value, "organelle.ff_definition")
+        for tag, value in item.topology.items():
+            ensure_choice(value, f"{prefix}.topology.{tag}", {"linear", "circular"})
+        for tag, value in item.completeness.items():
+            ensure_choice(value, f"{prefix}.completeness.{tag}", {"complete", "partial", "unknown"})
+        for tag, value in item.ff_definition.items():
+            ensure_nonempty(value, f"{prefix}.ff_definition.{tag}")
         if set(item.omit_features) - {"exon", "intron"}:
-            raise ConfigError("organelle.omit_features supports only exon and intron")
+            raise ConfigError(f"{prefix}.omit_features supports only exon and intron")
         for tag, override in item.trna_overrides.items():
-            key = f"organelle {item.name}.trna_overrides.{tag}"
+            key = f"{prefix}.trna_overrides.{tag}"
             ensure_nonempty(tag, key)
             ensure_nonempty(override.gene, f"{key}.gene")
             ensure_nonempty(override.product, f"{key}.product")
@@ -191,10 +200,12 @@ def validate_organelle_configs(organelles: list[OrganelleConfig]) -> None:
             if amino_acids is None or amino_acids[0] != amino_acids[1]:
                 raise ConfigError(f"{key}: gene and product must name the same recognized tRNA amino acid")
         if item.st_comment is not None:
-            validate_st_comment_config(item.st_comment)
+            _normalize_genome_coverage(
+                item.st_comment.genome_coverage, f"{prefix}.st_comment.genome_coverage"
+            )
             for field in ("assembly_method", "assembly_name", "genome_coverage",
                           "sequencing_technology"):
-                ensure_nonempty(getattr(item.st_comment, field), f"organelle.st_comment.{field}")
+                ensure_nonempty(getattr(item.st_comment, field), f"{prefix}.st_comment.{field}")
 
 
 def validate_submitter_config(submitter: SubmitterConfig) -> None:
@@ -235,13 +246,18 @@ def validate_pipeline_config(pipeline: PipelineConfig) -> None:
         "pipeline.coordinate_duplicate_policy",
         COORDINATE_DUPLICATE_POLICIES,
     )
-    for pattern in pipeline.replace_product_patterns:
+    for index, pattern in enumerate(pipeline.replace_product_patterns):
+        key = f"pipeline.replace_product_patterns[{index}]"
         try:
             re.compile(pattern)
         except re.error as exc:
-            raise ConfigError(
-                f"Invalid regex in 'pipeline.replace_product_patterns': {pattern!r}: {exc}"
-            ) from exc
+            # Compiler messages can quote parts of the configured pattern.
+            location = f" at position {exc.pos}" if exc.pos is not None else ""
+            raise ConfigError(f"Invalid regex in '{key}'{location}") from exc
+        except RecursionError as exc:
+            raise ConfigError(f"Invalid regex in '{key}': nesting is too deep") from exc
+        except (ValueError, OverflowError) as exc:
+            raise ConfigError(f"Invalid regex in '{key}': number exceeds compiler limits") from exc
 
 
 def validate_plots_config(plots: PlotsConfig) -> None:

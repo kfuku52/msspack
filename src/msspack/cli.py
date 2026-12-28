@@ -1,30 +1,37 @@
 from __future__ import annotations
 
 import argparse
-import importlib.resources
 import sys
 from pathlib import Path
 
 from . import __version__
-from .busco import run_busco_comparison, summarize_busco_artifacts
-from .config import load_config
-from .databases import collect_database_status, render_database_status
-from .ddbj_tools import DDBJ_LICENSE_URL, install_component, list_installed
-from .demo import write_demo_dataset
-from .doctor import doctor_succeeded, render_doctor_report, run_doctor
 from .internal_cli import add_internal_parser, handle_internal
-from .organelles import prepare_organelles
-from .pipeline import run_pipeline
-from .pipeline_plots import run_pipeline_plots, summarize_pipeline_plots
-from .report import run_html_report
-from .submission_review import write_submission_review
-from .submission_update import prepare_update
-from .utils import MSSPackError, write_text
-from .validation import validate_existing
-from .workflow import database_directory_override, run_all
+from .utils import (
+    MSSPackError,
+    atomic_text_writer,
+    check_symlink_loop,
+    expand_user_path,
+    replaceable_file_exists,
+    resolve_path,
+)
+
+_OFFLINE_DEMO = """\
+Offline demo (run in a fresh directory)
+  msspack demo --output msspack-demo &&
+  msspack run --config msspack-demo/config.toml \\
+    --db-dir msspack_db --no-busco --no-validate
+
+The relative --db-dir path keeps the database beside config.toml even when
+MSSPACK_DB_DIR is set.
+Open msspack-demo/build/MSSPackDemo/report/index.html for results.
+This example skips BUSCO and official DDBJ validation.
+Never submit the fictional demo data or results.
+"""
 
 
 def _example_config_text() -> str:
+    import importlib.resources
+
     template = importlib.resources.files("msspack").joinpath("templates/msspack.example.toml")
     return (
         "# Replace the placeholder paths and submission metadata for your project.\n"
@@ -33,11 +40,19 @@ def _example_config_text() -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="msspack")
+    parser = argparse.ArgumentParser(
+        prog="msspack",
+        description="Build DDBJ MSS submission files from genome FASTA and GFF3 annotations.",
+        epilog=_OFFLINE_DEMO,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, title="commands", metavar="COMMAND",
+        help="use 'msspack COMMAND --help' for details",
+    )
 
-    init_parser = subparsers.add_parser("init", help="write a starter config")
+    init_parser = subparsers.add_parser("init", help="write a starter TOML config")
     init_parser.add_argument("output", help="path to the new TOML config")
     init_parser.add_argument(
         "--force",
@@ -47,7 +62,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     demo_parser = subparsers.add_parser(
         "demo",
-        help="write the bundled not-for-submission demonstration dataset",
+        help="copy the bundled offline demo",
+        description=(
+            "Copy the bundled inputs and configs without running the workflow.\n"
+            "The optional config.functional.toml requires DIAMOND."
+        ),
+        epilog=_OFFLINE_DEMO,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     demo_parser.add_argument(
         "--output",
@@ -57,7 +78,7 @@ def _build_parser() -> argparse.ArgumentParser:
     demo_parser.add_argument(
         "--force",
         action="store_true",
-        help="overwrite bundled demo files already present in the destination",
+        help="overwrite files with the same names as the demo files",
     )
 
     doctor_parser = subparsers.add_parser("doctor", help="check runtime dependencies")
@@ -71,30 +92,36 @@ def _build_parser() -> argparse.ArgumentParser:
         "components",
         nargs="*",
         default=["parser", "transchecker"],
-        help="components to install",
+        help="parser, transchecker or ume (case-insensitive, default: parser transchecker)",
     )
-    tools_install.add_argument("--reinstall", action="store_true")
-    tools_install.add_argument("--cache-dir")
+    tools_install.add_argument(
+        "--reinstall", action="store_true",
+        help="download again and replace each installation after verification",
+    )
+    cache_dir_help = "override the platform cache directory for DDBJ tools (ignores project config)"
+    tools_install.add_argument("--cache-dir", help=cache_dir_help)
 
     tools_list = tools_subparsers.add_parser("list", help="show installed DDBJ tools")
-    tools_list.add_argument("--cache-dir")
+    tools_list.add_argument("--cache-dir", help=cache_dir_help)
 
+    no_validate_help = "skip DDBJ validation (Parser/transChecker)"
     pack_parser = subparsers.add_parser("pack", help="build MSS submission files")
     pack_parser.add_argument("--config", required=True, help="config TOML")
-    pack_parser.add_argument("--no-validate", action="store_true")
+    pack_parser.add_argument("--no-validate", action="store_true", help=no_validate_help)
 
     organelle_parser = subparsers.add_parser(
-        "organelles", help="convert external organelle annotations into a separate MISC submission",
-        description="Convert externally annotated GenBank or FASTA/GFF inputs into MSS files and validate them. "
-        "Run and review organelle annotation tools separately; this command does not predict genes.",
+        "organelles", help="build a separate MISC submission for organelles",
+        description="Convert externally annotated GenBank or FASTA/GFF inputs into MSS files "
+        "and run configured DDBJ checks. Run and review organelle annotation tools separately. "
+        "This command does not predict genes.",
     )
     organelle_parser.add_argument("--config", required=True, help="config TOML with [[organelles]]")
-    organelle_parser.add_argument("--no-validate", action="store_true")
+    organelle_parser.add_argument("--no-validate", action="store_true", help=no_validate_help)
     organelle_parser.add_argument("--nuclear-annotation", help="check locus tags against an existing nuclear MSS file")
 
     run_parser = subparsers.add_parser(
         "run",
-        help="run BUSCO, MSS generation, validation, plots, and report",
+        help="build MSS with BUSCO, validation, plots and a report",
     )
     run_parser.add_argument("--config", required=True, help="config TOML")
     run_parser.add_argument(
@@ -108,11 +135,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="recompute analysis outputs while retaining downloaded databases",
     )
     run_parser.add_argument("--no-busco", action="store_true", help="skip BUSCO")
-    run_parser.add_argument(
-        "--no-validate",
-        action="store_true",
-        help="skip DDBJ Parser/transChecker",
-    )
+    run_parser.add_argument("--no-validate", action="store_true", help=no_validate_help)
     run_parser.add_argument(
         "--no-report",
         action="store_true",
@@ -134,21 +157,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     plot_parser = subparsers.add_parser(
         "plot",
-        help="render stage-wise pipeline Sankey and event-count plots from existing build logs",
+        help="plot pipeline flow and event counts from build logs",
     )
     plot_parser.add_argument("--config", required=True, help="config TOML")
     plot_parser.add_argument("--force", action="store_true", help="rerender plot outputs")
 
     report_parser = subparsers.add_parser(
         "report",
-        help="render an HTML summary report from an existing build, plots, validation, and BUSCO outputs",
+        help="write an HTML report from an existing build",
     )
     report_parser.add_argument("--config", required=True, help="config TOML")
     report_parser.add_argument("--force", action="store_true", help="rerender plot outputs before writing the report")
 
     busco_parser = subparsers.add_parser(
         "busco",
-        help="run BUSCO on genome FASTA and GFF-derived CDS inputs/outputs and compare them",
+        help="compare BUSCO results for genome and CDS inputs/outputs",
     )
     busco_parser.add_argument("--config", required=True, help="config TOML")
     busco_parser.add_argument("--lineage-dataset", help="override BUSCO lineage dataset")
@@ -205,26 +228,46 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     validate_parser = subparsers.add_parser(
-        "validate", help="run Parser/transChecker on existing files"
+        "validate", help="run DDBJ Parser/transChecker on existing MSS files",
+        description="Run both DDBJ Parser and transChecker even if disabled in the config.",
     )
-    validate_parser.add_argument("--config", help="optional config TOML")
-    validate_parser.add_argument("--ann", required=True, help="annotation file")
-    validate_parser.add_argument("--fasta", required=True, help="sequence file")
+    validate_parser.add_argument(
+        "--config", help="optional TOML for Java, parallelism and tool cache settings"
+    )
+    ann_help = "existing MSS annotation file (.ann.txt)"
+    fasta_help = "matching MSS FASTA file"
+    validate_parser.add_argument("--ann", required=True, help=ann_help)
+    validate_parser.add_argument("--fasta", required=True, help=fasta_help)
 
     review_parser = subparsers.add_parser(
         "review-submission", help="write advisory warnings for an existing MSS annotation",
     )
-    review_parser.add_argument("--ann", required=True, type=Path)
-    review_parser.add_argument("--output", required=True, type=Path, help="warning TSV")
+    review_parser.add_argument("--ann", required=True, type=Path, help=ann_help)
+    review_parser.add_argument(
+        "--output", required=True, type=Path, help="write advisory warnings to a separate TSV file"
+    )
 
     update_parser = subparsers.add_parser(
-        "prepare-update", help="prepare existing MSS files for an annotation-only update"
+        "prepare-update", help="prepare an annotation-only update to existing MSS files",
+        description="Rename MSS entries to accessions while preserving sequence bases, CDS "
+        "locations and protein IDs. Verify the mapping against public records and run "
+        "msspack validate separately.",
     )
-    update_parser.add_argument("--ann", required=True)
-    update_parser.add_argument("--fasta", required=True)
-    update_parser.add_argument("--mapping", required=True)
-    update_parser.add_argument("--output-dir", required=True)
-    update_parser.add_argument("--retain-utr-features", action="store_true")
+    update_parser.add_argument("--ann", required=True, help=ann_help)
+    update_parser.add_argument("--fasta", required=True, help=fasta_help)
+    update_parser.add_argument(
+        "--mapping", required=True,
+        help="TSV with one row per entry and the exact header "
+        "entry<TAB>accession<TAB>submitter_seqid",
+    )
+    update_parser.add_argument(
+        "--output-dir", required=True,
+        help="directory for results (must not already exist)",
+    )
+    update_parser.add_argument(
+        "--retain-utr-features", action="store_true",
+        help="keep UTR features even when covered by an mRNA at the same locus on the same strand",
+    )
 
     add_internal_parser(subparsers)
 
@@ -232,17 +275,22 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _handle_init(args: argparse.Namespace) -> int:
-    output_path = Path(args.output).expanduser().resolve()
-    if output_path.exists() and not args.force:
+    output = expand_user_path(args.output)
+    output_path = resolve_path(output.parent) / output.name
+    if replaceable_file_exists(output_path) and not args.force:
         raise MSSPackError(
             f"Refusing to overwrite existing config: {output_path}. Pass --force to replace it."
         )
-    write_text(output_path, _example_config_text())
+    text = _example_config_text()
+    with atomic_text_writer(output_path, overwrite="files" if args.force else "never") as handle:
+        handle.write(text)
     print(output_path)
     return 0
 
 
 def _handle_demo(args: argparse.Namespace) -> int:
+    from .demo import write_demo_dataset
+
     output_root = write_demo_dataset(args.output, force=args.force)
     print(output_root)
     print(output_root / "config.toml")
@@ -251,6 +299,9 @@ def _handle_demo(args: argparse.Namespace) -> int:
 
 
 def _handle_doctor(args: argparse.Namespace) -> int:
+    from .config import load_config
+    from .doctor import doctor_succeeded, render_doctor_report, run_doctor
+
     config = load_config(args.config) if args.config else None
     checks = run_doctor(config)
     print(render_doctor_report(config, checks=checks))
@@ -258,13 +309,16 @@ def _handle_doctor(args: argparse.Namespace) -> int:
 
 
 def _handle_tools(args: argparse.Namespace) -> int:
+    from .ddbj_tools import DDBJ_LICENSE_URL, install_component, list_installed, normalize_component
+
     if args.tools_command == "install":
         print(
             "DDBJ validation tools are separately licensed; downloading or using them "
             f"is subject to the DDBJ agreement: {DDBJ_LICENSE_URL}",
             file=sys.stderr,
         )
-        for component in args.components:
+        components = [normalize_component(name) for name in args.components]
+        for component in components:
             item = install_component(
                 component,
                 cache_dir=args.cache_dir,
@@ -282,6 +336,8 @@ def _handle_tools(args: argparse.Namespace) -> int:
 
 
 def _handle_pack(args: argparse.Namespace) -> int:
+    from .pipeline import run_pipeline
+
     outputs = run_pipeline(args.config, validate=not args.no_validate)
     print(outputs.ann_path)
     print(outputs.fasta_path)
@@ -289,6 +345,8 @@ def _handle_pack(args: argparse.Namespace) -> int:
 
 
 def _handle_organelles(args: argparse.Namespace) -> int:
+    from .organelles import prepare_organelles
+
     outputs = prepare_organelles(args.config, validate=not args.no_validate,
                                 nuclear_annotation=args.nuclear_annotation)
     print(outputs.ann_path)
@@ -299,6 +357,9 @@ def _handle_organelles(args: argparse.Namespace) -> int:
 
 
 def _handle_run(args: argparse.Namespace) -> int:
+    from .databases import render_database_status
+    from .workflow import run_all
+
     artifacts = run_all(
         args.config,
         database_dir=args.db_dir,
@@ -318,6 +379,10 @@ def _handle_run(args: argparse.Namespace) -> int:
 
 
 def _handle_db(args: argparse.Namespace) -> int:
+    from .config import load_config
+    from .config_models import database_directory_override
+    from .databases import collect_database_status, render_database_status
+
     if args.db_command == "status":
         with database_directory_override(args.db_dir):
             status = collect_database_status(load_config(args.config))
@@ -327,6 +392,8 @@ def _handle_db(args: argparse.Namespace) -> int:
 
 
 def _handle_plot(args: argparse.Namespace) -> int:
+    from .pipeline_plots import run_pipeline_plots, summarize_pipeline_plots
+
     artifacts = run_pipeline_plots(args.config, force=args.force)
     print(artifacts.root)
     print(artifacts.summary_tsv)
@@ -347,6 +414,8 @@ def _handle_plot(args: argparse.Namespace) -> int:
 
 
 def _handle_report(args: argparse.Namespace) -> int:
+    from .report import run_html_report
+
     artifacts = run_html_report(args.config, force=args.force)
     print(artifacts.root)
     print(artifacts.index_html)
@@ -354,6 +423,8 @@ def _handle_report(args: argparse.Namespace) -> int:
 
 
 def _handle_busco(args: argparse.Namespace) -> int:
+    from .busco import run_busco_comparison, summarize_busco_artifacts
+
     outputs = run_busco_comparison(
         args.config,
         lineage_dataset=args.lineage_dataset or "",
@@ -381,6 +452,8 @@ def _handle_busco(args: argparse.Namespace) -> int:
 
 
 def _handle_validate(args: argparse.Namespace) -> int:
+    from .validation import validate_existing
+
     outputs = validate_existing(
         config_file=args.config,
         ann_path=args.ann,
@@ -392,9 +465,13 @@ def _handle_validate(args: argparse.Namespace) -> int:
 
 
 def _handle_prepare_update(args: argparse.Namespace) -> int:
+    from .submission_update import prepare_update
+
     output = prepare_update(
-        ann_path=Path(args.ann), fasta_path=Path(args.fasta),
-        mapping_path=Path(args.mapping), output_dir=Path(args.output_dir),
+        ann_path=expand_user_path(args.ann),
+        fasta_path=expand_user_path(args.fasta),
+        mapping_path=expand_user_path(args.mapping),
+        output_dir=expand_user_path(args.output_dir),
         retain_utr_features=args.retain_utr_features,
     )
     print(output)
@@ -403,8 +480,13 @@ def _handle_prepare_update(args: argparse.Namespace) -> int:
 
 
 def _handle_review_submission(args: argparse.Namespace) -> int:
-    output = args.output.expanduser()
-    count = write_submission_review(args.ann.expanduser(), output)
+    from .submission_review import write_submission_review
+
+    output = expand_user_path(args.output)
+    annotation = expand_user_path(args.ann)
+    check_symlink_loop(annotation)
+    check_symlink_loop(output)
+    count = write_submission_review(annotation, output)
     print(f"{output}\t{count} warnings")
     return 0
 

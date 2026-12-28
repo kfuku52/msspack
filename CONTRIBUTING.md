@@ -46,13 +46,22 @@ exact MSS/FASTA output and cache reuse/invalidation; the demo checks biological
 metrics, plots, and report generation. They copy data into temporary directories
 and clean up automatically. Do not run pack directly on the tracked fixture config.
 
+For offline tests that inspect or write databases, use
+`@patch.dict("os.environ", MSSPACK_DB_DIR="")` on the test method or class so
+the fixture uses its local database. Test shared roots inside a temporary
+directory with a nested override.
+
 For an inspectable CLI run, use a temporary copy (keep its printed path for review):
 
 ```bash
 smoke_dir=$(mktemp -d)
 msspack demo --output "$smoke_dir/demo" &&
-msspack run --config "$smoke_dir/demo/config.toml" --no-busco --no-validate
+msspack run --config "$smoke_dir/demo/config.toml" \
+  --db-dir msspack_db --no-busco --no-validate
 ```
+
+The relative `--db-dir` path keeps the database beside `config.toml` in the
+temporary demo even when `MSSPACK_DB_DIR` is set.
 
 Success prints output paths and produces final MSS files, a completed build
 manifest, plots, and an HTML report under the temporary demo. This does not prove
@@ -112,10 +121,29 @@ python -m twine check dist/*
 
 The audit queries vulnerability services; build isolation can download build
 requirements. All commands must exit zero; distribution verification prints each
-verified archive. Use fresh packaging outputs so stale wheels are not checked.
+verified archive. With no arguments, the checker looks for `dist/msspack-*` in
+the working directory. It reports the first failure on stderr and exits nonzero.
+
+Run the checker from a complete checkout to detect omissions. It discovers
+Python files relative to the checker itself, including untracked files. Both
+archives must contain every `.py` file under `src/msspack/`. The sdist must also
+include `pyproject.toml`, `README.md`, and every `.py` file under `tests/` and
+`scripts/`. A copied checker still enforces its explicit file lists, but can
+only discover files present in its own source tree.
+
+Keep the original archive names so the checker can match the
+sdist root and wheel license directory to the package version. Use fresh
+packaging outputs so stale wheels are not checked.
 For an existing checkout with valuable build artifacts, perform packaging in a
 scratch copy of the current sources instead of deleting them. Build writes
 `build/`, `dist/`, and package metadata; these are not source changes.
+
+To reproduce [CI's archive tests](.github/workflows/ci.yml), run the source
+distribution step in a disposable development environment. It uninstalls the
+editable package before testing the extracted sources. For the macOS wheel
+steps, start in a fresh environment with `PYTHONPATH` unset. Before running
+the installed demo commands, use `export RUNNER_TEMP="$(mktemp -d)"` and
+`cd "$RUNNER_TEMP"` to leave the checkout.
 
 Version/changelog and clean installation checks are in [RELEASE.md](RELEASE.md).
 A failed or unavailable check is a reported gap, never a reason to weaken CI.
@@ -154,7 +182,35 @@ For repeatable offline sequence workloads and recorded comparisons, see
 `python scripts/benchmark_sequence_hotspots.py --help`.
 Additional assembly-memory, transcript, annotation, and cached-workflow workloads
 are available through `python scripts/benchmark_followup.py --help`.
-Benchmark cleanup flags remove configured analysis outputs; never use them on
-valuable results. `python scripts/clean_artifacts.py --dry-run` previews repository
-cleanup, including BUSCO downloads. Neither cleanup nor benchmarking is needed
-for the normal test loop.
+Use a disposable output directory and leave the config unchanged across repeats.
+To measure stage reuse on the offline demo, run one untimed warmup followed by
+three timed runs and check the published files across all four iterations.
+
+```bash
+bench_dir=$(mktemp -d)
+msspack demo --output "$bench_dir/demo" &&
+python scripts/benchmark_pack.py --config "$bench_dir/demo/config.toml" \
+  --no-validate --clean-first --warmups 1 --repeats 3 --verify-outputs \
+  --json-out "$bench_dir/summary.json"
+```
+
+`--warmups` defaults to zero. `--clean-first` clears the output once before the
+first iteration. For a fresh output tree each time, use `--clean-between-runs`,
+which clears it before every warmup and timed run. Both preserve the output lock
+and stop on a busy writer. Neither clears OS caches.
+
+Each timed entry in `samples` reports wall time, Python process CPU time
+(excluding child processes), and manifest counts of stages run and reused.
+`validate` allows the configured checks, while `validation_enabled` shows whether
+any were enabled for that sample. `--verify-outputs` hashes the annotation and
+FASTA outside the timers, records the first pair of SHA-256 digests in
+`output_sha256`, and stops on a mismatch before writing the summary.
+Keep `--json-out` separate from the config, inputs, databases, tool caches and
+output tree. Reruns atomically replace an ordinary summary file. Avoid symlinks
+in either path, including parents. Standard macOS aliases such as `/tmp` work.
+
+`python scripts/clean_artifacts.py --dry-run` previews repository
+cleanup, including BUSCO downloads. Each listed directory includes its contents.
+Matching symlinks are unlinked without following them. Cleanup preserves
+`.venv`, `venv`, and directories containing `pyvenv.cfg`, even under `build/`.
+Neither cleanup nor benchmarking is needed for the normal test loop.

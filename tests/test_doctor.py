@@ -1,15 +1,169 @@
 import gzip
+import os
 import tempfile
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from msspack.config import load_config
+from msspack.config import MSSPackConfig, load_config
 from msspack.demo import write_demo_dataset
 from msspack.doctor import doctor_succeeded, run_doctor
 
 
+@patch.dict("os.environ", MSSPACK_DB_DIR="")
 class DoctorTests(unittest.TestCase):
+    def test_damaged_tool_reports_recovery_and_respects_validation_settings(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = load_config(write_demo_dataset(base / "demo") / "config.toml")
+        config.busco.run_cds = config.busco.run_genome = False
+        config.tools.cache_dir = str(base / "tool cache")
+        root = config.cache_dir / "ddbj-tools" / "parser" / "6.80"
+        root.mkdir(parents=True)
+        (root / "jParser.sh").write_bytes(b"fixture")
+        (root / ".msspack-install.json").write_bytes(b"\xff")
+        for required in (False, True):
+            with self.subTest(required=required), patch("msspack.doctor.which", return_value="tool"):
+                config.pipeline.validate_with_parser = required
+                checks = run_doctor(config)
+                parser = next(check for check in checks if check.name == "DDBJ parser")
+                self.assertFalse(parser.ok)
+                self.assertEqual(parser.required, required)
+                self.assertEqual(doctor_succeeded(checks), not required)
+                self.assertIn(str(config.cache_dir), parser.detail)
+                self.assertIn("tools install", parser.detail)
+                self.assertIn("--reinstall", parser.detail)
+
+    def test_run_doctor_rejects_unusable_project_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = load_config(root / "config.toml")
+            config.busco.run_cds = config.busco.run_genome = False
+            for target, reason in (
+                ("genome.fa", "not a directory"),
+                ("genome.fa/subdir/out", "parent is not a directory"),
+                (root.anchor, "unsafe broad directory target"),
+                (str(Path.home()), "unsafe broad directory target"),
+            ):
+                with self.subTest(target=target), patch(
+                    "msspack.doctor.read_build_manifest"
+                ) as read_build:
+                    config.project.output_dir = target
+                    checks = run_doctor(config)
+                    read_build.assert_not_called()
+                    self.assertFalse(doctor_succeeded(checks))
+                    output = next(c for c in checks if c.name == "project output directory")
+                    self.assertTrue(output.required)
+                    self.assertFalse(output.ok)
+                    self.assertIn(str(config.output_dir.resolve()), output.detail)
+                    self.assertIn(reason, output.detail)
+
+    @contextmanager
+    def _manifest_config(self) -> Iterator[MSSPackConfig]:
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            patch.dict(os.environ, HOME=tmp_dir, USERPROFILE=tmp_dir),
+        ):
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = load_config(root / "config.toml")
+            config.tools.cache_dir = "tool-cache"
+            config.busco.run_cds = config.busco.run_genome = False
+            yield config
+
+    def test_run_doctor_checks_each_manifest_independently(self) -> None:
+        with self._manifest_config() as config:
+            build = config.output_dir / "build-manifest.json"
+            database = config.database_dir / "manifest.json"
+            build.parent.mkdir(parents=True)
+            database.parent.mkdir()
+            custom = b'{"custom":{"values":[1,2]}}'
+            moved = b'{"schema_version":1,"mode":"shared","root":"old","resources":[]}'
+            duplicate = moved.replace(b'"root":', b'"root":"first","root":')
+            for project, snapshot, failures in (
+                (b'{"run":', b'{}', ["build manifest"]),
+                (custom, duplicate, ["database manifest"]),
+                (custom, b'{}', []),
+                (custom, moved, []),
+            ):
+                with self.subTest(project=project, snapshot=snapshot):
+                    build.write_bytes(project)
+                    database.write_bytes(snapshot)
+                    checks = run_doctor(config)
+                    self.assertEqual([c.name for c in checks if c.required and not c.ok], failures)
+                    self.assertEqual(build.read_bytes(), project)
+                    self.assertEqual(database.read_bytes(), snapshot)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFOs")
+    def test_run_doctor_rejects_build_manifest_fifo_without_opening_it(self) -> None:
+        with self._manifest_config() as config:
+            metadata = config.cache_dir / "ddbj-tools/parser/6.80/.msspack-install.json"
+            metadata.parent.mkdir(parents=True)
+            metadata.write_text("{}", encoding="utf-8")
+            path = config.output_dir / "build-manifest.json"
+            path.parent.mkdir(parents=True)
+            os.mkfifo(path)
+
+            def open_except_fifo(file, *args, **kwargs):
+                self.assertNotEqual(Path(file), path, "opened FIFO")
+                return open(file, *args, **kwargs)
+
+            with patch("msspack.manifest_io.open", open_except_fifo):
+                checks = run_doctor(config)
+            self.assertFalse(doctor_succeeded(checks))
+            error = next(c for c in checks if c.name == "build manifest")
+            self.assertIn("regular file", error.detail)
+            self.assertIn(str(path), error.detail)
+            self.assertTrue(path.is_fifo())
+
+    def test_project_output_requires_write_and_search_access(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = load_config(root / "config.toml")
+            blocked = root / "blocked"
+            blocked.mkdir()
+            access = os.access
+
+            def deny_output(path: Path, mode: int) -> bool:
+                return path != blocked and access(path, mode)
+
+            for target in (blocked, blocked / "nested" / "out"):
+                with self.subTest(target=target), patch(
+                    "msspack.doctor.os.access", side_effect=deny_output
+                ) as probe:
+                    config.project.output_dir = str(target)
+                    checks = run_doctor(config)
+                    probe.assert_any_call(blocked, os.W_OK | os.X_OK)
+                    output = next(c for c in checks if c.name == "project output directory")
+                    self.assertFalse(output.ok)
+                    self.assertIn(str(target), output.detail)
+                    self.assertIn("not writable/searchable", output.detail)
+            self.assertEqual(list(blocked.iterdir()), [])
+
+    def test_run_doctor_reports_damaged_gzip_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = write_demo_dataset(Path(tmp_dir) / "demo")
+            config = load_config(root / "config.toml")
+            config.busco.run_cds = config.busco.run_genome = False
+            for field in ("fasta", "gff"):
+                source = root / getattr(config.inputs, field)
+                path = root / (source.name + ".gz")
+                valid = gzip.compress(source.read_bytes())
+                for damage, data in (
+                    ("truncated trailer", valid[:-1]),
+                    ("reserved DEFLATE block type", valid[:10] + b"\x07" + valid[11:]),
+                ):
+                    with self.subTest(field=field, damage=damage), patch.object(
+                        config.inputs, field, path.name
+                    ):
+                        path.write_bytes(data)
+                        checks = run_doctor(config)
+                        self.assertFalse(doctor_succeeded(checks))
+                        error = next(c for c in checks if c.name == "input format")
+                        self.assertFalse(error.ok)
+                        self.assertTrue(error.required)
+                        self.assertIn(str(path), error.detail)
+
     def test_run_doctor_accepts_gzipped_fasta_and_gff(self) -> None:
         fixture = Path(__file__).parent / "fixtures" / "minimal_pack"
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -129,7 +283,7 @@ class DoctorTests(unittest.TestCase):
             base = Path(tmp_dir)
             (base / "empty.fa").write_text(">empty\n", encoding="utf-8")
             (base / "bad.gff3").write_text(
-                "empty\tsrc\tgene\tbad\t3\t.\t+\t.\tID=g1\n",
+                "##gff-version 3\nempty\tsrc\tgene\tbad\t3\t.\t+\t.\tID=g1\n",
                 encoding="utf-8",
             )
             config_path = base / "config.toml"
@@ -149,6 +303,8 @@ class DoctorTests(unittest.TestCase):
             by_name = {check.name: check for check in checks}
             self.assertFalse(by_name["non-empty FASTA records"].ok)
             self.assertFalse(by_name["input format"].ok)
+            self.assertIn(str(config.gff_path), by_name["input format"].detail)
+            self.assertIn("line 2", by_name["input format"].detail)
 
     def test_run_doctor_rejects_database_root_that_is_a_file(self) -> None:
         fixture = Path(__file__).parent / "fixtures" / "minimal_pack"
@@ -165,8 +321,11 @@ class DoctorTests(unittest.TestCase):
             config = load_config(config_path)
             with patch("msspack.doctor.which", return_value="/usr/bin/tool"), patch(
                 "msspack.doctor._importable", return_value=True
-            ), patch("msspack.doctor.list_installed", return_value={}):
+            ), patch("msspack.doctor.list_installed", return_value={}), patch(
+                "msspack.doctor.check_database_manifest"
+            ) as check_manifest:
                 checks = run_doctor(config)
+                check_manifest.assert_not_called()
 
         by_name = {check.name: check for check in checks}
         self.assertFalse(by_name["database root"].ok)

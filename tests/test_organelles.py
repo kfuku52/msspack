@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 from Bio import SeqIO
 from Bio.Seq import Seq
@@ -13,7 +14,7 @@ from Bio.SeqFeature import BeforePosition, CompoundLocation, SeqFeature, SimpleL
 from Bio.SeqRecord import SeqRecord
 
 from msspack.config import ConfigError, load_config
-from msspack.organelles import prepare_organelles
+from msspack.organelles import _write_report, prepare_organelles
 from msspack.pipeline import run_pipeline
 from msspack.utils import MSSPackError
 from msspack.workflow import run_all
@@ -44,6 +45,52 @@ class OrganelleTests(unittest.TestCase):
 
     def configure(self, text: str) -> None:
         self.config.write_text(self.base + "\n" + text)
+
+    def test_offline_report_without_validation_has_no_empty_table(self) -> None:
+        entry = "contig" * 40
+        record = {"entry": entry, "organelle": "plastid", "length": 200, "topology": "linear",
+                  "completeness": "partial", "feature_counts": {"CDS": 1}}
+        _write_report(self.root, [record], [entry + " <note>"], None, [])
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('lang="en"', html)
+        self.assertIn('name="viewport" content="width=device-width, initial-scale=1"', html)
+        self.assertIn("<main>", html)
+        self.assertIn("overflow-wrap:anywhere", html)
+        self.assertIn(".table-scroll{overflow-x:auto", html)
+        self.assertIn("@media print", html)
+        self.assertIn((self.root / "sequences.svg").read_text(), html)
+        self.assertIn('role="region" aria-label="Organelle sequences" tabindex="0"><table>', html)
+        self.assertIn('<th scope="col">feature_counts</th>', html)
+        self.assertIn(f'<th scope="row">{entry}</th>', html)
+        self.assertIn(entry + " &lt;note&gt;", html)
+        validation = html.split("<h2>Official DDBJ validation</h2>")[1].split("<h2>Review notes</h2>")[0]
+        self.assertIn("Validation was not run.", validation)
+        self.assertNotIn("<table", validation)
+
+    def test_standalone_report_keeps_inline_figures_and_available_downloads(self) -> None:
+        record = {"entry": "pt", "organelle": "plastid", "length": 200, "topology": "circular",
+                  "completeness": "partial", "feature_counts": {}}
+        chart = self.root / "map #?%雪.svg"
+        chart.write_text("<svg><title>Local chart</title></svg>", encoding="utf-8")
+        table = self.root / "data #?%雪.tsv"
+        table.touch()
+        flow = {
+            "title": "Plastid", "svg": chart.name,
+            "gene_maps": [{"title": "Map & legend", "svg": chart.name, "pdf": "missing.pdf"}],
+            "assessment": {
+                "functional_svg": str(chart), "gene_content_tsv": table.name,
+                "complete_percent": None, "detected_percent": None, "markers": [],
+            },
+        }
+        _write_report(self.root, [record], [], None, [flow])
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('alt="Map &amp; legend"', html)
+        self.assertIn("data:image/svg+xml;base64,", html)
+        self.assertIn(f'href="{quote(chart.name)}"', html)
+        self.assertIn(f'href="{quote(table.name)}"', html)
+        self.assertNotIn("missing.pdf", html)
+        self.assertIn("Reference gene-set recovery figure unavailable", html)
+        self.assertEqual(html.count("<title>Local chart</title>"), 2)
 
     def test_genbank_preserves_sequences_features_and_separates_misc(self) -> None:
         self.genbank()
@@ -79,8 +126,15 @@ completeness = { ctg1 = "complete" }
         self.assertEqual(summary["validation_status"], "not_run")
         audit = json.loads((result.final / "feature-audit.json").read_text())
         self.assertEqual(audit[1]["input_qualifiers"]["translation"], ["MAAAAAAAA"])
-        self.assertIn("<svg", result.report_path.read_text())
-        self.assertIn("Pipeline gene flow", result.report_path.read_text())
+        html = result.report_path.read_text()
+        self.assertIn("<svg", html)
+        self.assertIn("Pipeline gene flow", html)
+        self.assertIn('<th scope="row">mt_ctg1</th><td class="short-label">mitochondrion</td>', html)
+        self.assertIn("Validation was not run.", html)
+        self.assertIn('role="region" aria-label="Official DDBJ validation" tabindex="0"><table>', html)
+        self.assertIn('<th scope="col">Record counts</th>', html)
+        for tool in ("Parser", "transChecker"):
+            self.assertIn(f'<th scope="row" class="short-label">{tool}</th><td>not_run</td>', html)
         self.assertTrue((result.final / "organelle-mt-gene-flow.sankey.pdf").is_file())
         flows = json.loads((result.final / "organelle-gene-flows.json").read_text())
         self.assertEqual(flows[0]["total"], 1)
@@ -318,6 +372,7 @@ topology = { ctg1 = "linear" }
         with self.assertRaisesRegex(MSSPackError, "pt_ctg1/organism.*Fixture organism.*Other species"):
             prepare_organelles(self.config, validate=False)
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_partial_pack_and_organelle_retry_record_active_generations(self) -> None:
         gb = self.genbank()
         self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
@@ -394,6 +449,7 @@ topology = { absent = "linear" }
         with self.assertRaisesRegex(MSSPackError, "Unknown sequence ID"):
             prepare_organelles(self.config, validate=False)
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_run_keeps_nuclear_pair_compatible_and_links_organelle_report(self) -> None:
         self.genbank()
         self.configure('''[[organelles]]
@@ -406,7 +462,10 @@ genbank = "annotated.gb"
         self.assertEqual(result.pipeline.fasta_path.read_text(), (self.root / "expected.fasta").read_text())
         self.assertIsNotNone(result.report)
         assert result.report is not None
-        self.assertIn("../organelles/final/index.html", result.report.index_html.read_text())
+        html = result.report.index_html.read_text()
+        self.assertIn("../organelles/final/index.html", html.split("<main>")[1].split("</main>")[0])
+        self.assertIn("Validation was not run.", html)
+        self.assertIn("NOT RUN", html)
         manifest = json.loads(result.pipeline.manifest_path.read_text())
         self.assertTrue(manifest["organelles"]["enabled"])
 

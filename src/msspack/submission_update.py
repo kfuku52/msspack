@@ -4,7 +4,9 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import re
+import reprlib
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -19,22 +21,40 @@ def _read_mapping(path: Path) -> dict[str, tuple[str, str]]:
     accessions: set[str] = set()
     seqids: set[str] = set()
     with path.open(encoding="utf-8", newline="") as handle:
-        reader = csv.reader(handle, delimiter="\t")
-        if next(reader, None) != ["entry", "accession", "submitter_seqid"]:
-            raise MSSPackError("Mapping header must be: entry<TAB>accession<TAB>submitter_seqid")
-        for row in reader:
-            if len(row) != 3 or any(not x or any(c.isspace() for c in x) for x in row):
-                raise MSSPackError(f"Invalid mapping row at line {reader.line_num}")
-            entry, accession, seqid = row
-            if entry == "COMMON" or not re.fullmatch(r"[A-Z]{1,6}[0-9]{5,12}", accession):
-                raise MSSPackError(f"Invalid entry/accession in mapping: {entry}, {accession}")
-            if entry in mapping or accession in accessions or seqid in seqids:
-                raise MSSPackError("Mapping entries, accessions and submitter_seqids must be unique")
-            mapping[entry] = accession, seqid
-            accessions.add(accession)
-            seqids.add(seqid)
+        reader = csv.reader(handle, delimiter="\t", strict=True)
+
+        def error(message: str) -> MSSPackError:
+            line = f", line {reader.line_num}" if reader.line_num else ""
+            return MSSPackError(f"{path}{line}: {message}")
+
+        try:
+            if next(reader, None) != ["entry", "accession", "submitter_seqid"]:
+                raise error("Mapping header must be: entry<TAB>accession<TAB>submitter_seqid")
+            for row in reader:
+                if len(row) != 3 or any(not x or not x.isprintable() or " " in x for x in row):
+                    raise error(
+                        "Invalid mapping row: expected three nonempty identifiers "
+                        "without whitespace or control characters"
+                    )
+                entry, accession, seqid = row
+                if entry == "COMMON" or not re.fullmatch(r"[A-Z]{1,6}[0-9]{5,12}", accession):
+                    raise error(
+                        f"Invalid entry/accession in mapping: {reprlib.repr(entry)}, "
+                        f"{reprlib.repr(accession)}"
+                    )
+                if entry in mapping or accession in accessions or seqid in seqids:
+                    raise error("Mapping entries, accessions and submitter_seqids must be unique")
+                mapping[entry] = accession, seqid
+                accessions.add(accession)
+                seqids.add(seqid)
+        except csv.Error as exc:
+            detail = str(exc).replace("\t", "<TAB>")
+            raise error(f"Invalid mapping TSV: {detail}") from exc
+        except UnicodeDecodeError as exc:
+            # The text decoder can read ahead of the CSV reader's current line.
+            raise MSSPackError(f"{path}: Mapping is not valid UTF-8 ({exc.reason})") from exc
     if not mapping:
-        raise MSSPackError("Mapping is empty")
+        raise MSSPackError(f"{path}: Mapping is empty")
     return mapping
 
 
@@ -209,13 +229,17 @@ def _rewrite_fasta(
     return sequences
 
 
+def _check_output_available(output_dir: Path) -> None:
+    if os.path.lexists(output_dir):
+        raise MSSPackError(f"Output directory already exists: {output_dir}")
+
+
 def prepare_update(
     *, ann_path: Path, fasta_path: Path, mapping_path: Path, output_dir: Path,
     retain_utr_features: bool = False,
 ) -> Path:
-    """Write a new directory atomically; preserve bases, CDS and protein identifiers."""
-    if output_dir.exists():
-        raise MSSPackError(f"Output directory already exists: {output_dir}")
+    """Stage and rename a new directory, preserving bases, CDS and protein identifiers."""
+    _check_output_available(output_dir)
     mapping = _read_mapping(mapping_path)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".msspack-update-", dir=output_dir.parent) as tmp:
@@ -241,5 +265,6 @@ def prepare_update(
         (stage / "update-manifest.json").write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8",
         )
+        _check_output_available(output_dir)
         stage.rename(output_dir)
     return output_dir

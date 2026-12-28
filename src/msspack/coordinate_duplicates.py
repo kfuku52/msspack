@@ -9,15 +9,10 @@ from pathlib import Path
 from Bio.Data import CodonTable
 from Bio.Seq import Seq
 
+from .coordinate_policies import COORDINATE_DUPLICATE_POLICIES as COORDINATE_DUPLICATE_POLICIES
 from .fasta import iter_fasta, reverse_complement
 from .gff import GFFRecord, child_ids
 from .utils import MSSPackError, atomic_text_writer
-
-COORDINATE_DUPLICATE_POLICIES = {
-    "first",
-    "keep_all",
-    "longest_valid_cds",
-}
 
 LEGACY_DUPLICATE_MAP_FIELDS = (
     "group_id",

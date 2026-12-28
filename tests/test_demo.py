@@ -1,14 +1,17 @@
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from msspack.cli import main
 from msspack.config import load_config
 from msspack.demo import DEMO_FILENAMES, write_demo_dataset
 from msspack.pipeline import run_pipeline
+from msspack.report import run_html_report
 from msspack.utils import MSSPackError
 
 
@@ -33,6 +36,79 @@ class DemoDatasetTests(unittest.TestCase):
             write_demo_dataset(destination, force=True)
             self.assertIn("[project]", marker.read_text(encoding="utf-8"))
 
+    def test_demo_force_replaces_only_the_named_link(self) -> None:
+        for dangling in (False, True):
+            with self.subTest(dangling=dangling), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                destination = root / "demo"
+                destination.mkdir()
+                alias = root / "alias"
+                alias.symlink_to(destination, target_is_directory=True)
+                target = destination / "unrelated"
+                if not dangling:
+                    target.write_bytes(b"keep me")
+                link = destination / "config.toml"
+                link.symlink_to(target)
+
+                with self.assertRaisesRegex(MSSPackError, "config.toml"):
+                    write_demo_dataset(alias)
+                self.assertEqual(link.readlink(), target)
+                self.assertFalse((destination / "README.md").exists())
+
+                self.assertEqual(write_demo_dataset(alias, force=True), destination)
+                self.assertTrue(alias.is_symlink())
+                self.assertFalse(link.is_symlink())
+                self.assertIn("[project]", link.read_text(encoding="utf-8"))
+                if dangling:
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), b"keep me")
+
+    def test_demo_refuses_a_dangling_destination_directory_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "demo"
+            target = Path(tmp) / "missing"
+            destination.symlink_to(target, target_is_directory=True)
+            for force in (False, True):
+                with self.assertRaisesRegex(MSSPackError, "not a directory"):
+                    write_demo_dataset(destination, force=force)
+                self.assertEqual(destination.readlink(), target)
+                self.assertFalse(target.exists())
+
+    def test_demo_preflights_invalid_targets_before_overwriting(self) -> None:
+        targets = [(Path.mkdir, Path.is_dir)]
+        if hasattr(os, "mkfifo"):
+            targets.append((os.mkfifo, Path.is_fifo))
+        for create, check in targets:
+            with self.subTest(create=create), tempfile.TemporaryDirectory() as tmp:
+                destination = Path(tmp)
+                previous = destination / DEMO_FILENAMES[0]
+                previous.write_bytes(b"previous version")
+                invalid = destination / DEMO_FILENAMES[-1]
+                create(invalid)
+                with self.assertRaisesRegex(MSSPackError, invalid.name):
+                    write_demo_dataset(destination, force=True)
+                self.assertTrue(check(invalid))
+                self.assertEqual(previous.read_bytes(), b"previous version")
+                self.assertEqual(set(destination.iterdir()), {previous, invalid})
+
+    def test_missing_last_resource_leaves_demo_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            resources = root / "demo_data"
+            resources.mkdir()
+            for name in DEMO_FILENAMES[:-1]:
+                (resources / name).write_bytes(b"new version")
+            destination = root / "demo"
+            destination.mkdir()
+            previous = destination / DEMO_FILENAMES[0]
+            previous.write_bytes(b"previous version")
+            with patch("msspack.demo.importlib.resources.files", return_value=root):
+                with self.assertRaisesRegex(MSSPackError, DEMO_FILENAMES[-1]):
+                    write_demo_dataset(destination, force=True)
+            self.assertEqual(previous.read_bytes(), b"previous version")
+            self.assertEqual(list(destination.iterdir()), [previous])
+
     def test_demo_metadata_is_deliberately_non_submittable_and_pseudonymized(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             destination = write_demo_dataset(Path(tmp_dir) / "demo")
@@ -52,6 +128,7 @@ class DemoDatasetTests(unittest.TestCase):
             self.assertIn("Msspackia fictitia", text)
             self.assertIn("NOT_FOR_SUBMISSION", text)
 
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_demo_core_pipeline_plot_and_report_match_expected_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             destination = write_demo_dataset(Path(tmp_dir) / "demo")
@@ -111,6 +188,33 @@ class DemoDatasetTests(unittest.TestCase):
                 "\tmisc_feature\t",
                 outputs.ann_path.read_text(encoding="utf-8"),
             )
+
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
+    def test_demo_report_groups_metrics_by_pack_stage_on_first_build_and_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config = write_demo_dataset(Path(tmp_dir) / "demo") / "config.toml"
+            for execution in ("Ran", "Reused"):
+                with self.subTest(execution=execution):
+                    outputs = run_pipeline(config, validate=False)
+                    html = run_html_report(config).index_html.read_text(encoding="utf-8")
+                    manifest = json.loads(outputs.manifest_path.read_text(encoding="utf-8"))
+                    stages = manifest["stages"]
+                    self.assertTrue(all(s["ran"] == (execution == "Ran") for s in stages))
+                    table = html.split('aria-label="Stage metrics"', 1)[1].split("</table>")[0]
+                    groups = table.split("<tbody>")[1:]
+                    self.assertEqual(len(groups), len(stages))
+                    for stage, group in zip(stages, groups, strict=True):
+                        self.assertIn(stage["name"], group)
+                        self.assertEqual(group.count(execution), 1)
+                        metrics = [Path(p).name for p in stage["outputs"] if p.endswith(".metrics.json")]
+                        self.assertEqual(group.count(".metrics.json"), len(metrics))
+                        for name in metrics:
+                            self.assertIn(f'href="../logs/{name}"', group)
+                    self.assertIn("02.gapjust-skip", table)
+                    self.assertIn("skipped", table)
+                    self.assertIn('scope="rowgroup" rowspan="2"', table)
+                    self.assertIn("18.review-submission", table)
+                    self.assertIn("No metrics recorded", table)
 
     def test_functional_config_uses_only_the_local_reference(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

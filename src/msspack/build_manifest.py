@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import platform
 import sys
 import time
@@ -12,8 +11,9 @@ from pathlib import Path
 from . import __version__
 from .config import MSSPackConfig
 from .databases import DatabaseStatus, database_manifest_data
+from .manifest_io import read_build_manifest, write_build_manifest
 from .output_state import publication_state
-from .utils import ensure_dir, file_digest, write_text
+from .utils import file_digest
 
 
 def _iso_utc_now() -> str:
@@ -36,16 +36,6 @@ def _file_info(path: Path) -> dict[str, object]:
     return info
 
 
-def _read_existing_manifest(path: Path) -> dict[str, object]:
-    if not path.exists():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    return payload if isinstance(payload, dict) else {}
-
-
 @dataclass
 class StageRecord:
     name: str
@@ -62,6 +52,7 @@ class ManifestRecorder:
     output_root: Path
     ann_path: Path
     fasta_path: Path
+    config_sha256: str | None = field(default=None, kw_only=True)
     started_at: str = field(default_factory=_iso_utc_now)
     started_perf: float = field(default_factory=time.perf_counter, repr=False)
     stages: list[StageRecord] = field(default_factory=list)
@@ -114,10 +105,9 @@ class ManifestRecorder:
         self.error = None
 
     def write(self, path: Path, *, database_status: DatabaseStatus | None = None) -> Path:
-        ensure_dir(path.parent)
         stages_ran = sum(1 for stage in self.stages if stage.ran)
         stages_reused = len(self.stages) - stages_ran
-        existing_payload = _read_existing_manifest(path)
+        existing_payload = read_build_manifest(path)
         output_payload = {
             "root": str(self.output_root),
             "annotation": _file_info(self.ann_path),
@@ -178,7 +168,7 @@ class ManifestRecorder:
             },
             "config": {
                 "path": str(self.config_path),
-                "sha256": file_digest(self.config_path),
+                "sha256": self.config_sha256 or file_digest(self.config_path),
             },
             "inputs": {
                 "fasta": _file_info(self.config.fasta_path),
@@ -209,5 +199,4 @@ class ManifestRecorder:
         }
         for key, value in existing_payload.items():
             payload.setdefault(key, value)
-        write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-        return path
+        return write_build_manifest(path, payload)

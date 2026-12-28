@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import os
+import stat
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,7 @@ from .config_models import (
     ToolsConfig,
     TrnaOverride,
 )
+from .config_validation import ensure_no_control_characters
 
 ExpectedType = type[Any] | tuple[type[Any], ...]
 
@@ -223,11 +226,31 @@ def _validate_value_type(value: Any, expected: ExpectedType, key_path: str) -> N
             f"Config value '{key_path}' must be {_type_label(expected)}, "
             f"got {type(value).__name__}"
         )
+    if isinstance(value, str):
+        ensure_no_control_characters(value, f"Config value '{key_path}'")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_value_type(item, str, f"{key_path}[{index}]")
+
+
+def _validate_table(
+    values: dict[str, Any], schema: dict[str, ExpectedType], section_name: str,
+) -> None:
+    unknown = sorted(set(values) - set(schema))
+    if unknown:
+        for key in unknown:
+            ensure_no_control_characters(key, f"Key in '{section_name}'")
+        dotted = ", ".join(f"{section_name}.{key}" for key in unknown)
+        raise ConfigError(f"Unknown config key(s): {dotted}")
+    for key, value in values.items():
+        _validate_value_type(value, schema[key], f"{section_name}.{key}")
 
 
 def _validate_raw_config(data: dict[str, Any]) -> None:
     unknown_sections = sorted(set(data) - set(SECTION_TYPES) - {"organelles"})
     if unknown_sections:
+        for name in unknown_sections:
+            ensure_no_control_characters(name, "Config section name")
         raise ConfigError(f"Unknown config section(s): {', '.join(unknown_sections)}")
     for section_name, values in data.items():
         if section_name == "organelles":
@@ -235,48 +258,14 @@ def _validate_raw_config(data: dict[str, Any]) -> None:
             continue
         if not isinstance(values, dict):
             raise ConfigError(f"Section '{section_name}' must be a table/object")
-        schema = SECTION_TYPES[section_name]
-        unknown_keys = sorted(set(values) - set(schema))
-        if unknown_keys:
-            dotted = ", ".join(f"{section_name}.{key}" for key in unknown_keys)
-            raise ConfigError(f"Unknown config key(s): {dotted}")
-        for key, value in values.items():
-            _validate_value_type(value, schema[key], f"{section_name}.{key}")
-            if isinstance(value, list) and any(not isinstance(item, str) for item in value):
-                raise ConfigError(
-                    f"Config value '{section_name}.{key}' must contain only strings"
-                )
-            if section_name == "functional_annotation" and key in {"taxonomy", "consistency"}:
-                assert isinstance(value, dict)
-                nested_schema = (
-                    FUNCTIONAL_ANNOTATION_TAXONOMY_TYPES
-                    if key == "taxonomy"
-                    else FUNCTIONAL_ANNOTATION_CONSISTENCY_TYPES
-                )
-                unknown_nested_keys = sorted(
-                    set(value) - set(nested_schema)
-                )
-                if unknown_nested_keys:
-                    dotted = ", ".join(
-                        f"functional_annotation.{key}.{item}"
-                        for item in unknown_nested_keys
-                    )
-                    raise ConfigError(f"Unknown config key(s): {dotted}")
-                for nested_key, nested_value in value.items():
-                    _validate_value_type(
-                        nested_value,
-                        nested_schema[nested_key],
-                        f"functional_annotation.{key}.{nested_key}",
-                    )
-            strings = value if isinstance(value, list) else [value]
-            if any(
-                isinstance(item, str)
-                and any(character in item for character in ("\x00", "\r", "\n", "\t"))
-                for item in strings
+        _validate_table(values, SECTION_TYPES[section_name], section_name)
+        if section_name == "functional_annotation":
+            for key, schema in (
+                ("taxonomy", FUNCTIONAL_ANNOTATION_TAXONOMY_TYPES),
+                ("consistency", FUNCTIONAL_ANNOTATION_CONSISTENCY_TYPES),
             ):
-                raise ConfigError(
-                    f"Config value '{section_name}.{key}' must not contain control characters"
-                )
+                if key in values:
+                    _validate_table(values[key], schema, f"{section_name}.{key}")
 
 
 def _validate_organelle_tables(value: object) -> None:
@@ -288,37 +277,29 @@ def _validate_organelle_tables(value: object) -> None:
         "st_comment": dict, "ff_definition": dict, "omit_features": list, "trna_overrides": dict,
     }
     for index, table in enumerate(value):
+        section_name = f"organelles[{index}]"
         if not isinstance(table, dict):
-            raise ConfigError(f"organelles[{index}] must be a table")
+            raise ConfigError(f"{section_name} must be a table")
         for key in ("name", "organelle"):
-            require(table, key, f"organelles[{index}]")
-        unknown = set(table) - set(schema)
-        if unknown:
-            raise ConfigError(f"Unknown organelle config key(s): {', '.join(sorted(unknown))}")
+            require(table, key, section_name)
+        _validate_table(table, schema, section_name)
         for key, item in table.items():
-            key_path = f"organelles[{index}].{key}"
-            _validate_value_type(item, schema[key], key_path)
-            if key == "trna_overrides":
-                for tag, override in item.items():
-                    path = f"{key_path}.{tag}"
-                    if not isinstance(override, dict) or set(override) != {"gene", "product"}:
-                        raise ConfigError(f"{path} must contain exactly 'gene' and 'product'")
-                    for field, value in override.items():
-                        _validate_value_type(value, str, f"{path}.{field}")
+            if not isinstance(item, dict):
                 continue
-            strings = [item]
-            if isinstance(item, dict):
-                if not all(isinstance(k, str) and isinstance(v, str) for k, v in item.items()):
-                    raise ConfigError(f"{key_path} must map keys to strings")
-                if key == "st_comment" and (unknown := set(item) - set(SECTION_TYPES["st_comment"])):
-                    raise ConfigError(f"Unknown {key_path} key(s): {', '.join(sorted(unknown))}")
-                strings = [*item.keys(), *item.values()]
-            elif isinstance(item, list):
-                if not all(isinstance(v, str) for v in item):
-                    raise ConfigError(f"{key_path} must contain only strings")
-                strings = item
-            if any(isinstance(s, str) and any(c in s for c in "\x00\r\n\t") for s in strings):
-                raise ConfigError(f"{key_path} must not contain control characters")
+            key_path = f"{section_name}.{key}"
+            if key == "st_comment":
+                _validate_table(item, SECTION_TYPES["st_comment"], key_path)
+                continue
+            for tag, entry in item.items():
+                ensure_no_control_characters(tag, f"Key in '{key_path}'")
+                path = f"{key_path}.{tag}"
+                if key != "trna_overrides":
+                    _validate_value_type(entry, str, path)
+                elif not isinstance(entry, dict) or set(entry) != {"gene", "product"}:
+                    raise ConfigError(f"{path} must contain exactly 'gene' and 'product'")
+                else:
+                    for field, text in entry.items():
+                        _validate_value_type(text, str, f"{path}.{field}")
 
 
 def require(mapping: dict[str, Any], key: str, section: str) -> Any:
@@ -440,14 +421,24 @@ def load_tools_config(data: dict[str, Any]) -> ToolsConfig:
     return ToolsConfig(**data)
 
 
-def _float_settings(data: dict[str, Any], schema: dict[str, ExpectedType]) -> dict[str, Any]:
+def _float_settings(
+    data: dict[str, Any], schema: dict[str, ExpectedType], section_name: str,
+) -> dict[str, Any]:
     """Keep integer TOML literals in measurement fields normalized to floats."""
-    return {key: float(value) if schema[key] == (int, float) else value
-            for key, value in data.items()}
+    values = data.copy()
+    for key, value in data.items():
+        if schema[key] == (int, float):
+            try:
+                values[key] = float(value)
+            except OverflowError as exc:
+                raise ConfigError(
+                    f"Config value '{section_name}.{key}' must fit in a finite float"
+                ) from exc
+    return values
 
 
 def load_databases_config(data: dict[str, Any]) -> DatabasesConfig:
-    return DatabasesConfig(**_float_settings(data, SECTION_TYPES["databases"]))
+    return DatabasesConfig(**_float_settings(data, SECTION_TYPES["databases"], "databases"))
 
 
 def load_busco_config(data: dict[str, Any]) -> BuscoConfig:
@@ -455,26 +446,62 @@ def load_busco_config(data: dict[str, Any]) -> BuscoConfig:
 
 
 def load_functional_annotation_config(data: dict[str, Any]) -> FunctionalAnnotationConfig:
-    values = _float_settings(data, SECTION_TYPES["functional_annotation"])
+    values = _float_settings(data, SECTION_TYPES["functional_annotation"], "functional_annotation")
     values["taxonomy"] = FunctionalAnnotationTaxonomyConfig(
-        **_float_settings(values.get("taxonomy", {}), FUNCTIONAL_ANNOTATION_TAXONOMY_TYPES)
+        **_float_settings(
+            values.get("taxonomy", {}), FUNCTIONAL_ANNOTATION_TAXONOMY_TYPES,
+            "functional_annotation.taxonomy",
+        )
     )
     values["consistency"] = FunctionalAnnotationConsistencyConfig(
-        **_float_settings(values.get("consistency", {}), FUNCTIONAL_ANNOTATION_CONSISTENCY_TYPES)
+        **_float_settings(
+            values.get("consistency", {}), FUNCTIONAL_ANNOTATION_CONSISTENCY_TYPES,
+            "functional_annotation.consistency",
+        )
     )
     return FunctionalAnnotationConfig(**values)
 
 
 def read_config_data(config_path: Path) -> dict[str, Any]:
+    data, _ = _read_config_data_with_bytes(config_path)
+    return data
+
+
+def _read_config_bytes(config_path: Path) -> bytes:
+    def require_regular(info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"Project config must be a regular file: {config_path}")
+
+    def opener(name: str, flags: int) -> int:
+        # A pipe could replace the file between stat and open.
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+    require_regular(config_path.stat())
+    with open(config_path, "rb", opener=opener) as handle:
+        require_regular(os.fstat(handle.fileno()))
+        return handle.read()
+
+
+def _read_config_data_with_bytes(config_path: Path) -> tuple[dict[str, Any], bytes]:
+    """Keep the original bytes for provenance and parse with universal newlines."""
     try:
-        payload: object = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        raw = _read_config_bytes(config_path)
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except OSError as exc:
         raise ConfigError(f"Could not read config file {config_path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"Invalid UTF-8 in {config_path} at byte {exc.start}") from exc
+    try:
+        payload: object = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"Invalid TOML in {config_path}: {exc}") from exc
+    except RecursionError as exc:
+        raise ConfigError(f"Invalid TOML in {config_path}: nesting is too deep") from exc
+    except (ValueError, OverflowError) as exc:
+        raise ConfigError(f"Invalid TOML in {config_path}: number exceeds parser limits") from exc
     if not isinstance(payload, dict):
         raise ConfigError(f"TOML root must be a table in {config_path}")
-    return payload
+    return payload, raw
 
 
 def load_sections(data: dict[str, Any]) -> dict[str, Any]:

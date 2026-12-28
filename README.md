@@ -32,17 +32,76 @@ documentation.
 
 ## Installation
 
-Install `msspack` directly from GitHub:
+Use Python 3.11 or newer and Git on PATH. We recommend an isolated environment.
+CI tests Python 3.11 through 3.14. Install `msspack` directly from GitHub with
+its Python dependencies (Biopython and ReportLab).
 
 ```bash
 python -m pip install git+https://github.com/kfuku52/msspack.git
 ```
 
-Python 3.11 or newer is required; an isolated environment is recommended. CI tests
-Python 3.11 through 3.14. The Git URL requires Git on PATH; pip installs the
-Python dependencies (Biopython and ReportLab), but not external runtime tools.
+## Quick Start
 
-With conda or mamba, install the external runtime tools in the same environment:
+### Run the offline demo
+
+Start in a directory where `msspack-demo` does not exist. After installation,
+this example needs no external tools or downloads.
+
+```bash
+msspack demo --output msspack-demo &&
+msspack run --config msspack-demo/config.toml \
+  --db-dir msspack_db --no-busco --no-validate
+```
+
+Look under `msspack-demo/build/MSSPackDemo/` for the results.
+
+- Open `report/index.html` for the report or `plots/pipeline-gene-flow.sankey.svg` for the diagram.
+- The MSS files are `final/MSSPACK_TEST_GENE.ann.txt` and `final/MSSPACK_TEST_GENE.fasta`.
+- In `build-manifest.json`, check that `run.status` is `completed`.
+
+`--db-dir msspack_db` overrides `MSSPACK_DB_DIR`. The relative path keeps the
+database in `msspack-demo/msspack_db/` beside `config.toml`.
+
+`--no-busco` and `--no-validate` skip BUSCO and DDBJ validation. A
+`BUSCO lineages: missing` message and `not_run` in
+`final/ddbj-validation-summary.json` are expected.
+
+**Never submit the demo output.** The organism, sequence IDs and locus IDs are
+fictional. The BioProject, BioSample and SRA accessions are deliberately invalid.
+
+### Start your own submission
+
+Choose a new filename. By default, `init` and `demo`
+[refuse to overwrite files](docs/usage.md#avoiding-overwrites).
+
+```bash
+msspack init my_submission.toml
+```
+
+Edit the [starter config](#configuration). Set the [FASTA and GFF3 paths](docs/usage.md#inputs),
+replace the example metadata and give each project its own
+`project.output_dir`. Relative paths in the file start at the config directory.
+
+By default, `run` compares CDS with BUSCO and validates the MSS files with
+DDBJ Parser and transChecker. BUSCO selects a lineage automatically and may
+download data. Genome BUSCO and functional annotation are off.
+
+For a trial, choose a separate output directory. This command skips BUSCO,
+DDBJ validation and the HTML report but still publishes the MSS pair and
+generates plots.
+
+```bash
+msspack run --config my_submission.toml --no-busco --no-validate --no-report
+```
+
+These flags apply to this run only. If you enable functional annotation, its
+[tools and database requirements](docs/usage.md#external-tools-and-validation) still apply.
+
+### Prepare the tools for a full run
+
+The default checks require BUSCO, Java, bash and the DDBJ tools. Pip installs
+only the Python dependencies. With conda or mamba, you can create an environment
+that also includes BUSCO, OpenJDK and optional annotation tools.
 
 ```bash
 conda create -n msspack -c conda-forge -c bioconda "python>=3.11" pip openjdk busco diamond hmmer
@@ -50,96 +109,34 @@ conda activate msspack
 python -m pip install git+https://github.com/kfuku52/msspack.git
 ```
 
-`openjdk` provides the `java` command used by the DDBJ validation tools. BUSCO,
-DIAMOND, and HMMER are optional. CDD annotation additionally requires `rpsblast` and
-`rpsbproc`; `msspack doctor` reports which tools are needed for the enabled features.
+`openjdk` provides `java`. DIAMOND and HMMER support optional annotation.
+CDD annotation additionally requires `rpsblast` and `rpsbproc`.
 
 CI exercises the core pipeline on Linux and macOS. Automated installation and
 execution of the DDBJ `Parser` and `transChecker` support those platforms. Native
-Windows is not currently tested; use WSL or run the DDBJ Windows tools separately.
+Windows is currently untested. Use WSL or run the DDBJ Windows tools separately.
 
-## Quick Start
-
-Create and edit a starter config:
-
-```bash
-msspack init my_submission.toml
-```
-
-`msspack init` refuses to replace an existing file. Pass `--force` only when you
-intentionally want to overwrite it.
-
-To try the complete core workflow without preparing input data:
-
-```bash
-msspack demo --output msspack-demo
-(
-  cd msspack-demo &&
-  msspack run --config config.toml --no-busco --no-validate
-)
-```
-
-The subshell keeps subsequent commands in your original directory. Outputs are
-under `msspack-demo/build/MSSPackDemo/`; see the [output guide](docs/usage.md#outputs-and-interpretation).
-
-The bundled demo uses a fictional organism, fictional sequence and locus IDs, and
-deliberately invalid BioProject, BioSample, and SRA accessions. It is suitable for
-testing, but its MSS output must not be submitted. The optional
-`config.functional.toml` uses the included local protein reference and DIAMOND
-without downloading external annotation databases.
-
-Install the DDBJ validation-tool versions reviewed for this `msspack` release:
+Review the
+[DDBJ validation-tool agreement](https://www.ddbj.nig.ac.jp/ddbj/mss-tool-e.html)
+before installing or using the tools. They are downloaded from DDBJ and are
+outside the `msspack` MIT license. Neither `pack` nor `run` downloads them
+automatically. Install the versions reviewed for this `msspack` release explicitly.
 
 ```bash
 msspack tools install
 ```
 
-The DDBJ tools are downloaded from DDBJ and are not distributed under the `msspack`
-MIT license. Review the
-[DDBJ validation-tool agreement](https://www.ddbj.nig.ac.jp/ddbj/mss-tool-e.html)
-before installing or using them. `msspack pack` does not download these tools
-implicitly; when validation is enabled, install them explicitly first.
-
-Check the completed config and runtime environment, then run the complete workflow:
+`doctor` checks the config, inputs and tools required by enabled features.
+The preflight inside `run` also accounts for that command's skip flags.
 
 ```bash
-msspack doctor --config my_submission.toml
+msspack doctor --config my_submission.toml &&
 msspack run --config my_submission.toml
 ```
 
-`run` prepares the input models, runs the configured BUSCO comparisons and functional
-annotation, builds the MSS files, runs enabled validation, renders the Sankey and
-supporting figures, and writes the HTML report. Individual stages can still be run
-separately.
-
-For a lighter run:
-
-```bash
-msspack run --config my_submission.toml --no-busco --no-validate --no-report
-```
-
-`--force-compute` rebuilds analysis outputs but retains downloaded databases.
-Submission files are published together after successful generation and enabled
-validation. See [input, publication, and cache integrity](docs/execution-integrity.md)
-for failed-run recovery, concurrent jobs, and retained submission generations.
-`report` creates or reuses the pipeline plots. Run
-`msspack plot --config my_submission.toml` only when the standalone Sankey and
-supporting figures are needed without an HTML report.
-
-Coordinate duplicate removal also produces a genome-browser-style comparison of
-kept and removed gene models. By default the figure shows the first 50 removed
-genes, while its TSV retains all rows. Set `plots.coordinate_duplicate_limit` in
-the config to change the figure limit.
-
-Exact-coordinate gene collisions use `pipeline.coordinate_duplicate_policy =
-"longest_valid_cds"` by default. Candidates are ranked by valid translated CDS,
-fewer internal stops, start/stop completeness, fewer ambiguous amino acids,
-longer total CDS, and finally fewer introns. This uses only the input GFF3,
-reference FASTA, and configured genetic code. Set the policy to `"first"` for the
-legacy input-order behavior or `"keep_all"` to disable automatic removal.
-
-The species-specific configs in [`examples/`](examples/) are sanitized schema
-examples. Replace every placeholder path and submitter field before use.
+Check the [run results](docs/usage.md#outputs-and-interpretation) even if
+`final/` exists. After an error, use the [recovery guide](docs/execution-integrity.md#recovering-from-a-failed-run)
+to identify the last published pair.
 
 ### Annotation-only updates of existing entries
 
@@ -148,12 +145,40 @@ while preserving bases, CDS locations and protein IDs. It also omits exon/UTR
 features represented by mRNA locations. See the [update guide](docs/annotation-updates.md)
 for the mapping format, commands and validation requirements.
 
+### Organelle genomes
+
+Prepare and review organelle annotations with external tools such as Chloe or
+PMGA, then supply their annotated GenBank or FASTA/GFF output through optional
+`[[organelles]]` inputs. msspack converts those annotations into a separate MISC
+submission alongside the nuclear files and validates the submission format.
+`msspack organelles --config config.toml` prepares only the organelle submission,
+preserving completed nuclear analysis. Annotation tools and their databases are
+managed separately. The report stacks organelle CDS/RNA feature flows below the
+nuclear **Pipeline gene flow** chart, with one panel per organelle input.
+Optional `assessment_json` inputs add externally calculated functional classes
+and reference-gene recovery panels. Missing assessments remain explicitly unavailable.
+External per-CDS Swiss-Prot evidence adds hit/no-hit counts to the Sankey.
+Unsearched CDS are **not assessed**, and RNA is **not applicable**.
+See the [organelle input and submission guide](docs/organelles.md).
+
 ### GFF3 feature handling
 
 `pack` and `run` select one mRNA/transcript per parent gene before conversion,
 ranked by total CDS length, then total UTR length, then transcript start, end,
 and ID. The converter can represent alternative isoforms when called directly;
 the main pipeline does not preserve all isoforms. See the [input guide](docs/usage.md#inputs).
+
+Exact-coordinate gene collisions use `pipeline.coordinate_duplicate_policy =
+"longest_valid_cds"` by default. Candidates are ranked by valid translated CDS,
+fewer internal stops, start/stop completeness, fewer ambiguous amino acids,
+longer total CDS, and finally fewer introns. This uses only the input GFF3,
+reference FASTA, and configured genetic code. Set the policy to `"first"` for the
+legacy input-order behavior or `"keep_all"` to disable automatic removal.
+
+Coordinate duplicate removal also produces a genome-browser-style comparison of
+kept and removed gene models. By default the figure shows the first 50 removed
+genes, while its TSV retains all rows. Set `plots.coordinate_duplicate_limit` in
+the config to change the figure limit.
 
 CDS boundary adjustment is restricted to the targeted coding transcript. Its exon,
 start/stop codon, UTR, and intron rows are synchronized afterward; other transcripts
@@ -299,13 +324,14 @@ the standardized names written to `ann.txt` and their supporting database record
 
 ## Configuration
 
-Run `msspack init my_submission.toml`, then edit the generated file. It contains the
-required project, input, sample, submission, submitter, reference, and assembly metadata;
-the [starter example](examples/msspack.example.toml) shows common settings, not
-every accepted key or omission default. For path resolution, overrides, omitted
-settings, and output formats, see the [usage guide](docs/usage.md).
+The [starter config](examples/msspack.example.toml) from `init` shows common settings
+and the required project, input, sample, submission, submitter, reference, and
+assembly metadata. The species-specific configs in [`examples/`](examples/) are
+sanitized schema examples. Replace every placeholder path and submitter field.
+See the [usage guide](docs/usage.md#configuration-and-overrides) for path resolution,
+overrides, omission defaults and output formats.
 
-Common optional settings are:
+This example enables optional annotation and consistency checks.
 
 ```toml
 [databases]
@@ -352,9 +378,9 @@ is rendered as the DDBJ-preferred `297x`.
   so jobs using different sources cannot replace one another's active files. Leave
   `busco.download_path` empty to place BUSCO data under the same database root.
 - `msspack db status --config my_submission.toml` reports the active project/shared
-  root and each resource. `--force-compute` removes only analysis caches, not database
-  files, and refuses unsafe broad output roots that contain configured data or cache
-  directories. Local database paths can still be supplied for offline runs.
+  root and each resource. Local database paths can be supplied for offline runs.
+  [`run --force-compute`](docs/execution-integrity.md#cache-identity-and-database-integrity)
+  refreshes enabled analyses, retains databases and refuses unsafe output roots.
 - For functional annotation, taxonomy is inferred from `sample.scientific_name` and
   cross-checked against BUSCO without assuming that the input is a plant.
 - Product names are standardized to DDBJ/NCBI/EMBL-EBI conventions before the family
@@ -388,22 +414,6 @@ converter is implemented in `src/msspack/mss_converter/`.
 
 See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for license and attribution
 details.
-
-### Organelle genomes
-
-Prepare and review organelle annotations with external tools such as Chloe or
-PMGA, then supply their annotated GenBank or FASTA/GFF output through optional
-`[[organelles]]` inputs. msspack converts those annotations into a separate MISC
-submission alongside the nuclear files and validates the submission format.
-`msspack organelles --config config.toml` prepares only the organelle submission,
-preserving completed nuclear analysis. Annotation tools and their databases are
-managed separately. The report stacks organelle CDS/RNA feature flows below the
-nuclear **Pipeline gene flow** chart, with one panel per organelle input.
-Optional `assessment_json` inputs add externally calculated functional classes
-and reference-gene recovery panels; missing assessments remain explicitly unavailable.
-External per-CDS Swiss-Prot evidence adds hit/no-hit counts to the Sankey;
-unsearched CDS are **not assessed**, and RNA is **not applicable**.
-See the [organelle input and submission guide](docs/organelles.md).
 
 ## License
 

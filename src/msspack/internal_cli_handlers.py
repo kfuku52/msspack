@@ -6,27 +6,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from .annotation_table import build_annotation_table
-from .fasta_steps import remove_trailing_ns_fasta, write_mss_fasta
-from .gap_normalization import normalize_gap_lengths
-from .gff_adjustments import fix_gff_to_inframe
-from .gff_cleanup import (
-    drop_duplicate_coordinate_genes,
-    fix_gff_semicolons_file,
-    trim_gff_to_fasta_bounds,
-)
-from .padding_tools import pad_fasta, write_padding_log_for_gff, write_spliced_cds_fasta
-from .pipeline_actions import (
-    run_apply_padding_to_gff,
-    run_mss_cds_to_misc,
-    run_select_one_mrna,
-    sort_gff,
-)
 from .utils import MSSPackError
-
-
-def resolved_path(value: str | Path) -> Path:
-    return Path(value).expanduser().resolve()
+from .utils import resolve_user_path as resolved_path
 
 
 @contextmanager
@@ -45,6 +26,8 @@ def print_paths(*paths: Path | None) -> None:
 
 
 def remove_trailing_ns_handler(args: argparse.Namespace) -> int:
+    from .fasta_steps import remove_trailing_ns_fasta
+
     input_path = resolved_path(args.input)
     output_path = resolved_path(args.output)
     with managed_log_path(args.log, "remove-trailing-ns.log") as (log_path, keep_log):
@@ -58,6 +41,8 @@ def remove_trailing_ns_handler(args: argparse.Namespace) -> int:
 
 
 def fasta_to_mss_handler(args: argparse.Namespace) -> int:
+    from .fasta_steps import write_mss_fasta
+
     input_path = resolved_path(args.input)
     output_path = resolved_path(args.output)
     with managed_log_path(args.log, "fasta-to-mss.log") as (log_path, keep_log):
@@ -71,6 +56,8 @@ def fasta_to_mss_handler(args: argparse.Namespace) -> int:
 
 
 def extract_cds_handler(args: argparse.Namespace) -> int:
+    from .padding_tools import write_spliced_cds_fasta
+
     fasta_path = resolved_path(args.fasta)
     gff_path = resolved_path(args.gff)
     output_path = resolved_path(args.output)
@@ -86,6 +73,8 @@ def extract_cds_handler(args: argparse.Namespace) -> int:
 
 
 def pad_handler(args: argparse.Namespace) -> int:
+    from .padding_tools import pad_fasta
+
     input_path = resolved_path(args.input)
     output_path = resolved_path(args.output)
     with managed_log_path(args.log, "pad.log") as (log_path, keep_log):
@@ -101,6 +90,8 @@ def pad_handler(args: argparse.Namespace) -> int:
 
 
 def pad_from_gff_handler(args: argparse.Namespace) -> int:
+    from .padding_tools import write_padding_log_for_gff
+
     fasta_path = resolved_path(args.fasta)
     gff_path = resolved_path(args.gff)
     output_log = resolved_path(args.output_log)
@@ -118,6 +109,8 @@ def pad_from_gff_handler(args: argparse.Namespace) -> int:
 
 
 def gapjust_handler(args: argparse.Namespace) -> int:
+    from .gap_normalization import normalize_gap_lengths
+
     fasta_path = resolved_path(args.fasta)
     output_path = resolved_path(args.output)
     input_gff = resolved_path(args.input_gff) if args.input_gff else None
@@ -140,6 +133,8 @@ def gapjust_handler(args: argparse.Namespace) -> int:
 
 
 def sort_gff_handler(args: argparse.Namespace) -> int:
+    from .pipeline_actions import sort_gff
+
     input_path = resolved_path(args.input)
     output_path = resolved_path(args.output)
     with managed_log_path(args.log, "gff3sort.log") as (log_path, keep_log):
@@ -154,6 +149,8 @@ def sort_gff_handler(args: argparse.Namespace) -> int:
 
 
 def trim_gff_handler(args: argparse.Namespace) -> int:
+    from .gff_cleanup import trim_gff_to_fasta_bounds
+
     gff_path = resolved_path(args.gff)
     fasta_path = resolved_path(args.fasta)
     output_path = resolved_path(args.output)
@@ -169,6 +166,8 @@ def trim_gff_handler(args: argparse.Namespace) -> int:
 
 
 def select_one_mrna_handler(args: argparse.Namespace) -> int:
+    from .pipeline_actions import run_select_one_mrna
+
     input_path = resolved_path(args.input)
     output_path = resolved_path(args.output)
     with managed_log_path(args.log, "select-one-mrna.log") as (log_path, keep_log):
@@ -182,6 +181,8 @@ def select_one_mrna_handler(args: argparse.Namespace) -> int:
 
 
 def drop_duplicate_coordinate_gene_handler(args: argparse.Namespace) -> int:
+    from .gff_cleanup import drop_duplicate_coordinate_genes
+
     input_path = resolved_path(args.input)
     fasta_path = resolved_path(args.fasta)
     output_path = resolved_path(args.output)
@@ -199,6 +200,8 @@ def drop_duplicate_coordinate_gene_handler(args: argparse.Namespace) -> int:
 
 
 def fix_gff_semicolons_handler(args: argparse.Namespace) -> int:
+    from .gff_cleanup import fix_gff_semicolons_file
+
     input_path = resolved_path(args.input)
     output_path = resolved_path(args.output)
     with managed_log_path(args.log, "fix-gff-semicolons.log") as (log_path, keep_log):
@@ -212,6 +215,8 @@ def fix_gff_semicolons_handler(args: argparse.Namespace) -> int:
 
 
 def update_gff_to_inframe_handler(args: argparse.Namespace) -> int:
+    from .gff_adjustments import fix_gff_to_inframe
+
     input_path = resolved_path(args.input)
     output_path = resolved_path(args.output)
     with managed_log_path(args.log, "update-gff-to-inframe.log") as (log_path, keep_log):
@@ -225,6 +230,8 @@ def update_gff_to_inframe_handler(args: argparse.Namespace) -> int:
 
 
 def update_gff_with_padding_handler(args: argparse.Namespace) -> int:
+    from .pipeline_actions import run_apply_padding_to_gff
+
     gff_path = resolved_path(args.gff)
     padding_log_path = resolved_path(args.padding_log)
     output_path = resolved_path(args.output)
@@ -244,6 +251,8 @@ def update_gff_with_padding_handler(args: argparse.Namespace) -> int:
 
 
 def gff2annotation_table_handler(args: argparse.Namespace) -> int:
+    from .annotation_table import build_annotation_table
+
     gff_path = resolved_path(args.gff)
     output_path = resolved_path(args.output)
     with managed_log_path(args.log, "gff2annotation-table.log") as (log_path, keep_log):
@@ -258,6 +267,8 @@ def gff2annotation_table_handler(args: argparse.Namespace) -> int:
 
 
 def mss_cds_to_misc_handler(args: argparse.Namespace) -> int:
+    from .pipeline_actions import run_mss_cds_to_misc
+
     mss_input_path = resolved_path(args.mss_input)
     genes_input_path = resolved_path(args.genes_input)
     output_path = resolved_path(args.output)

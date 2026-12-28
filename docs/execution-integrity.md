@@ -44,11 +44,22 @@ and references without changing sequence IDs, free-text metadata, or embedded FA
 The sample locus-tag prefix is also used in output filenames. Configuration rejects
 POSIX/Windows path separators and colons before creating output directories.
 
-`pack` builds candidate final files in `.msspack-work/final/` under the output
-root. Enabled validation runs against these candidates. Only successful candidates
-are published to `final/`, including their validation summary. Failed runs keep
-their logs and candidate files for diagnosis, and mark the build manifest failed;
-the previously published annotation/FASTA pair remains available.
+`pack` builds candidates in `.msspack-work/final/` under the output root and
+runs enabled validation there. It publishes the annotation, FASTA and validation
+summary together to `final/` only after generation and enabled checks succeed.
+Logs, plots, reports and the build manifest can change independently of that pair.
+
+Publication requires a nonempty list of regular source files. Source symlinks
+are rejected. Basenames must be distinct on the destination filesystem, which
+also reserves `.msspack-generation.json` for the generation stamp. The publisher
+checks copied content against source fingerprints before switching `final/`
+and rechecks the sources for changes during copying. It verifies JSON bytes
+before relocating paths and records the resulting fingerprints in the stamp.
+
+Reuse requires exactly the stamped files and the stamp itself. Each must be a
+regular file with no other hard links. Missing, extra, linked or changed members
+cause a fresh generation to be built. Keep extra files outside `final/` if they
+should remain visible across runs.
 
 On Linux/macOS, `final/` points to a complete directory under
 `.msspack-generations/`. The pointer is replaced atomically. Consumers requiring a
@@ -70,14 +81,99 @@ Nested stages in a single operation share the lock, and the OS releases it after
 a process exits. Run independent projects with different output directories;
 database sharing continues to use separate database locks.
 
-The build manifest records the latest publication attempt for each submission
-under `publications.nuclear` and `publications.organelles`. Each contains a
-status, a generation identity, and the active output path when available.
+Output locks, tool installation locks (`.install.lock`) and database recovery
+guards (`*.lock.recovery`) stay in place for reuse. Each must be a regular file
+with a single hard link. A symbolic link (including a dangling one), an extra
+hard link or a special file stops the operation and the error names the lock.
+Writers check that the path still names the opened file after locking. Keep
+lock files in place while writers are active, as this check cannot prevent
+later replacements.
+
+### Editing a config during a command
+
+Project writers keep the TOML bytes they parsed, the resolved config path and
+the output root together for one command. Nested writers use the same settings.
+For example, `run` checks the config after taking the lock and after preflight,
+before starting BUSCO or pack. An edit that redirects output stops the command
+without creating a lock or other files in the newly configured directory.
+
+Keep the config in place until the command finishes. Even a comment edit or
+retargeting a config symlink can stop a run. Writers check for changes at stage
+boundaries and before switching `final/`. Cache entries that depend on the TOML
+and the pack manifest identify the bytes used to build the results. If the
+file changes, check the intended config and rerun the command. The next command
+reads the file afresh.
+
+The output lock does not lock the TOML against editors. These checks cannot
+detect every transient change between checks or prevent a concurrent filesystem
+change during a write. Work already completed in the original directory can
+remain, including a pair published before a later plot or report failure.
+
+## Recovering from a failed run
+
+1. **Identify the attempt.** Check the command's exit status and error first.
+   Open `build-manifest.json` in the project output directory. For `run`, read
+   `run.status` and `run.error`. Top-level `status` and `error` describe `pack`.
+   Compare `started_at` and `finished_at` in both places. A preflight failure
+   can leave an older `completed` pack record, and a standalone command can
+   retain an earlier `run` record. An early error may prevent any update.
+2. **Find the active files.** Check `publications.nuclear` and, if applicable,
+   `publications.organelles`. Each `status` describes the attempt. The
+   `generation` and `path` identify the active publication when available,
+   even if the attempt says `failed` or `not_run`. Compare `path` with the
+   resolved `final/` directory for that submission. A failure before publication
+   leaves the previous pair in place, if one exists. A plot or report failure
+   can leave a new pair with status `published` despite a failed `run`.
+   Check that generation's `ddbj-validation-summary.json` for tool results.
+3. **Diagnose and retry.** Inspect `logs/` and any remaining candidates in
+   `.msspack-work/final/`. Never copy candidates into `final/`. Save any
+   diagnostics you need. Fix the reported cause and rerun the same command
+   with the intended checks. Verify the new timestamps and outcomes.
+
 A combined build publishes nuclear output first. If organelle preparation
 fails, the error identifies the published nuclear output and the active
-organelle generation. A standalone organelle command updates its own outcome.
+organelle generation under `organelles/final/`, if any. A standalone
+`organelles` command updates its own publication outcome.
+
+The validation summary records the outcome of each job, including local cache
+checks. A tool can finish successfully and still have a failed job if an input
+changes during validation. Check the component's `message` in
+`ddbj-validation-summary.json` alongside its log. A skipped check is `not_run`.
+A completed or reused check keeps its own result.
+
+### Damaged build manifest
+
+Commands that update `build-manifest.json` check it under the output lock before
+changing project artifacts. An existing path must point to a regular file
+containing a UTF-8 JSON object. Keys must be unique within each object, including
+nested objects. For example, `"status"` and `"sta\u0074us"` decode to the same key.
+The error names the file and duplicate key.
+
+A duplicate key, a dangling link, a pipe, invalid JSON or a number that decodes
+to infinity or NaN (including `1e9999`) stops the command and leaves the manifest
+and published output intact. Writers reject non-finite numbers before replacing
+the file. `--force-compute` cannot bypass this check.
+
+Standalone `report` checks a few more fields before refreshing plots, even with
+`--force`. When present, `stage_summary`, `runtime` and the `input`, `processed`
+and `delta` groups in active BUSCO comparison metrics must be JSON objects.
+Pack and stage durations displayed in the report must fit in a finite float.
+These errors identify the manifest and field and leave the manifest, plots
+and HTML unchanged. Missing optional fields and legacy stages without recorded
+outputs still work. During `run`, the same checks apply when writing the HTML,
+after plots have been prepared.
+
+Wait for any project writer to finish. Move the damaged manifest to an unused
+path, leaving `final/` and `.msspack-generations/` intact. Restore a valid backup
+for this project and retry. Without a valid backup, rerun `pack` or `run` with
+the intended config. The new manifest cannot recover previous metadata.
 
 ## Cache identity and database integrity
+
+Stage cache records and `.msspack-generation.json` must be regular files
+containing readable JSON objects. Duplicate keys at any depth, non-finite
+numbers or invalid JSON prevent reuse. The next successful stage run writes
+a fresh record, and publication builds a fresh generation for an invalid stamp.
 
 Stage cache identity includes all Python sources in the installed msspack package,
 in addition to declared input/output content hashes and settings. Changing a
@@ -97,19 +193,67 @@ new upstream database release: changing the configured source is still explicit.
 CDD support-file versions are checked against their expected content hashes and
 provenance before reuse; corrupt versions are rebuilt under the version lock.
 
-Use `run --force-compute` when deliberately recomputing analyses. Downloaded
-databases and published generations are retained. The atomic publication contract
-applies to the final submission files; analysis logs, plots and the top-level
-build manifest describe the latest attempted operation.
+`run --force-compute` keeps existing stage caches until preflight passes. When a
+stage runs, it invalidates only its own record in the `.msspack-cache` directory
+beside its first declared output. A successful stage writes a fresh record. For
+example, pack can reuse unchanged preparation completed by BUSCO earlier in the
+same forced run. Skipped stages keep their caches. A failure leaves unvisited
+records intact.
 
-A waiter may recover a shared database lock after confirming the local owner
-exited or its host rebooted. An expired heartbeat is diagnostic. At timeout,
-check the reported owner and last update. For an unreachable host, establish
-that the job has ended before manually removing its lock.
+The refresh applies to this run's output directory and includes parallel
+validation jobs and plots. It ends even if a job fails. Independent projects
+and subsequent ordinary runs still use the usual content checks for reuse.
+
+The workflow never searches the output tree for directories named
+`.msspack-cache`. It preserves unrelated files, nested project caches, downloaded
+databases and published generations. Force refuses unsafe broad roots, overlaps
+with managed database or tool directories, and links that redirect the configured
+output, active stage outputs or cache records, including links in their parents.
+The published `final/` pointer and standard macOS aliases such as `/tmp` for
+`/private/tmp` remain supported.
+
+Each shared database writer records the lock file's identity from the descriptor
+it created and checks the path again before entering the protected work. If
+metadata writing or heartbeat startup fails, the writer removes the lock only
+if the path still names that file. Normal release uses the same check. Heartbeats
+stop on a missing or replaced path and update the open file where supported.
+The identity check and unlink are separate operations. Do not move or replace
+locks while writers are active.
+
+A waiter can recover a lock on this host if the recorded PID has exited or
+two valid, distinct kernel boot UUIDs prove a reboot, even if the PID has been
+reused. Letter case does not change a UUID. If either boot ID is missing or
+invalid, recovery requires confirming that the local PID has exited. These
+rules apply to v1 records and legacy records without a `format` field.
+Waiters leave locks from other hosts or unfamiliar formats in place.
+
+An expired heartbeat alone never triggers recovery. At timeout, check the
+reported owner and last update. Diagnostics omit invalid fields and report
+an unknown owner for unreadable records, duplicate keys or files over 16 KiB.
+If the owner is unknown or unreachable, verify that no writer is active
+before removing the lock manually.
+
+### Database root snapshots
 
 Use `build-manifest.json` under the project output for the run's database
 resource snapshot (`databases.resources`), or `msspack db status` for the
-current inventory. During the 0.8.x migration, runs still refresh an existing
-shared-root `manifest.json` for legacy readers. New shared roots omit this
-last-writer snapshot; project-local roots retain it. Shared-root refreshes are
-scheduled to end in 0.9.
+current inventory. During the 0.8.x migration, `run` still refreshes an existing
+shared-root `manifest.json` for legacy readers. The last writer wins. Automatic
+shared-root refreshes are scheduled to end in 0.9.
+
+`run` creates missing snapshots only in project-local roots. An explicit
+`write_database_manifest()` call can create a snapshot in either kind of root.
+
+Before starting pipeline work and again before writing, `run` checks the
+database root's `manifest.json`, even with `--force-compute`. An existing file
+must contain an msspack schema 1 snapshot or the legacy `{}` marker. Duplicate
+keys at any depth stop the refresh and leave the file intact. Moved
+databases are supported. Symbolic links, files with other hard links and
+special files are rejected. These checks do not lock the file against concurrent
+edits. A change detected at the second check can fail the run after `final/`
+was published.
+
+If the file belongs to another application or a newer version, leave it intact
+and choose a separate `--db-dir`. For a damaged msspack snapshot, wait for other
+writers to finish, move it aside and restore a valid backup if available.
+Rerun the command. Without a backup, only a project-local snapshot is recreated.

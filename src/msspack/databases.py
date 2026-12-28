@@ -7,7 +7,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .config import MSSPackConfig
-from .utils import MSSPackError, ensure_dir, expand_path, write_text
+from .manifest_io import read_json_object
+from .utils import MSSPackError, expand_path, write_text
 
 CDD_DATA_FILES = (
     "cddid.tbl.gz", "cdtrack.txt", "family_superfamily_links", "cddannot.dat.gz",
@@ -261,13 +262,50 @@ def render_database_status(status: DatabaseStatus) -> str:
     return "\n".join(lines)
 
 
+def _is_database_snapshot(payload: dict[str, object]) -> bool:
+    # A database may have moved. Recognize the format, not the recorded paths.
+    version = payload.get("schema_version")
+    root = payload.get("root")
+    resources = payload.get("resources")
+    return (
+        payload.keys() == {"schema_version", "root", "mode", "resources"}
+        and type(version) is int and version == 1
+        and isinstance(root, str) and bool(root.strip())
+        and payload.get("mode") in ("project", "shared")
+        and isinstance(resources, list)
+        and all(
+            isinstance(item, dict)
+            and item.keys() <= {"name", "path", "enabled", "ready", "detail"}
+            and isinstance(item.get("name"), str)
+            and isinstance(item.get("path"), str)
+            and isinstance(item.get("enabled"), bool)
+            and isinstance(item.get("ready"), bool)
+            and isinstance(item.get("detail", ""), str)
+            for item in resources
+        )
+    )
+
+
+def check_database_manifest(path: Path) -> bool:
+    """Return whether a refreshable snapshot or legacy {} marker exists."""
+    recovery = "Choose a different --db-dir or restore a valid msspack snapshot."
+    try:
+        payload = read_json_object(path, description="database manifest", single_link=True)
+    except MSSPackError as exc:
+        raise MSSPackError(f"{exc}. {recovery}") from exc
+    if payload and not _is_database_snapshot(payload):
+        raise MSSPackError(
+            f"Unrecognized database manifest {path}: expected an msspack schema 1 "
+            f"snapshot or {{}}. {recovery}"
+        )
+    return payload is not None
+
+
 def write_database_manifest(config: MSSPackConfig, *, status: DatabaseStatus | None = None) -> Path:
+    """Create or refresh a database snapshot in a project or shared root."""
     if status is None:
         status = collect_database_status(config)
-    ensure_dir(status.root)
     manifest_path = status.root / "manifest.json"
-    payload = database_manifest_data(status)
-    return write_text(
-        manifest_path,
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-    )
+    text = json.dumps(database_manifest_data(status), indent=2, sort_keys=True, allow_nan=False)
+    check_database_manifest(manifest_path)
+    return write_text(manifest_path, text + "\n")

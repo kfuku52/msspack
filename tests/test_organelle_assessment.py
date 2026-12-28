@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import quote
 
 from msspack.config import load_config
 from msspack.config_models import OrganelleConfig
@@ -51,12 +53,76 @@ class OrganelleAssessmentTests(unittest.TestCase):
         self.assertTrue((self.root / result["functional_pdf"]).read_bytes().startswith(b"%PDF"))
         self.assertIn("1/1", render_assessment_html(result, self.root))
 
+    def test_offline_report_keeps_reference_evidence_readable(self):
+        evidence = "source" * 60
+        self.payload["gene_content"]["markers"][0]["evidence"] = evidence + " & <note>"
+        result = self.run_payload(self.payload)
+        html = render_assessment_html(result, self.root)
+        details = html.split("<summary>Reference genes and evidence</summary>")[1].split("</details>")[0]
+        self.assertIn('role="region" aria-label="Reference genes and evidence" tabindex="0"><table>', details)
+        self.assertIn('<th scope="col">Matched loci</th>', details)
+        self.assertIn('<th scope="row">rpl2</th>', details)
+        self.assertIn(f"<td>L1, L2</td><td>{evidence} &amp; &lt;note&gt;</td>", details)
+        self.assertIn(f'href="{result["gene_content_tsv"]}"', html)
+
+    def test_local_assessment_downloads_use_report_relative_urls(self):
+        result = self.run_payload(self.swiss_payload())
+        folder = self.root / "雪 #?%23 &"
+        folder.mkdir()
+        downloads = ("functional_pdf", "gene_content_pdf", "gene_content_tsv", "swissprot_tsv")
+        for key in downloads:
+            path = (self.root / result[key]).rename(folder / result[key])
+            result[key] = str(path.relative_to(self.root))
+
+        html = render_assessment_html(result, self.root)
+        self.assertEqual(html.count("href="), len(downloads))
+        for key in downloads:
+            self.assertIn(f'href="{quote(result[key])}"', html)
+        self.assertEqual(html.count("<svg"), 2)
+
+    def test_partial_assessment_preserves_available_files_and_evidence(self):
+        result = self.run_payload(self.swiss_payload())
+        result.update(functional_svg="missing.svg", gene_content_pdf=None, gene_content_tsv=".")
+        html = render_assessment_html(result, self.root)
+        self.assertIn("Functional annotation figure unavailable", html)
+        self.assertEqual(html.count("<svg"), 1)
+        self.assertIn("complete reference-gene models", html)
+        self.assertEqual(html.count("href="), 2)
+        self.assertIn(f'href="{result["functional_pdf"]}"', html)
+        self.assertIn(f'href="{result["swissprot_tsv"]}"', html)
+        self.assertIn("Swiss-Prot: 1 hit", html)
+        self.assertIn("100.0% (1/1)", html)
+        self.assertIn("Two full copies of the same reference marker", html)
+
+    def test_missing_assessment_files_keep_both_figure_labels_and_text(self):
+        result = self.run_payload(self.payload)
+        del result["functional_svg"], result["swissprot_tsv"]
+        result.update(gene_content_svg=".", functional_pdf="", gene_content_pdf="missing.pdf",
+                      gene_content_tsv="missing.tsv")
+        html = render_assessment_html(result, self.root)
+        self.assertIn("Functional annotation figure unavailable", html)
+        self.assertIn("Reference gene-set recovery figure unavailable", html)
+        self.assertNotIn("<svg", html)
+        self.assertNotIn("href=", html)
+        self.assertNotIn("<p></p>", html)
+        self.assertIn("External fixture assessment", html)
+        self.assertIn("Two full copies of the same reference marker", html)
+
+    def test_assessment_read_error_is_not_a_missing_figure(self):
+        result = self.run_payload(self.payload)
+        with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(PermissionError, "denied"):
+                render_assessment_html(result, self.root)
+
     def test_missing_assessment_is_unavailable_not_zero_percent(self):
         result = write_organelle_assessment(self.config, self.item, self.records, self.audit, self.root)
         self.assertIsNone(result["complete_percent"])
         self.assertIsNone(result["marker_count"])
         self.assertEqual(result["functional_counts"], {"Not classified": 2})
         self.assertIn("NOT ASSESSED", (self.root / result["gene_content_svg"]).read_text())
+        html = render_assessment_html(result, self.root)
+        self.assertIn("No reference genes were recorded.", html)
+        self.assertNotIn("<table", html)
 
     def test_unassessed_marker_does_not_yield_a_percent(self):
         payload = copy.deepcopy(self.payload)

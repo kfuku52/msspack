@@ -4,15 +4,25 @@ import gzip
 import importlib.util
 import os
 import platform
+import shlex
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
 from .config import MSSPackConfig
-from .databases import cdd_data_directory_ready, require_cdd_prefix
+from .databases import cdd_data_directory_ready, check_database_manifest, require_cdd_prefix
 from .ddbj_tools import list_installed
 from .fasta import iter_fasta
 from .gff import GFFRecord, repair_attributes
-from .utils import MSSPackError, expand_path, which
+from .manifest_io import read_build_manifest
+from .utils import (
+    MSSPackError,
+    default_cache_dir,
+    expand_path,
+    is_broad_directory,
+    resolve_user_path,
+    which,
+)
 
 
 @dataclass
@@ -28,9 +38,8 @@ def _importable(module_name: str) -> bool:
 
 
 def _directory_target_check(path: Path) -> tuple[bool, str]:
-    resolved = path.expanduser().resolve()
-    filesystem_root = Path(resolved.anchor)
-    if resolved in {filesystem_root, Path.home().resolve()}:
+    resolved = resolve_user_path(path)
+    if is_broad_directory(resolved):
         return False, f"unsafe broad directory target: {resolved}"
     if resolved.exists():
         if not resolved.is_dir():
@@ -43,9 +52,9 @@ def _directory_target_check(path: Path) -> tuple[bool, str]:
     while not existing_parent.exists() and existing_parent != existing_parent.parent:
         existing_parent = existing_parent.parent
     if not existing_parent.is_dir():
-        return False, f"parent is not a directory: {existing_parent}"
+        return False, f"{resolved}: parent is not a directory: {existing_parent}"
     if not os.access(existing_parent, os.W_OK | os.X_OK):
-        return False, f"parent is not writable/searchable: {existing_parent}"
+        return False, f"{resolved}: parent is not writable/searchable: {existing_parent}"
     return True, f"{resolved} (will be created below writable {existing_parent})"
 
 
@@ -57,6 +66,7 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
     checks.append(Check("input GFF", gff_path.is_file(), str(gff_path)))
     if not (fasta_path.is_file() and gff_path.is_file()):
         return checks
+    source_path = fasta_path
     try:
         fasta_ids: set[str] = set()
         duplicates: set[str] = set()
@@ -90,6 +100,7 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
                 else ", ".join(sorted(empty_records)[:10]),
             )
         )
+        source_path = gff_path
         gff_seqids: set[str] = set()
         if gff_path.suffix == ".gz":
             gff_handle = gzip.open(gff_path, "rt", encoding="utf-8")
@@ -105,8 +116,11 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
                 fields = line.split("\t")
                 if len(fields) != 9:
                     raise ValueError(f"line {line_number} has {len(fields)} columns")
-                fields[8], _, _ = repair_attributes(fields[8])
-                gff_record = GFFRecord.from_line("\t".join(fields))
+                try:
+                    fields[8], _, _ = repair_attributes(fields[8])
+                    gff_record = GFFRecord.from_line("\t".join(fields))
+                except ValueError as exc:
+                    raise ValueError(f"line {line_number}: {exc}") from exc
                 if gff_record.start < 1 or gff_record.end < gff_record.start:
                     raise ValueError(
                         f"line {line_number} has invalid coordinates "
@@ -123,12 +137,16 @@ def _input_checks(config: MSSPackConfig) -> list[Check]:
                 else "missing from FASTA: " + ", ".join(missing[:10]),
             )
         )
-    except (OSError, ValueError, MSSPackError) as exc:
-        checks.append(Check("input format", False, str(exc)))
+    except (OSError, EOFError, zlib.error, ValueError, MSSPackError) as exc:
+        checks.append(Check("input format", False, f"{source_path}: {exc}"))
     return checks
 
 
-def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
+def run_doctor(
+    config: MSSPackConfig | None = None,
+    *,
+    check_manifests: bool = True,
+) -> list[Check]:
     checks: list[Check] = []
 
     java_cmd = config.tools.java if config else "java"
@@ -232,43 +250,42 @@ def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
         )
     )
 
-    installed = list_installed(config.cache_dir if config else None)
-    for component in ("parser", "transchecker"):
+    cache = config.cache_dir if config else None
+    installed = list_installed(cache)
+    cache = cache or default_cache_dir()
+    for component, required in (
+        ("parser", config is None or config.pipeline.validate_with_parser),
+        ("transchecker", config is None or config.pipeline.validate_with_transchecker),
+        ("ume", False),
+    ):
         item = installed.get(component)
-        required = validation_required and (
-            (component == "parser" and (config is None or config.pipeline.validate_with_parser))
-            or (
-                component == "transchecker"
-                and (config is None or config.pipeline.validate_with_transchecker)
+        detail = str(item.root) if item else "not installed"
+        if item is None and os.path.lexists(cache / "ddbj-tools" / component):
+            detail = (
+                "No verified installation. Check cache permissions or run "
+                f"msspack tools install --reinstall {component} --cache-dir {shlex.quote(str(cache))}"
             )
-        )
-        checks.append(
-            Check(
-                f"DDBJ {component}",
-                item is not None,
-                str(item.root) if item else "not installed",
-                required=required,
-            )
-        )
-
-    ume = installed.get("ume")
-    checks.append(
-        Check(
-            "DDBJ ume (optional)",
-            ume is not None,
-            str(ume.root) if ume else "not installed",
-            required=False,
-        )
-    )
+        name = "DDBJ ume (optional)" if component == "ume" else f"DDBJ {component}"
+        checks.append(Check(name, item is not None, detail, required=required))
 
     if config is not None:
+        output_dir = config.output_dir
+        output_ok, output_detail = _directory_target_check(output_dir)
+        checks.append(Check("project output directory", output_ok, output_detail))
+        if check_manifests and output_ok:
+            try:
+                read_build_manifest(output_dir / "build-manifest.json")
+            except MSSPackError as exc:
+                checks.append(Check("build manifest", False, str(exc)))
+
+        database_dir = config.database_dir
         try:
-            config.database_dir.relative_to(config.base_dir)
+            database_dir.relative_to(config.base_dir)
         except ValueError:
             database_mode = "shared"
         else:
             database_mode = "project"
-        database_ok, database_detail = _directory_target_check(config.database_dir)
+        database_ok, database_detail = _directory_target_check(database_dir)
         checks.append(
             Check(
                 "database root",
@@ -276,6 +293,12 @@ def run_doctor(config: MSSPackConfig | None = None) -> list[Check]:
                 f"{database_detail} ({database_mode})",
             )
         )
+        if check_manifests and database_ok:
+            try:
+                check_database_manifest(database_dir / "manifest.json")
+            except MSSPackError as exc:
+                checks.append(Check("database manifest", False, str(exc)))
+
         busco_database_ok, busco_database_detail = _directory_target_check(
             config.busco_database_dir
         )

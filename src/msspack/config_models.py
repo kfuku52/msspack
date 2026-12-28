@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .database_lock import DatabaseLockSettings
-from .utils import default_cache_dir, expand_path
+from .utils import default_cache_dir, expand_path, resolve_path
 
 _database_directory: ContextVar[str] = ContextVar("msspack_database_directory", default="")
 
@@ -287,7 +287,7 @@ class MSSPackConfig:
     def output_dir(self) -> Path:
         if self.project.output_dir:
             return expand_path(self.project.output_dir, self.base_dir)
-        return (self.base_dir / "build" / self.project.name).resolve()
+        return resolve_path(self.base_dir / "build" / self.project.name)
 
     @property
     def cache_dir(self) -> Path:
