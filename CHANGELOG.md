@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.28 - 2026-12-28
+
+- Dependabot dependency update (automated metadata).
+
 ## 0.8.27 - 2026-12-27
 
 - Defer pipeline imports at CLI startup and show the offline demo in `--help`.
