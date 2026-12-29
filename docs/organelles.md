@@ -270,9 +270,16 @@ available and retains the failed candidate/logs. `--no-validate` marks the repor
 as unvalidated; file creation does not establish DDBJ acceptance. No command
 uploads a submission or sends messages.
 
-The organelle path recognizes one specific Parser warning: JP0082 on a CDS that
+The organelle path recognizes Parser warning JP0082 on a CDS that
 explicitly declares `trans_splicing`. It independently parses and sorts the DNA
 intervals and accepts warning-only exit 2 only when every interval is disjoint,
 every diagnostic has that code, and Parser finished normally. All original warning
 counts/messages remain in the report for curator review. True overlaps, other
-warnings and errors still fail; nuclear/explicit validation remains strict.
+warnings and errors still fail. Nuclear builds and standalone validation
+remain strict by default.
+
+To request the same check for an existing pair, use
+`msspack validate --ann organelles.ann.txt --fasta organelles.fasta --review-trans-splicing-overlaps`.
+The [standalone check](usage.md#external-tools-and-validation) runs both
+official tools and retains the Parser log, warning count and review message.
+Verify the trans-splicing evidence with the curator even after a local pass.

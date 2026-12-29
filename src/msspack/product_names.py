@@ -42,18 +42,15 @@ _COG_CATEGORY_WORDS = re.compile(
     re.IGNORECASE,
 )
 
-_LOCALIZATION_SUFFIX = re.compile(
-    r"(?:,\s*|\s+)(?:"
+LOCALIZATION_COMPONENT = (
+    r"(?:"
     r"amyloplastic|chloroplastic|chloroplast|chromoplastic|cytosolic|cytoplasmic|"
     r"endoplasmic reticulum|extracellular|glyoxysomal|Golgi|lysosomal|"
     r"mitochondrial|nuclear|peroxisomal|plasma membrane|plastidial|secreted|vacuolar"
-    r")(?:/(?:"
-    r"amyloplastic|chloroplastic|chloroplast|chromoplastic|cytosolic|cytoplasmic|"
-    r"endoplasmic reticulum|extracellular|glyoxysomal|Golgi|lysosomal|"
-    r"mitochondrial|nuclear|peroxisomal|plasma membrane|plastidial|secreted|vacuolar"
-    r"))*(?:-like)?$",
-    re.IGNORECASE,
+    r")"
 )
+LOCALIZATION_PATTERN = rf"{LOCALIZATION_COMPONENT}(?:/{LOCALIZATION_COMPONENT})*(?:-like)?"
+_LOCALIZATION_SUFFIX = re.compile(rf"(?:,\s*|\s+){LOCALIZATION_PATTERN}$", re.IGNORECASE)
 
 _EVOLUTIONARY_TERM = re.compile(
     r"\b(?:homolog|homologue|ortholog|orthologue|paralog|paralogue)s?\b",
@@ -64,6 +61,7 @@ _DISCOURAGED_UNCERTAINTY = re.compile(
     re.IGNORECASE,
 )
 _PARTIAL_TERM = re.compile(r"\b(?:fragment|partial|truncated?)\b", re.IGNORECASE)
+DOMAIN_MODEL_PATTERN = r"(?:PF\d{5}|cd\d+|cl\d+|smart\d+)"
 _DATABASE_IDENTIFIER = re.compile(
     r"\b(?:COG|FOG|KOG)\d+\b|"
     r"\bEC\s+\d+\.\d+\.\d+\.\d+\b|"
@@ -206,8 +204,10 @@ _RESIDUAL_AUDITS = (
 
 
 # These checks apply only to final MSS products, independently of name assignment.
+PLANT_LOCUS_PATTERN = r"at[1-5mc]g\d{5}|(?:loc_)?os\d{2}g\d{7}"
+LOCUS_IDENTIFIER_PATTERN = rf"\b(?:{PLANT_LOCUS_PATTERN}|[a-z][a-z0-9]+_\d{{5,}})\b"
 _CDS_PRODUCT_REVIEW = (
-    ("locus identifier", re.compile(r"\b(?:at[1-5mc]g\d{5}|(?:loc_)?os\d{2}g\d{7}|[a-z][a-z0-9]+_\d{5,})\b")),
+    ("locus identifier", re.compile(LOCUS_IDENTIFIER_PATTERN)),
     ("accession prefix", re.compile(r"\b(?:[a-z]\d{5}|[a-z]{2}\d{6}|[a-z]{3}\d{5})(?:\.\d+)?_")),
     ("repeated domain-containing protein", re.compile(r"\bdomain-containing protein\b.*\bdomain-containing protein\b")),
     ("-like domain-containing protein", re.compile(r"-like domain-containing protein\b")),
@@ -550,7 +550,7 @@ def _normalize_initial_case(value: str, actions: list[str]) -> str:
 def _qualified_database_identifier(value: str) -> bool:
     return bool(
         re.search(
-            r"\b(?:PF\d{5}|cd\d+|cl\d+|smart\d+)\s+"
+            rf"\b{DOMAIN_MODEL_PATTERN}\s+"
             r"(?:domain-containing|family)\s+protein\b",
             value,
             re.IGNORECASE,

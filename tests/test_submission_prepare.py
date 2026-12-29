@@ -64,6 +64,316 @@ class SubmissionPrepareTests(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()), [self.ann])
         self.assertEqual(self.ann.read_text(), _SOURCE + _PAIR)
 
+    def test_fix_products_only_changes_unique_nonpseudo_cds_values(self) -> None:
+        kept = (
+            "\tmRNA\t1..120\tproduct\tAt1g12345\r\n"
+            "\tCDS\t1..120\tproduct\tAt1g12345\n\t\t\tpseudo\t\r\n"
+            "\tCDS\t121..240\tpseudogene\tunknown\n\t\t\tproduct\tAt1g12345\n"
+            "\tCDS\t241..360\tproduct\tAt1g12345\n\t\t\tproduct\tAt1g12345\n"
+            "\tCDS\t361..480\tnote\tAt1g12345\n\tCDS\t481..600\tproduct\t\n"
+            "\tCDS\t601..720\tproduct\tPsbP\n"
+        )
+        first = "seq\tCDS\t721..840\tproduct\tAt1g12345\r\n"
+        middle = (
+            "\t\t\tgene\tAt1g12345\n\t\t\tnote\tAt1g12345\r\n\n"
+            "next\tsource\t1..120\r\n\tCDS\tcomplement(1..120)\tlocus_tag\tB\n"
+            "\t\t\tcodon_start\t1\r\n"
+        )
+        last = "\t\t\tproduct\tOs01g1234567-like kinase-like domain-containing protein"
+        original = (_SOURCE + kept + first + middle + last).encode()
+        self.ann.write_bytes(original)
+        unchanged = self.root / "unchanged.ann"
+        self.assertEqual(prepare_submission(self.ann, unchanged, omit_redundant_mrna=True), PreparationCounts())
+        self.assertEqual(unchanged.read_bytes(), original)
+        counts = prepare_submission(self.ann, self.out, fix_cds_products=True)
+        self.assertEqual(counts, PreparationCounts(fixed_cds_products=2))
+        expected = (_SOURCE + kept + first.replace("At1g12345", "hypothetical protein")
+                    + middle + "\t\t\tproduct\tkinase-like domain protein").encode()
+        self.assertEqual(self.ann.read_bytes(), original)
+        self.assertEqual(self.out.read_bytes(), expected)
+        again = self.root / "again.ann"
+        self.assertEqual(prepare_submission(self.out, again, fix_cds_products=True), PreparationCounts())
+        self.assertEqual(again.read_bytes(), expected)
+
+    def test_fix_products_and_omit_introns_review_only_the_new_copy(self) -> None:
+        original = (_SOURCE + _INTRON + "\tCDS\t1..120\tproduct\tAtMg12345\n"
+                    "\tCDS\t201..320\tproduct\tNad5\n"
+                    "\tCDS\t401..520\tproduct\tubiquitin ligase targeting At1g12345\n")
+        self.ann.write_text(original)
+        with (
+            patch("sys.argv", ["msspack", "prepare-submission", "--ann", str(self.ann),
+                               "--output", str(self.out), "--fix-cds-products", "--omit-all-introns"]),
+            redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(main(), 0)
+        self.assertIn("fixed_cds_products=1", out.getvalue())
+        self.assertIn("omitted_introns=1", out.getvalue())
+        self.assertIn("2 warnings (cds_product_review=2)", err.getvalue())
+        self.assertIn("No approval granted", err.getvalue())
+        self.assertEqual(self.out.read_text(), original.replace(_INTRON, "").replace("AtMg12345", "hypothetical protein"))
+        self.assertEqual(self.ann.read_text(), original)
+        self.assertCountEqual(self.root.iterdir(), [self.ann, self.out])
+
+    def test_product_repair_keeps_ambiguous_names_and_their_warnings(self) -> None:
+        kept = (_SOURCE + "\tCDS\t1..120\tproduct\tAT1G12345 BOUND PROTEIN\n"
+                "\tCDS\t121..240\tproduct\tAT1G12345-LIKE FAMILY KINASE\n"
+                "\tCDS\t241..360\tproduct\tAt1g12345-like RELEASE\n")
+        row = "\tCDS\t361..480\tproduct\t"
+        self.ann.write_text(kept + row + "ABC-like domain-containing protein 4A, putative (RCOM_1234567)\n")
+        with (
+            patch("sys.argv", ["msspack", "prepare-submission", "--ann", str(self.ann),
+                               "--output", str(self.out), "--fix-cds-products"]),
+            redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(main(), 0)
+        self.assertEqual(self.out.read_text(), kept + row + "ABC-like domain protein 4A, putative\n")
+        self.assertIn("fixed_cds_products=1", out.getvalue())
+        self.assertIn("3 warnings (cds_product_review=3)", err.getvalue())
+        self.assertIn("No approval granted", err.getvalue())
+
+    def test_product_repair_counts_once_per_cds_across_identifier_and_wording_edits(self) -> None:
+        first = _SOURCE + "\tCDS\t1..120\tproduct\t"
+        second = "\r\n\tCDS\t121..240\tproduct\t"
+        kept = "\n\tCDS\t241..360\tproduct\tKH domain-containing protein binding At1g12345/At1g12346\n"
+        original = (first + "ABC-like domain-containing protein domain-containing protein ABCD1-like, putative"
+                    + second + "At1g12345 (RCOM_1234567)" + kept).encode()
+        expected = (first + "ABC-like domain protein ABCD1-like, putative"
+                    + second + "hypothetical protein" + kept).encode()
+        self.ann.write_bytes(original)
+        with self.assertLogs("msspack.submission_checks", level="INFO") as review:
+            counts = prepare_submission(self.ann, self.out, fix_cds_products=True)
+            again = self.root / "again.ann"
+            repeated = prepare_submission(self.out, again, fix_cds_products=True)
+        self.assertEqual(self.out.read_bytes(), expected)
+        self.assertEqual(self.ann.read_bytes(), original)
+        self.assertEqual(counts, PreparationCounts(fixed_cds_products=2))
+        self.assertEqual(repeated, PreparationCounts())
+        self.assertEqual(again.read_bytes(), expected)
+        self.assertEqual(sum("cds_product_review=1" in line for line in review.output), 2)
+
+    def test_product_repair_rechecks_conflicts_after_removing_edge_identifiers(self) -> None:
+        conflicts = (
+            "ABC transporter isoform X1 (RCOM_1234567), isoform X2",
+            "isoformX1 ABC transporter (RCOM_1234567), isoform X2",
+            "ABC-like domain-containing protein (isoform X1), isoform X2",
+            "kinase that may phosphorylate protein Os01g1234567",
+        )
+        products = (
+            "NADH dehydrogenase subunit 5 (RCOM_1234567)",
+            "ABC-like domain-containing protein domain-containing protein bZIP1-like, putative",
+            "zinc finger protein (isoform X1) At1g12345-like protein",
+            "protein At1g12345-like (Os01g1234567)",
+            *conflicts,
+        )
+
+        def annotation(names):
+            return _SOURCE + "".join(
+                f"\tCDS\t{start}..{start + 119}\tproduct\t{name}\n"
+                for start, name in zip(range(1, 961, 120), names, strict=True)
+            )
+
+        self.ann.write_text(annotation(products))
+        with (
+            patch("sys.argv", ["msspack", "prepare-submission", "--ann", str(self.ann),
+                               "--output", str(self.out), "--fix-cds-products"]),
+            redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(main(), 0)
+        self.assertEqual(self.out.read_text(), annotation((
+            "NADH dehydrogenase subunit 5", "ABC-like domain protein bZIP1-like, putative",
+            "zinc finger protein (isoform X1)", "hypothetical protein", *conflicts,
+        )))
+        self.assertEqual(self.ann.read_text(), annotation(products))
+        self.assertIn("fixed_cds_products=4", out.getvalue())
+        self.assertIn("4 warnings (cds_product_review=4)", err.getvalue())
+        self.assertIn("No approval granted", err.getvalue())
+
+    def assert_product_copy(
+        self, changes: tuple[tuple[str, str], ...], conflicts: tuple[str, ...], *, before_product: str = "",
+    ) -> None:
+        def annotation(column: int) -> bytes:
+            names = [pair[column] for pair in changes] + list(conflicts)
+            return (_SOURCE + "".join(
+                f"\tCDS\t{i * 120 + 1}..{i * 120 + 120}\t{before_product}product\t{name}\r\n"
+                for i, name in enumerate(names)
+            )).encode()
+
+        self.ann.write_bytes(annotation(0))
+        again = self.root / "again.ann"
+        with self.assertLogs("msspack.submission_checks", level="INFO") as review:
+            counts = prepare_submission(self.ann, self.out, fix_cds_products=True)
+            repeated = prepare_submission(self.out, again, fix_cds_products=True)
+        self.assertEqual(counts, PreparationCounts(fixed_cds_products=len(changes)))
+        self.assertEqual(repeated, PreparationCounts())
+        self.assertEqual(self.ann.read_bytes(), annotation(0))
+        self.assertEqual(self.out.read_bytes(), annotation(1))
+        self.assertEqual(again.read_bytes(), annotation(1))
+        expected = f"cds_product_review={len(conflicts)}"
+        self.assertEqual(sum(expected in line for line in review.output), 2)
+
+    def test_product_wording_and_identifier_repairs_preserve_conflicting_labels(self) -> None:
+        changes = (
+            ("RNase H-like domain-containing protein", "RNase H-like domain protein"),
+            ("ATP synthase subunit gamma (RCOM_1234567)", "ATP synthase subunit gamma"),
+            ("ABC transporter 1 SELMODRAFT_123456", "ABC transporter 1"),
+            ("uncharacterized protein At1g12345-like protein", "hypothetical protein"),
+            ("family protein At1g12345 family protein", "hypothetical protein"),
+        )
+        conflicts = (
+            "ABC-like domain-containing protein isoformA1 (RCOM_1234567), isoform 2",
+            "RcsF-like domain-containing protein isoformA1, isoform 2",
+            "protein At1g12345-like family protein (partial), fragment",
+        )
+        self.assert_product_copy(changes, conflicts)
+
+    def test_domain_wording_preserves_the_whole_description_and_review_targets(self) -> None:
+        prefix = "retrotransposon-derived protein PEG10, N-terminal "
+        self.assert_product_copy((
+            (prefix + "capsid-like domain-containing protein", prefix + "capsid-like domain protein"),
+            ("similar to  cyclin-like domain-containing protein, partial",
+             "similar to  cyclin-like domain protein, partial"),
+            ("nodulin-like domain-containing protein", "nodulin-like domain protein"),
+        ), (
+            "protein targeting PEG10, N-terminal capsid-like domain-containing protein",
+            "similar to protein kinase-like At1g12345",
+            "kinase-like At1g12345, mitochondrial",
+        ), before_product="note\tkeep\r\n\t\t\t")
+
+    def test_subunit_nouns_and_repeated_domain_wording_in_the_new_ann(self) -> None:
+        domain = "domain-containing protein"
+        repeated = f"{domain} {domain}"
+        self.assert_product_copy((
+            ("ATP synthase beta subunit-like protein At1g12345", "ATP synthase beta subunit-like protein"),
+            (f"putative {repeated}", f"putative {domain}"),
+            (f"{repeated} 4A, partial", f"{domain} 4A, partial"),
+            (f"Quill9 repeat-like {repeated} 4A, partial", "Quill9 repeat-like domain protein 4A, partial"),
+        ), (
+            "similar to ATP synthase beta subunit-like At1g12345",
+            f"putative {repeated}, probable",
+            f"targets {repeated} 4A, partial",
+            f"putative intracellular-rich ZpX-like {domain}",
+        ), before_product="note\tkeep\r\n\t\t\t")
+
+    def test_terminal_locus_repairs_keep_members_and_review_conflicts_in_the_ann(self) -> None:
+        edits = (
+            ("PF12345 domain-containing protein domain-containing protein (RCOM_1234567)",
+             "PF12345 domain-containing protein"),
+            ("RcsF-like domain-containing protein (SELMODRAFT_123456)", "RcsF-like domain protein"),
+            ("DNA repair protein RAD51B (RCOM_1234567)", "DNA repair protein RAD51B"),
+            ("small ribosomal subunit protein S2 (RCOM_1234567)", "small ribosomal subunit protein S2"),
+            ("ABC transporter-like protein isoform X1 (RCOM_1234567)", "ABC transporter-like protein isoform X1"),
+            ("At1g12345-like conserved hypothetical protein (isoform II)", "hypothetical protein"),
+        )
+        kept = (
+            "isoform_X1 ABC-like domain-containing protein, isoform X2",
+            "isoform_A2 PF12345 domain-containing protein domain-containing protein (isoform III)",
+        )
+        self.assert_product_copy(edits, kept, before_product="note\tkeep\n\t\t\t")
+
+    def test_competing_locations_and_extents_leave_the_ann_and_review_warnings_intact(self) -> None:
+        self.assert_product_copy((), (
+            "chloroplast_targeted ABC-like domain-containing protein, mitochondrial",
+            "mitochondrion-targeted ABC domain-containing protein domain-containing protein, chloroplastic",
+            "ABC-like domain-containing protein, chloroplast (RCOM_1234567), mitochondrial",
+            "nucleolar/mitochondrial ABC-like domain-containing protein",
+            "plastidic ABC-like domain-containing protein, mitochondrial",
+            "full-length ABC-like domain-containing protein, partial",
+        ))
+
+    def test_labels_cannot_supply_domain_names_or_competing_designations(self) -> None:
+        self.assert_product_copy((
+            ("kinase isoform X1, At1g12345", "kinase isoform X1"),
+            ("uncharacterized At1g12345-like fragment", "hypothetical protein"),
+        ), (
+            "isoform-X1 domain-containing protein domain-containing protein",
+            "isoform_X1-like domain-containing protein",
+            "member-1-like domain-containing protein",
+            "member 1 ABC-like domain-containing protein 2",
+            "isoform X1-X2 ABC-like domain-containing protein",
+            "nucleolar-like domain-containing protein",
+        ))
+
+    def test_product_copy_distinguishes_descriptors_from_labels_and_targets(self) -> None:
+        changes = (
+            ("ABC-like domain-containing protein isoform_X1", "ABC-like domain protein isoform_X1"),
+            ("partial At1g12345-like N-terminal domain-containing protein", "hypothetical protein"),
+            ("C2H2 zinc finger domain-containing protein domain-containing protein (RCOM_1234567)",
+             "C2H2 zinc finger domain-containing protein"),
+            ("protein tyrosine kinase-like domain-containing protein (SELMODRAFT_123456)",
+             "protein tyrosine kinase-like domain protein"),
+            ("ABC transporter member 2 (RCOM_1234567)", "ABC transporter member 2"),
+        )
+        conflicts = (
+            "isoform-X1 domain-containing protein (RCOM_1234567)",
+            "isoform X1 or X2 ABC-like domain-containing protein",
+            "binds kinase domain-containing protein At1g12345",
+        )
+        self.assert_product_copy(changes, conflicts, before_product="note\tkeep\r\n\t\t\t")
+
+    def test_only_complete_products_lose_their_warnings_in_the_copy(self) -> None:
+        self.assert_product_copy((
+            ("putative partial At1g12345-like domain-containing protein", "hypothetical protein"),
+            ("BTB/POZ-like domain-containing protein (SELMODRAFT_123456)", "BTB/POZ-like domain protein"),
+            ("ABC-like domain-containing protein isoform (X1)", "ABC-like domain protein isoform (X1)"),
+        ), (
+            "intracellular ABC-like domain-containing protein, extracellular",
+            "isoform (X1/X2) ABC-like domain-containing protein",
+            "member (1/2) PF12345 domain-containing protein domain-containing protein",
+            "(isoform X1)-like domain-containing protein",
+            "targets kinase domain-containing protein Os01g1234567",
+        ), before_product="note\tkeep\r\n\t\t\t")
+
+    def test_generic_repairs_keep_specific_designations_for_review(self) -> None:
+        self.assert_product_copy((
+            ("conserved putative At1g12345-like protein", "hypothetical protein"),
+            ("conserved partial At1g12345-like protein", "hypothetical protein"),
+            ("At1g12345-like protein superfamily", "hypothetical protein"),
+            ("putative ABC-like domain-containing protein isoform X1", "putative ABC-like domain protein isoform X1"),
+        ), (
+            "At1g12345-like protein isoform Nad5",
+            "At1g12345-like isoform (AtABC1) protein",
+            "Zqx9 superfamily protein (RCOM_1234567)",
+            "conserved partial At1g12345-like protein isoform Zqx9",
+        ), before_product="note\tkeep\r\n\t\t\t")
+
+    def test_new_edits_refuse_overwrite_and_discard_on_late_error(self) -> None:
+        original = (_SOURCE + "\tCDS\t1..120\tproduct\tAtMg12345\n" + _INTRON
+                    + "next\tsource\t1..90\nbad\trow\n")
+        self.ann.write_text(original)
+        with self.assertRaisesRegex(MSSPackError, "overwrite"):
+            prepare_submission(self.ann, self.ann, fix_cds_products=True, omit_all_introns=True)
+        with self.assertRaisesRegex(MSSPackError, "columns"):
+            prepare_submission(self.ann, self.out, fix_cds_products=True, omit_all_introns=True)
+        self.assertEqual(self.ann.read_text(), original)
+        self.assertEqual(list(self.root.iterdir()), [self.ann])
+
+    def test_omit_all_introns_keeps_models_entry_names_and_blank_lines(self) -> None:
+        annotated = "seq\tintron\t200..230\tnote\tunique evidence\r\n\t\t\tgene\texample\r\n"
+        other = "\tmisc_feature\t250..300\tnote\tintron\r\nsecond\tsource\t1..500\r\n"
+        unmatched = "\tintron\tcomplement(11..21)"
+        original = (_SOURCE + _RNA + _INTRON + _CDS + annotated + "\r\n" + other + unmatched).encode()
+        self.ann.write_bytes(original)
+        summary = self._cli("--omit-all-introns")
+        self.assertIn("omitted_introns=3\tretained_introns=0\tomitted_mrnas=0", summary)
+        expected = (_SOURCE + _PAIR + "\r\n" + other).encode()
+        self.assertEqual(self.out.read_bytes(), expected)
+        self.assertEqual(self.ann.read_bytes(), original)
+        again = self.root / "again.ann"
+        self.assertEqual(prepare_submission(self.out, again, omit_all_introns=True), PreparationCounts())
+        self.assertEqual(again.read_bytes(), expected)
+
+    def test_intron_omission_modes_are_exclusive(self) -> None:
+        self.ann.write_text(_SOURCE + _INTRON)
+        with self.assertRaisesRegex(MSSPackError, "mutually exclusive"):
+            prepare_submission(self.ann, self.out, omit_all_introns=True, omit_redundant_introns=True)
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as raised:
+            main(["prepare-submission", "--ann", str(self.ann), "--output", str(self.out),
+                  "--omit-all-introns", "--omit-redundant-introns"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--omit-all-introns", err.getvalue())
+        self.assertIn("--omit-redundant-introns", err.getvalue())
+        self.assertFalse(self.out.exists())
+
     def test_only_redundant_blocks_removed_with_all_other_bytes_preserved(self) -> None:
         header = (
             "\nCOMMON\tDATATYPE\t\ttype\tWGS\n"

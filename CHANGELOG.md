@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.8.32 - 2026-12-29
+
+- Add `prepare-submission --fix-cds-products` to remove recognized foreign
+  locus identifiers and repair repeated or awkward domain wording in a new ANN.
+- Add `prepare-submission --omit-all-introns` for curator-requested omission
+  of every standalone intron and its qualifiers, including unmatched introns.
+- Let `validate --review-trans-splicing-overlaps` use the organelle workflow's
+  guarded JP0082 review for existing MSS files. Strict validation remains the
+  default and reviewed warnings remain visible.
+
 ## 0.8.31 - 2026-12-29
 
 - Add `pack --gzip` to publish `.ann.txt.gz` and `.fasta.gz` copies beside each

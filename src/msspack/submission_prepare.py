@@ -12,6 +12,7 @@ from typing import TextIO
 from Bio.SeqFeature import AfterPosition, BeforePosition, ExactPosition
 
 from .submission_checks import report_edits, review_edits
+from .submission_products import fix_cds_product
 from .submission_review import _ambiguous_row, _Block, _entries, _local_location, _simple_length
 from .submission_transcripts import TranscriptCandidate, exon_chain, transcript_candidates
 from .trna_annotations import trna_amino_acids
@@ -30,6 +31,7 @@ class PreparationCounts:
     omitted_mrnas: int = 0
     marked_mrna_ends: int = 0
     simplified_trna_genes: int = 0
+    fixed_cds_products: int = 0
 
 
 def _checked_rows(lines: Iterable[str], dst: TextIO) -> Iterator[str]:
@@ -182,6 +184,18 @@ def _check_trna_location(
                 raise MSSPackError(f"Another feature carries gene information at {label}")
 
 
+def _replace_qualifier(block: _Block, key: str, value: str) -> None:
+    """Replace a unique qualifier, keeping its original columns and line ending."""
+    original, = block.qualifiers[key]
+    for index, line in enumerate(block.lines):
+        row = line.rstrip("\r\n")
+        if row.split("\t")[3:] == [key, original]:
+            block.lines[index] = row.removesuffix(original) + value + line[len(row):]
+            block.qualifiers[key] = [value]
+            return
+    raise MSSPackError(f"Missing {key} row on {block.feature} at {block.location}")
+
+
 def _simplify_trna_genes(
     entry: str, blocks: list[_Block], length: int, selections: dict[str, str],
 ) -> None:
@@ -218,24 +232,22 @@ def _simplify_trna_genes(
             raise MSSPackError(f"Expected a recognized, matching tRNA gene and product at {label}")
         _check_trna_location(target, blocks, length, label, proposed)
 
-    for locus, original in selections.items():
-        target = targets[locus]
-        # Keep the original columns and line ending, even on the feature's first row.
-        for index, line in enumerate(target.lines):
-            row = line.rstrip("\r\n")
-            if row.split("\t")[3:] == ["gene", original]:
-                target.lines[index] = row.removesuffix(original) + proposed[locus] + line[len(row):]
-                break
+    for locus in selections:
+        _replace_qualifier(targets[locus], "gene", proposed[locus])
 
 
 def prepare_submission(
     ann_path: Path, output_path: Path, *,
     omit_redundant_introns: bool = False,
+    omit_all_introns: bool = False,
     omit_redundant_mrna: bool = False,
     mark_mrna_partial: Iterable[tuple[str, str, str]] = (),
     simplify_trna_gene: Iterable[tuple[str, str, str]] = (),
+    fix_cds_products: bool = False,
 ) -> PreparationCounts:
     """Write only after every entry and every explicit request succeeds."""
+    if omit_redundant_introns and omit_all_introns:
+        raise MSSPackError("--omit-redundant-introns and --omit-all-introns are mutually exclusive")
     requested: dict[tuple[str, str], set[str]] = {}
     for entry, locus, end in mark_mrna_partial:
         if end not in {"5", "3", "both"}:
@@ -254,7 +266,7 @@ def prepare_submission(
         if locus in selections:
             raise MSSPackError(f"Duplicate tRNA selection at {entry}/{locus}")
         selections[locus] = original
-    if not (requested or trnas or omit_redundant_introns or omit_redundant_mrna):
+    if not (requested or trnas or omit_redundant_introns or omit_all_introns or omit_redundant_mrna or fix_cds_products):
         raise MSSPackError("prepare-submission requires at least one edit flag")
     if not ann_path.is_file():
         raise MSSPackError(f"MSS annotation not found: {ann_path}")
@@ -298,7 +310,15 @@ def prepare_submission(
                 counts.simplified_trna_genes += len(selections)
 
             for block in blocks:
-                if id(block) in omitted:
+                if (fix_cds_products and block.feature == "CDS"
+                        and {"pseudo", "pseudogene"}.isdisjoint(block.qualifiers)
+                        and len(block.qualifiers.get("product", [])) == 1):
+                    original = block.value("product")
+                    repaired = fix_cds_product(original)
+                    if repaired != original:
+                        _replace_qualifier(block, "product", repaired)
+                        counts.fixed_cds_products += 1
+                if id(block) in omitted or (omit_all_introns and block.feature == "intron"):
                     dst.writelines(line for line in block.lines if not line.strip())
                     if block.feature == "intron":
                         counts.omitted_introns += 1

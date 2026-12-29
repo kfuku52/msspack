@@ -28,6 +28,62 @@ from review_support import ValidationJobCase
 
 
 class ValidationJobTests(ValidationJobCase):
+    def test_existing_pair_trans_splicing_review_is_opt_in_and_keeps_diagnostics(self) -> None:
+        ann, fasta = self.files.ann_path, self.files.fasta_path
+        self.files = ValidationArtifacts.for_existing_submission(ann_path=ann, fasta_path=fasta)
+        fasta.write_text(">demo\nATGATGATG\n")
+        warning = "JP0082:WAR:LOC:ANN:Line [2]: Location is possibly overlapped.\n"
+        finished = "jParser (Ver. 6.80) finished.\n"
+        join = "join(7..9,1..3)"
+
+        def parser(*args, log_path, **kwargs):
+            log_path.write_text(log)
+            raise CommandExecutionError(2, ["parser"])
+
+        def checker(*args, log_path, aa_out, nuc_out, **kwargs):
+            log_path.touch()
+            aa_out.write_text(">demo.1\nMM\n")
+            nuc_out.write_text(">demo.1\nATGATG\n")
+
+        self.parser.side_effect = parser
+        self.checker.side_effect = checker
+        ann.write_text(f"demo\tsource\t1..9\n\tCDS\t{join}\tproduct\ttest protein\n\t\t\ttrans_splicing\t\n")
+        log = warning + finished
+        with redirect_stderr(io.StringIO()) as review:
+            validate_existing(config_file=None, ann_path=ann, fasta_path=fasta, review_trans_splicing_overlaps=True)
+        self.assertIn("0 approved, 1 unresolved", review.getvalue())
+        summary = load_validation_summary(self.files.validation_summary)
+        self.assertEqual(summary.status, "passed")
+        parser_result, checker_result = summary.checks
+        self.assertEqual(checker_result.status, "passed")
+        self.assertEqual(parser_result.warning_count, 1)
+        self.assertIn("JP0082 warnings retained", parser_result.message)
+        self.assertEqual(self.files.parser_log.read_text(), log)
+
+        # A strict retry must not reuse the reviewed Parser pass.
+        with redirect_stderr(io.StringIO()), self.assertRaises(CommandExecutionError):
+            validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
+        self.assertEqual(self.failed_checks()[0].warning_count, 1)
+        self.assertEqual(self.parser.call_count, 2)
+
+        for location, qualifier, extra in (
+            ("join(4..9,1..6)", "trans_splicing", ""),
+            (join, "note", ""),
+            (join, "trans_splicing", "JP0099:WAR:LOC:ANN:Line [2]: Other warning.\n"),
+            (join, "trans_splicing", "JP0099:ERR:LOC:ANN:Line [2]: Other error.\n"),
+        ):
+            with self.subTest(location=location, qualifier=qualifier, extra=extra):
+                ann.write_text(f"demo\tsource\t1..9\n\tCDS\t{location}\t{qualifier}\t\n")
+                log = warning + extra + finished
+                with redirect_stderr(io.StringIO()), self.assertRaises(CommandExecutionError):
+                    validate_existing(
+                        config_file=None, ann_path=ann, fasta_path=fasta, review_trans_splicing_overlaps=True,
+                    )
+                result = self.failed_checks()[0]
+                self.assertEqual(result.warning_count, 1 + extra.count(":WAR:"))
+                self.assertEqual(result.error_count, extra.count(":ERR:"))
+                self.assertEqual(self.files.parser_log.read_text(), log)
+
     def test_parallel_validation_during_transchecker_staging_with_incomplete_cdd(self) -> None:
         ann, fasta = self.files.ann_path, self.files.fasta_path
         self.files = ValidationArtifacts.for_existing_submission(ann_path=ann, fasta_path=fasta)

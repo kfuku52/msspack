@@ -853,6 +853,17 @@ finally:
                     run.assert_not_called()
                     self.assertEqual(set(base.iterdir()), {ann, fasta})
 
+    def test_validate_forwards_explicit_trans_splicing_review(self) -> None:
+        with patch("msspack.validation.validate_existing", return_value={}) as validate:
+            self.assertEqual(main([
+                "validate", "--ann", "sample.ann", "--fasta", "sample.fa",
+                "--review-trans-splicing-overlaps",
+            ]), 0)
+        validate.assert_called_once_with(
+            config_file=None, ann_path="sample.ann", fasta_path="sample.fa",
+            review_trans_splicing_overlaps=True,
+        )
+
     def test_main_validate_dispatches_to_validation_module(self) -> None:
         validation_outputs = {
             "parser_log": Path("/tmp/final/logs/parser.log"),

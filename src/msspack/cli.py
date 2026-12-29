@@ -253,6 +253,11 @@ def _build_parser() -> argparse.ArgumentParser:
     fasta_help = "matching MSS FASTA file"
     validate_parser.add_argument("--ann", required=True, help=ann_help)
     validate_parser.add_argument("--fasta", required=True, help=fasta_help)
+    validate_parser.add_argument(
+        "--review-trans-splicing-overlaps", action="store_true",
+        help="review Parser JP0082 warnings on declared trans-spliced CDS with disjoint "
+        "intervals, retaining the warnings for curator review",
+    )
 
     for command in (pack_parser, run_parser, organelle_parser, validate_parser):
         command.add_argument(
@@ -283,7 +288,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     prepare_parser = subparsers.add_parser(
         "prepare-submission",
-        help="apply reviewed transcript or organelle tRNA edits to a new MSS annotation",
+        help="apply selected edits to a new copy of a final MSS annotation",
         description="Select at least one edit for a grouped final ANN. Review the new file "
         "and validate it with the original matching FASTA.",
     )
@@ -292,8 +297,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--output", required=True, metavar="NEW_ANN", help="new annotation path (must not exist)",
     )
     prepare_parser.add_argument(
+        "--fix-cds-products", action="store_true",
+        help="repair recognizable foreign locus identifiers and domain wording in single CDS products",
+    )
+    introns = prepare_parser.add_mutually_exclusive_group()
+    introns.add_argument(
         "--omit-redundant-introns", action="store_true",
         help="omit locus_tag-only introns matching an exact mRNA or CDS junction",
+    )
+    introns.add_argument(
+        "--omit-all-introns", action="store_true",
+        help="omit every standalone intron, including all its qualifiers, on curator request",
     )
     prepare_parser.add_argument(
         "--omit-redundant-mrna", action="store_true",
@@ -562,6 +576,8 @@ def _handle_validate(args: argparse.Namespace) -> int:
     from .validation import ValidationArtifacts, check_validation_outputs, validate_existing
 
     validate = partial(validate_existing, config_file=args.config, ann_path=args.ann, fasta_path=args.fasta)
+    if args.review_trans_splicing_overlaps:
+        validate = partial(validate, review_trans_splicing_overlaps=True)
     if args.review_exceptions_stdin:
         info = _redirected_approval_file()
         if info is not None:
@@ -617,9 +633,11 @@ def _handle_prepare_submission(args: argparse.Namespace) -> int:
     counts = prepare_submission(
         expand_user_path(args.ann), output,
         omit_redundant_introns=args.omit_redundant_introns,
+        omit_all_introns=args.omit_all_introns,
         omit_redundant_mrna=args.omit_redundant_mrna,
         mark_mrna_partial=args.mark_mrna_partial,
         simplify_trna_gene=args.simplify_trna_gene,
+        fix_cds_products=args.fix_cds_products,
     )
     summary = (
         f"{output}\tomitted_introns={counts.omitted_introns}\tretained_introns={counts.retained_introns}"
@@ -627,6 +645,8 @@ def _handle_prepare_submission(args: argparse.Namespace) -> int:
     )
     if args.simplify_trna_gene:
         summary += f"\tsimplified_trna_genes={counts.simplified_trna_genes}"
+    if args.fix_cds_products:
+        summary += f"\tfixed_cds_products={counts.fixed_cds_products}"
     print(summary)
     return 0
 

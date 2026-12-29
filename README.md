@@ -270,7 +270,7 @@ stage and `pack` reuse the same normalized, boundary-adjusted intermediates, and
 | `msspack pack --config my_submission.toml --gzip` | Add [`.ann.txt.gz` and `.fasta.gz` copies](docs/usage.md#outputs-and-interpretation) beside each reviewed plain pair |
 | `msspack organelles --config my_submission.toml` | Build the separate MISC submission from supplied organelle annotations ([organelle guide](docs/organelles.md)) |
 | `msspack review-submission --ann FILE [--companion-ann FILE] --output TSV` | Review an MSS annotation and optionally compare a second file from the same assembly |
-| `msspack prepare-submission --ann FILE --output NEW_ANN [edits]` | Apply reviewed transcript or organelle tRNA edits to a new copy of a grouped final ANN |
+| `msspack prepare-submission --ann FILE --output NEW_ANN [edits]` | Apply selected CDS product, intron, transcript or organelle tRNA edits to a new copy of a grouped final ANN |
 | `msspack prepare-update --ann FILE --fasta FILE --mapping TSV --output-dir DIR` | Prepare existing files for an annotation-only update |
 | `msspack validate --ann FILE --fasta FILE` | Validate existing MSS files |
 | `msspack plot --config my_submission.toml` | Render the pipeline Sankey and supporting figures |
@@ -336,6 +336,11 @@ or CDS junctions and carry no qualifier beyond `locus_tag`.
 msspack prepare-submission --ann input.ann.txt --output prepared.ann.txt --omit-redundant-introns
 ```
 
+Use `--fix-cds-products` for [conservative product repairs](docs/usage.md#repairing-cds-products).
+If a curator requests removal of **all** standalone introns, choose
+`--omit-all-introns` in place of `--omit-redundant-introns`. This also removes
+unique intron qualifiers. Neither option changes mRNA or CDS locations.
+
 For an organelle tRNA, verify the gene and product against the evidence and
 obtain curator confirmation before using `--simplify-trna-gene ENTRY LOCUS ORIGINAL_GENE`.
 For example, `--simplify-trna-gene cp T1 trnH-GUG` changes only that gene to
@@ -348,7 +353,10 @@ use `[organelles.trna_overrides]` for corrections that need a rebuild.
 See [preparing a reviewed ANN](docs/usage.md#preparing-a-reviewed-ann) for
 conservative mRNA omission, evidence-confirmed partial ends and action counts.
 Diff and re-review the new ANN, then validate it with the original matching
-FASTA. This command leaves pipeline defaults unchanged.
+FASTA. Validation is strict by default. For declared trans-spliced CDSs,
+`validate --review-trans-splicing-overlaps` offers a
+[limited JP0082 review](docs/usage.md#external-tools-and-validation) that
+retains the warnings. These options leave pipeline defaults unchanged.
 
 ## Example Outputs
 

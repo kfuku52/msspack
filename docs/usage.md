@@ -191,6 +191,23 @@ Without it, `validate` uses the platform cache and `java` with a `16G` heap.
 Standalone validation writes `logs/` and `validation/` beside the resolved
 annotation file regardless of `project.output_dir`. It does not upload a submission.
 
+Standalone validation treats Parser warning exits as failures by default.
+For a reviewed trans-spliced CDS whose intervals occur out of genomic order,
+you can request the [organelle workflow's check](organelles.md) on any existing pair.
+
+```bash
+msspack validate --ann prepared.ann.txt --fasta input.fasta --review-trans-splicing-overlaps
+```
+
+With this flag (`validate_existing(..., review_trans_splicing_overlaps=True)`),
+Parser exit 2 can pass only if Parser finished normally, every diagnostic is a
+JP0082 warning, and each affected CDS declares `trans_splicing` and has multiple
+disjoint local intervals. Actual overlaps, unrelated warnings and errors still
+fail. Inspect the original diagnostics in the Parser log and the warning count
+and review message in the validation summary. The flag leaves built-in review
+and transChecker checks in force. A local pass still requires biological review
+and does not establish DDBJ acceptance.
+
 Even different pairs share those outputs. Standalone `validate` holds
 `.msspack-output.lock` in the resolved annotation directory through the summary
 write. If another msspack writer holds the lock, validation stops before tool
@@ -488,9 +505,10 @@ reconstruct GFF relationships or validate general INSDC locations.
 ### Preparing a reviewed ANN
 
 `prepare-submission` reads a final ANN from any software, one entry at a time.
-It supports [transcript edits](#transcript-and-intron-review) and
-[selected organelle tRNA genes](#simplifying-an-organelle-trna-gene) in the
-same run. It needs no config, warning TSV or FASTA. Choose at least one edit
+You can combine [transcript and intron edits](#transcript-and-intron-review),
+[CDS product repairs](#repairing-cds-products) and
+[selected organelle tRNA genes](#simplifying-an-organelle-trna-gene).
+It needs no config, warning TSV or FASTA. Choose at least one edit
 and an unused output path outside `final/`. Existing files and links, including
 dangling links, are refused. The new ANN is published only after all entries
 and explicit requests pass. Both `prepare-submission` and `prepare-update`
@@ -506,9 +524,9 @@ before biological features. Metadata such as `TOPOLOGY` may precede the
 source. Qualifier continuations need a qualifier name and blank entry,
 feature and location columns.
 
-Every participating mRNA and CDS must fit within that entry's `1..N`. If
+For transcript edits, each participating mRNA and CDS must fit within that entry's `1..N`. If
 `codon_start` is present on a model, it must occur once with value `1`, `2`
-or `3`. Both omission options leave the locus unchanged if either check
+or `3`. Both redundancy options leave the locus unchanged if either check
 fails. Explicitly requesting a partial end there stops the command without
 publishing an ANN. These checks apply only to the models used for edits.
 
@@ -516,6 +534,11 @@ publishing an ANN. These checks apply only to the models used for edits.
   qualifier is one `locus_tag` and it exactly matches a junction of a surviving
   mRNA or CDS. Unmatched introns, additional evidence and introns supported
   only by a `misc_feature` stay in the ANN.
+- Use `--omit-all-introns` only when a curator requests removal of every
+  standalone `intron` block, regardless of model support. **All intron
+  qualifiers are lost in the copy**, including unique notes and evidence.
+  This option and `--omit-redundant-introns` are mutually exclusive. It leaves
+  mRNA and CDS joins intact and makes no model corrections or source GFF edits.
 - `--omit-redundant-mrna` removes an unmarked mRNA only if its same-locus CDS
   has identical ordered, stranded exons and preserves every mRNA qualifier
   and value. An mRNA with a `product` qualifier always stays, even when the CDS
@@ -543,9 +566,86 @@ msspack validate --ann revised.ann.txt --fasta input.fasta
 
 The summary counts explicit introns removed and kept (`omitted_introns`,
 `retained_introns`), mRNA blocks removed (`omitted_mrnas`) and newly inserted
-markers (`marked_mrna_ends`). Repeating an existing mark adds zero. No UTRs
-are inferred. Entry names, sequences, CDS blocks, products, gaps and metadata
-stay unchanged.
+markers (`marked_mrna_ends`). Repeating an existing mark adds zero. These
+transcript and intron edits leave entry names, sequences, CDS blocks, products,
+gaps and metadata unchanged. No UTRs are inferred.
+
+### Repairing CDS products
+
+To prepare a new copy with selected wording fixes, use the following commands.
+Add `--omit-all-introns` to the first command only if the curator also requested
+the omissions described above.
+
+```bash
+msspack prepare-submission --ann input.ann.txt --output prepared.ann.txt --fix-cds-products
+diff -u input.ann.txt prepared.ann.txt
+msspack review-submission --ann prepared.ann.txt --output prepared-review.tsv
+msspack validate --ann prepared.ann.txt --fasta input.fasta
+```
+
+`--fix-cds-products` edits only the value of a single `product` on a CDS.
+It skips `pseudo` and `pseudogene` features and CDSs with missing or repeated
+products. The summary adds `fixed_cds_products`, counting each changed product
+once. Both `fix_cds_products` and `omit_all_introns` default to `False` in
+`prepare_submission`.
+
+The repair looks for standalone identifiers, ignoring case. It recognizes
+Arabidopsis loci (`At`, chromosome 1–5, M or C, `g`, five digits) and rice
+loci (optional `LOC_`, `Os`, two digits, `g`, seven digits) at the start or
+end of a name, including slash-separated locus groups. It also recognizes
+terminal `SELMODRAFT_` and `RCOM_` labels with at least five digits.
+A terminal label can be in parentheses or brackets. An attached `-like`
+leaves with the ID. Other identifier-like symbols stay for review.
+
+A specific name must still match a [complete supported description](../src/msspack/submission_products.py)
+after removing the ID. This includes selected enzymes, transporters, families,
+subunits and domains. The repair preserves the spelling of the retained name,
+similarity terms, member numbers and recognized labels such as a single
+isoform, extent or localization. It can also remove a repeated generic ending
+after a plant ID when that ending matches the retained name.
+
+The fallback `hypothetical protein` requires an ID and a wholly generic
+remainder. It accepts `domain`, `family` or `superfamily` on either side of
+`protein`, a terminus such as `(N-terminal fragment)`, and nonconflicting
+modifiers such as `conserved`, `putative` and `partial` in either order.
+Simple isoform indices (a letter, a number, a Roman numeral, or an A or X
+followed by digits) can disappear with the generic wording. A designation
+such as `isoform Nad5` or `isoform (AtABC1)` keeps the entire product and its
+review warnings unchanged.
+
+| Original product | Product in the new ANN |
+| --- | --- |
+| `putative partial At1g12345-like domain-containing protein` | `hypothetical protein` |
+| `at1g12345/AtABC1, LRR domain-containing protein` | `AtABC1, LRR domain-containing protein` |
+| `ATP synthase beta subunit 1-like protein (RCOM_1234567)` | `ATP synthase beta subunit 1-like protein` |
+| `leucine-rich repeat domain-containing protein domain-containing protein (RCOM_1234567)` | `leucine-rich repeat domain-containing protein` |
+| `BTB/POZ-like domain-containing protein (SELMODRAFT_123456)` | `BTB/POZ-like domain protein` |
+| `ABC-like domain-containing protein isoform (X1)` | `ABC-like domain protein isoform (X1)` |
+
+Domain edits shorten adjacent repetitions and remove only `-containing`
+from `-like domain-containing protein`. For example, `putative domain-containing protein domain-containing protein`
+becomes `putative domain-containing protein`. A single member number stays
+in place. Without an ID, the repair also accepts a named repeat, selected
+qualified symbols and the domain nouns `nodulin`, `malectin`, `cyclin` and `capsid`.
+An adjective ending such as `-rich` or `-derived` alone is insufficient. For example,
+`retrotransposon-derived protein PEG10, N-terminal capsid-like domain-containing protein`
+becomes `retrotransposon-derived protein PEG10, N-terminal capsid-like domain protein`.
+The protein designation and terminus stay intact. These wording rules
+never authorize removal of an ID.
+
+Review covers more cases than repair. An unfamiliar family designation or a
+possible target such as `binds kinase domain-containing protein At1g12345`
+keeps its warning because the ID may carry biological meaning. After
+`kinase-like` or `ATP synthase beta subunit-like`, the ID may be the noun
+being described. The repair requires a complete name such as
+`ATP synthase beta subunit-like protein` before removing a terminal ID.
+An isoform alone cannot name a domain. Alternatives such as `isoform (X1/X2)`
+and competing descriptions such as
+`intracellular ABC-like domain-containing protein, extracellular` also stay
+unchanged. Organellar symbols such as `PsbP` and `Nad5` alone trigger no edits.
+Verify each change against the evidence. Preparation runs only the built-in
+review and grants no approvals. Run the official checks separately with the
+matching FASTA.
 
 ### Simplifying an organelle tRNA gene
 

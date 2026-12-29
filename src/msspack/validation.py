@@ -1002,6 +1002,7 @@ def validate_existing(
     fasta_path: str | Path,
     review_exceptions: Mapping[str, str] | None = None,
     redirected_input: os.stat_result | None = None,
+    review_trans_splicing_overlaps: bool = False,
 ) -> dict[str, Path]:
     exceptions = ApprovalSnapshot(review_exceptions)
     ann = _validation_input(ann_path)
@@ -1040,7 +1041,10 @@ def validate_existing(
         write_candidate_review(artifacts.ann_path, report, fasta_path=artifacts.fasta_path, candidate=candidate)
         report_submission_review(report, evaluate_submission_review(report, candidate))
         results = run_validation(
-            options=ValidationOptions.for_explicit_validate(config),
+            options=replace(
+                ValidationOptions.for_explicit_validate(config),
+                review_trans_splicing_overlaps=review_trans_splicing_overlaps,
+            ),
             artifacts=artifacts,
             candidate=candidate,
         )
