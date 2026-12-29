@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.8.29 - 2026-12-29
+
+- Read the bundled demo configuration from the imported package so the
+  benchmark approval test also works with an installed wheel.
+- Ignore DDBJ tool installations whose metadata exceeds 64 levels of JSON
+  objects and arrays, even when the platform's decoder accepts deeper nesting.
+
 ## 0.8.28 - 2026-12-29
 
 - Expand submission review to cover WGS entries, gaps, CDS lengths and products,

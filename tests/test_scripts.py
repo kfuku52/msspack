@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import importlib.resources
 import io
 import json
 import os
@@ -373,7 +374,7 @@ class SyntheticBenchmarkTests(unittest.TestCase):
     def test_pack_entry_points_use_exact_script_decisions(self) -> None:
         fixture = Path(__file__).parent / "fixtures/minimal_pack/benchmark-reviews.toml"
         approvals = tomllib.loads(fixture.read_text())["approvals"]
-        demo = SCRIPTS.parent / "src/msspack/demo_data/config.toml"
+        demo = importlib.resources.files("msspack").joinpath("demo_data/config.toml")
         self.assertEqual(len(approvals), 5)
         self.assertTrue(approvals.keys().isdisjoint(tomllib.loads(demo.read_text())["project"]["approvals"]))
         supplied = {}

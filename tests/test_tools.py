@@ -70,6 +70,24 @@ class ToolInstallTests(unittest.TestCase):
                 self.assertIsNone(read_installation_metadata(root))
         self.download.assert_not_called()
 
+    def test_excessive_metadata_nesting_after_successful_decode(self) -> None:
+        metadata = read_installation_metadata(self.original)
+        nested = []
+        for _ in range(128):
+            nested = [{"items": nested}]
+        metadata["extra"] = nested
+        # Simulate a permissive decoder without depending on the platform's stack limit.
+        with patch("msspack.ddbj_tools.read_cached_object", return_value=metadata):
+            self.assertIsNone(read_installation_metadata(self.original))
+            self.assertNotIn("ume", list_installed(self.cache))
+
+    def test_metadata_nesting_ignores_brackets_in_strings(self) -> None:
+        metadata = read_installation_metadata(self.original)
+        metadata["extra"] = [{"note": '"\\' + "[{" * 100_000}]
+        self.original.metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+        self.assertEqual(read_installation_metadata(self.original), metadata)
+        self.assertEqual(list_installed(self.cache)["ume"].metadata, metadata)
+
     def test_discovery_isolates_directory_and_executable_errors(self) -> None:
         (self.cache / "ddbj-tools" / "parser").touch()
         self.assertEqual(list_installed(self.cache), {"ume": self.original})

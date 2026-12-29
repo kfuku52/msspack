@@ -33,6 +33,7 @@ from .utils import (
 
 DDBJ_TOOL_INDEX = "https://ddbj.nig.ac.jp/public/ddbj-cib/MSS/"
 DDBJ_LICENSE_URL = "https://www.ddbj.nig.ac.jp/ddbj/mss-tool-e.html"
+_MAX_INSTALLATION_METADATA_DEPTH = 64
 TRUSTED_ARCHIVE_SHA256 = {
     "UME_unix_V1.66.zip": "62342c07396ee8670486e5d3b7043d839de3ad4158de5a893908eafed2e1c351",
     "Parser_V6.80.tar.gz": "c3ec1cf9f90e5dcf647be42e9cd46f30b83e4a7b58c1dd30b7acafc7b94fdd64",
@@ -286,7 +287,18 @@ def _is_valid_installation(root: Path, component: str) -> bool:
 
 def read_installation_metadata(root: Path | ToolInstallation) -> dict[str, object] | None:
     metadata_path = root.metadata_path if isinstance(root, ToolInstallation) else root / ".msspack-install.json"
-    return _read_json(metadata_path)
+    metadata = _read_json(metadata_path)
+    # Decoder limits vary by platform. Count only containers, including the root.
+    pending: list[tuple[object, int]] = [(metadata, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if not isinstance(value, (dict, list)):
+            continue
+        if depth > _MAX_INSTALLATION_METADATA_DEPTH:
+            return None
+        children = value.values() if isinstance(value, dict) else value
+        pending.extend((child, depth + 1) for child in children)
+    return metadata
 
 
 def _write_installation_metadata(
