@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.30 - 2026-12-29
+
+- Fix a Ruff 0.11.0 UP038 warning in DDBJ metadata validation.
+
 ## 0.8.29 - 2026-12-29
 
 - Read the bundled demo configuration from the imported package so the

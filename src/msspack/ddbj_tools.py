@@ -292,7 +292,7 @@ def read_installation_metadata(root: Path | ToolInstallation) -> dict[str, objec
     pending: list[tuple[object, int]] = [(metadata, 1)]
     while pending:
         value, depth = pending.pop()
-        if not isinstance(value, (dict, list)):
+        if not isinstance(value, dict | list):
             continue
         if depth > _MAX_INSTALLATION_METADATA_DEPTH:
             return None
