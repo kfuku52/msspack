@@ -267,6 +267,7 @@ stage and `pack` reuse the same normalized, boundary-adjusted intermediates, and
 | `msspack run --config my_submission.toml` | Orchestrate configured BUSCO, MSS generation, validation, plots, and report |
 | `msspack busco --config my_submission.toml` | Compare BUSCO results for input and processed sequences |
 | `msspack pack --config my_submission.toml` | Clean models, run configured annotation, then build and validate the MSS files |
+| `msspack pack --config my_submission.toml --gzip` | Add [`.ann.txt.gz` and `.fasta.gz` copies](docs/usage.md#outputs-and-interpretation) beside each reviewed plain pair |
 | `msspack organelles --config my_submission.toml` | Build the separate MISC submission from supplied organelle annotations ([organelle guide](docs/organelles.md)) |
 | `msspack review-submission --ann FILE [--companion-ann FILE] --output TSV` | Review an MSS annotation and optionally compare a second file from the same assembly |
 | `msspack prepare-submission --ann FILE --output NEW_ANN [edits]` | Apply reviewed transcript or organelle tRNA edits to a new copy of a grouped final ANN |

@@ -94,6 +94,12 @@ checks copied content against source fingerprints before switching `final/`
 and rechecks the sources for changes during copying. It verifies JSON bytes
 before relocating paths and records the resulting fingerprints in the stamp.
 
+`pack --gzip` compresses the reviewed pair inside the new generation after
+any enabled validation. The stamp includes the compressed file hashes.
+Before publication or reuse, the publisher checks the decompressed bytes
+against the plain source hashes. Changing `--gzip` changes the required
+files for publication while leaving the review and validation inputs intact.
+
 Reuse requires exactly the stamped files and the stamp itself. Each must be a
 regular file with no other hard links. Missing, extra, linked or changed members
 cause a fresh generation to be built. Keep extra files outside `final/` if they

@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from .utils import MSSPackError
+from .utils import MSSPackError, expand_user_path
 from .utils import resolve_user_path as resolved_path
 
 
@@ -44,7 +44,12 @@ def fasta_to_mss_handler(args: argparse.Namespace) -> int:
     from .fasta_steps import write_mss_fasta
 
     input_path = resolved_path(args.input)
-    output_path = resolved_path(args.output)
+    # Only an explicit .gz name selects compression. Preserve links for the writer to check.
+    output_path = expand_user_path(args.output).absolute()
+    if output_path.suffix != ".gz":
+        output_path = resolved_path(args.output)
+        if output_path.suffix == ".gz":
+            raise MSSPackError(f"Specify the gzip output path directly: {output_path}")
     with managed_log_path(args.log, "fasta-to-mss.log") as (log_path, keep_log):
         write_mss_fasta(
             input_path=input_path,

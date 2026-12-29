@@ -17,14 +17,12 @@ from stat import S_ISREG
 
 from .config import active_writer
 from .manifest_io import read_cached_object
+from .utils import SYSTEM_ALIASES as SYSTEM_ALIASES
 from .utils import MSSPackError, file_digest, which, write_text
 
 NamedJob = tuple[str, Callable[[], object]]
 CACHE_SCHEMA_VERSION = 3
 STAGE_CACHE_DIR = ".msspack-cache"
-SYSTEM_ALIASES = {
-    Path("/") / name: Path("/private") / name for name in ("tmp", "var", "etc")
-} if sys.platform == "darwin" else {}
 
 
 @dataclass

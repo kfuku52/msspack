@@ -61,7 +61,7 @@ def add_internal_parser(subparsers: argparse._SubParsersAction[argparse.Argument
         help_text="write DDBJ MSS FASTA with // separators",
         configure=lambda p: (
             p.add_argument("--input", required=True, help="input FASTA"),
-            p.add_argument("--output", required=True, help="output MSS FASTA"),
+            p.add_argument("--output", required=True, help="output MSS FASTA (use .gz for gzip)"),
             p.add_argument("--log", help="optional log file"),
         ),
         handler=fasta_to_mss_handler,

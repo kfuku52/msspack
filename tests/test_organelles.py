@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import io
 import json
 import shutil
@@ -24,6 +25,7 @@ from msspack.cli import main
 from msspack.config import ConfigError, load_config
 from msspack.organelles import _write_report, load_organelle_records, prepare_organelles
 from msspack.pipeline import run_pipeline
+from msspack.report import run_html_report
 from msspack.submission_exceptions import ReviewContext
 from msspack.utils import MSSPackError
 from msspack.workflow import run_all
@@ -659,6 +661,33 @@ topology = { ctg1 = "linear" }
         gff.write_text(gff.read_text().replace("organism=Fixture organism", "organism=Other species"))
         with self.assertRaisesRegex(MSSPackError, "pt_ctg1/organism.*Fixture organism.*Other species"):
             prepare_organelles(self.config, validate=False)
+
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
+    def test_gzip_pack_publishes_both_pairs_until_standalone_organelle_rebuild(self) -> None:
+        self.genbank()
+        self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
+        out = run_pipeline(self.config, validate=False, gzip=True)
+        manifest = json.loads(out.manifest_path.read_text())
+        organelles = manifest["organelles"]
+        self.assertEqual(len(out.gzip_paths), 4)
+        html = run_html_report(self.config).index_html.read_text()
+        for key in ("annotation", "fasta"):
+            plain = Path(organelles[key])
+            copy = Path(organelles[key + "_gz"])
+            self.assertIn(copy, out.gzip_paths)
+            self.assertEqual(copy.name, plain.name + ".gz")
+            self.assertEqual(gzip.decompress(copy.read_bytes()), plain.read_bytes())
+            self.assertIn(f"../organelles/final/{copy.name}", html)
+        final = out.root / "organelles/final"
+        self.assertTrue((final / "submission-review.tsv").is_file())
+        self.assertTrue((final / "submission-decisions.toml").is_file())
+        prepare_organelles(self.config, validate=False)
+        self.assertFalse(list(final.glob("*.gz")))
+        updated = json.loads(out.manifest_path.read_text())
+        self.assertNotIn("annotation_gz", updated["organelles"])
+        self.assertNotIn("fasta_gz", updated["organelles"])
+        self.assertEqual(updated["outputs"], manifest["outputs"])
+        self.assertCountEqual(out.final.glob("*.gz"), out.gzip_paths[:2])
 
     @patch.dict("os.environ", MSSPACK_DB_DIR="")
     def test_partial_pack_and_organelle_retry_record_active_generations(self) -> None:

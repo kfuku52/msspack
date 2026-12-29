@@ -120,6 +120,7 @@ can be omitted. Under the configured output directory, `organelles/final/` conta
 | File | Contents |
 | --- | --- |
 | `<prefix>.organelles.ann.txt` / `.fasta` | One MISC annotation/sequence pair, with all organelle entries |
+| `<prefix>.organelles.ann.txt.gz` / `.fasta.gz` | Extra copies from `pack --gzip`. A standalone `organelles` rebuild drops these copies and leaves the nuclear files intact. |
 | `summary.json` | Input hashes, per-entry sequence hashes, lengths, topology, completeness, counts and warnings |
 | `feature-audit.json` | Input/output qualifiers, locations and extracted feature sequence hashes |
 | `ddbj-validation-summary.json` | Actual Parser/transChecker status |

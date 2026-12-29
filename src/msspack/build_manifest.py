@@ -53,6 +53,7 @@ class ManifestRecorder:
     ann_path: Path
     fasta_path: Path
     config_sha256: str | None = field(default=None, kw_only=True)
+    gzip_paths: dict[str, Path] = field(default_factory=dict, kw_only=True)
     started_at: str = field(default_factory=_iso_utc_now)
     started_perf: float = field(default_factory=time.perf_counter, repr=False)
     stages: list[StageRecord] = field(default_factory=list)
@@ -112,6 +113,7 @@ class ManifestRecorder:
             "root": str(self.output_root),
             "annotation": _file_info(self.ann_path),
             "fasta": _file_info(self.fasta_path),
+            **{key: _file_info(value) for key, value in self.gzip_paths.items()},
         }
         published = self.output_root / "final"
         if published.is_dir():

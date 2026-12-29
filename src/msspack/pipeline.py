@@ -17,7 +17,7 @@ from .annotation_taxonomy import (
     resolve_annotation_taxonomy,
 )
 from .build_manifest import ManifestRecorder
-from .config import MSSPackConfig
+from .config import MSSPackConfig, writing_config
 from .databases import (
     CDD_DATA_FILES,
     DatabaseStatus,
@@ -54,7 +54,13 @@ from .gff_cleanup import (
 )
 from .manifest_io import read_build_manifest, read_cached_object
 from .organelles import _prepare_organelle_submission
-from .output_state import locked_config, locked_output, publication_state, publish_submission
+from .output_state import (
+    locked_config,
+    locked_output,
+    locked_project,
+    publication_state,
+    publish_submission,
+)
 from .padding_tools import write_padding_log_for_gff
 from .pipeline_actions import (
     copy_input_fasta,
@@ -92,8 +98,10 @@ from .submission_review import SUBMISSION_REVIEW_NAME
 from .utils import (
     MSSPackError,
     atomic_binary_writer,
+    check_gzip_path,
     ensure_dir,
     expand_path,
+    expand_user_path,
 )
 from .validation import (
     ValidationArtifacts,
@@ -114,6 +122,7 @@ class PipelineOutputs:
     fasta_path: Path
     manifest_path: Path
     database_status: DatabaseStatus | None = None
+    gzip_paths: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1298,17 +1307,37 @@ def _review_candidate(ctx: PipelineContext, candidate: ReviewContext) -> tuple[P
     return report, not ran
 
 
+def _check_gzip_outputs(config: MSSPackConfig) -> None:
+    # Relative output paths have already been resolved in config.output_dir.
+    # Inspect the configured spelling before the lock can create a directory.
+    output = config.project.output_dir
+    root = config.base_dir / (expand_user_path(output) if output else Path("build") / config.project.name)
+    for path in ("intermediate", "logs", ".msspack-work/final", ".msspack-generations"):
+        check_gzip_path(root / path)
+    if config.organelles:
+        for path in ("logs", ".msspack-work", ".msspack-generations"):
+            check_gzip_path(root / "organelles" / path)
+
+
+def _gzip_paths(ann: Path, fasta: Path) -> dict[str, Path]:
+    return {"annotation_gz": ann.with_name(ann.name + ".gz"),
+            "fasta_gz": fasta.with_name(fasta.name + ".gz")}
+
+
 def run_pipeline(
-    config_file: str | Path, *, validate: bool = True,
+    config_file: str | Path, *, validate: bool = True, gzip: bool = False,
     review_exceptions: Mapping[str, str] | ApprovalSnapshot | None = None,
 ) -> PipelineOutputs:
     exceptions = ApprovalSnapshot.capture(review_exceptions) if review_exceptions is not None else None
-    return _run_pipeline(config_file, validate=validate, exceptions=exceptions)
+    with writing_config(config_file) as writer:
+        if gzip:
+            _check_gzip_outputs(writer.config)
+        with locked_project(writer):
+            return _run_pipeline(config_file, validate=validate, gzip=gzip, exceptions=exceptions)
 
 
-@locked_output
 def _run_pipeline(
-    config_file: str | Path, *, validate: bool, exceptions: ApprovalSnapshot | None,
+    config_file: str | Path, *, validate: bool, gzip: bool, exceptions: ApprovalSnapshot | None,
 ) -> PipelineOutputs:
     ctx = _initialize_pipeline(config_file, staged=True)
     config, outputs, manifest = ctx.config, ctx.outputs, ctx.manifest
@@ -1425,6 +1454,7 @@ def _run_pipeline(
         published = publish_submission(
             outputs.root, sorted(final_files), check_inputs=candidate.check,
             expected_digests=candidate.publication_digests(review_path),
+            gzip_sources=(outputs.ann_path, outputs.fasta_path) if gzip else (),
         )
         manifest.nuclear_status = "published"
         report_submission_review(published / SUBMISSION_REVIEW_NAME, review_summary, reused=reused)
@@ -1434,6 +1464,9 @@ def _run_pipeline(
         outputs.fasta_path = published / outputs.fasta_path.name
         manifest.ann_path = outputs.ann_path
         manifest.fasta_path = outputs.fasta_path
+        if gzip:
+            manifest.gzip_paths = _gzip_paths(outputs.ann_path, outputs.fasta_path)
+            outputs.gzip_paths = tuple(manifest.gzip_paths.values())
         if "outputs" in manifest.validation:
             manifest.validation["outputs"] = {
                 key: str(value).replace(str(work_final), str(published))
@@ -1445,7 +1478,8 @@ def _run_pipeline(
             previous = publication_state(outputs.root / "organelles", "running")
             try:
                 organelles = _prepare_organelle_submission(
-                    config, validate=validate, companion=(outputs.ann_path, candidate.digests[0]), exceptions=exceptions,
+                    config, validate=validate, gzip=gzip, companion=(outputs.ann_path, candidate.digests[0]),
+                    exceptions=exceptions,
                 )
             except Exception as exc:
                 current = publication_state(outputs.root / "organelles", "failed")
@@ -1462,6 +1496,10 @@ def _run_pipeline(
                 "annotation": str(organelles.ann_path), "fasta": str(organelles.fasta_path),
                 "summary": str(organelles.summary_path), "report": str(organelles.report_path),
             }
+            if gzip:
+                paths = _gzip_paths(organelles.ann_path, organelles.fasta_path)
+                manifest.organelles.update({key: str(path) for key, path in paths.items()})
+                outputs.gzip_paths += tuple(paths.values())
         outputs.database_status = collect_database_status(config)
         locked_config(config_file)
         exceptions.check()

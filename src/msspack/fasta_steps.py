@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
+from io import TextIOWrapper
 from pathlib import Path
+from typing import TextIO
 
 from .fasta import iter_fasta, write_fasta_record
 from .step_logging import write_step_log, write_step_metrics
-from .utils import MSSPackError, atomic_text_writer, ensure_dir
+from .utils import MSSPackError, atomic_gzip_writer, atomic_text_writer, ensure_dir
 
 
 def remove_trailing_ns_fasta(
@@ -55,6 +59,16 @@ def remove_trailing_ns_fasta(
         )
 
 
+@contextmanager
+def _mss_fasta_writer(path: Path) -> Iterator[TextIO]:
+    if path.suffix == ".gz":
+        with atomic_gzip_writer(path) as stream, TextIOWrapper(stream, encoding="utf-8") as text:
+            yield text
+    else:
+        with atomic_text_writer(path) as plain:
+            yield plain
+
+
 def write_mss_fasta(
     *,
     input_path: Path,
@@ -64,8 +78,7 @@ def write_mss_fasta(
 ) -> None:
     started_at = datetime.now()
     entries = 0
-    ensure_dir(output_path.parent)
-    with atomic_text_writer(output_path) as out_handle:
+    with _mss_fasta_writer(output_path) as out_handle:
         for record in iter_fasta(input_path):
             if not record.sequence:
                 raise MSSPackError(f"Cannot write an empty submission sequence: {record.id}")

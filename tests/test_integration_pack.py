@@ -1,3 +1,4 @@
+import gzip
 import io
 import json
 import os
@@ -11,17 +12,164 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fixture_reviews import cached_report, copy_review_fixture, include_fixture_variants
+from msspack import output_state
 from msspack.cli import main
 from msspack.databases import CDD_DATA_FILES
 from msspack.functional_annotation import write_empty_cdd_results
 from msspack.pipeline import run_pipeline
 from msspack.pipeline_plots import run_pipeline_plots
+from msspack.report import run_html_report
 from msspack.utils import MSSPackError
 from msspack.validation import run_validation
 
 
 @patch.dict("os.environ", MSSPACK_DB_DIR="")
 class IntegrationPackTests(unittest.TestCase):
+    def test_gzip_pack_lists_copies_and_reuses_review_before_plain_rebuild(self) -> None:
+        base = copy_review_fixture(self, approvals=False)
+        config = base / "config.toml"
+        root = base / "build/Fixture"
+        final = root / "final"
+        plain = [final / "Fix.ann.txt", final / "Fix.fasta"]
+        copies = [path.with_name(path.name + ".gz") for path in plain]
+        args = ["pack", "--config", str(config), "--no-validate", "--gzip"]
+        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(main(args), 0)
+        self.assertEqual(stdout.getvalue().splitlines(), list(map(str, plain + copies)))
+        self.assertIn("0 approved, 3 unresolved", stderr.getvalue())
+        manifest = json.loads((root / "build-manifest.json").read_text())
+        self.assertFalse(manifest["validation"]["enabled"])
+        html = run_html_report(config).index_html.read_text()
+        for key, source, copy in zip(("annotation", "fasta"), plain, copies, strict=True):
+            expected = (base / source.name.replace("Fix", "expected")).read_bytes()
+            self.assertEqual(source.read_bytes(), expected)
+            self.assertEqual(gzip.decompress(copy.read_bytes()), expected)
+            self.assertEqual(manifest["outputs"][key]["path"], str(source))
+            self.assertEqual(manifest["outputs"][key + "_gz"]["path"], str(copy))
+            self.assertIn(f'../final/{copy.name}', html)
+
+        generation = final.resolve()
+        report = (final / "submission-review.tsv").read_bytes()
+        with redirect_stderr(io.StringIO()) as stderr:
+            again = run_pipeline(config, validate=False, gzip=True)
+        self.assertEqual(again.gzip_paths, tuple(copies))
+        self.assertEqual(final.resolve(), generation)
+        self.assertIn("reused", stderr.getvalue())
+        self.assertIn("0 approved, 3 unresolved", stderr.getvalue())
+        approvals = (base / "review.toml").read_text()
+        with (
+            patch("sys.stdin", io.StringIO(approvals)),
+            redirect_stderr(io.StringIO()) as stderr,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(main([*args, "--review-exceptions-stdin"]), 0)
+        self.assertIn("3 approved, 0 unresolved", stderr.getvalue())
+        self.assertEqual(tomllib.loads((final / "submission-decisions.toml").read_text()), tomllib.loads(approvals))
+        self.assertEqual((final / "submission-review.tsv").read_bytes(), report)
+        with redirect_stderr(io.StringIO()) as stderr:
+            rebuilt = run_pipeline(config, validate=False)
+        self.assertIn("0 approved, 3 unresolved", stderr.getvalue())
+        self.assertEqual(rebuilt.gzip_paths, ())
+        self.assertFalse(list(final.glob("*.gz")))
+        manifest = json.loads(rebuilt.manifest_path.read_text())
+        self.assertEqual(manifest["stage_summary"]["ran"], 0)
+        self.assertNotIn("annotation_gz", manifest["outputs"])
+        self.assertNotIn("fasta_gz", manifest["outputs"])
+
+    def test_gzip_still_blocks_on_cached_review_errors(self) -> None:
+        base = copy_review_fixture(self)
+        config = base / "config.toml"
+        out = run_pipeline(config, validate=False)
+        active = out.final.resolve()
+        fasta = base / "input.fa"
+        fasta.write_text(fasta.read_text().rstrip() + "N" * 1000 + "A\n")
+        with self.assertRaisesRegex(MSSPackError, "long_unknown_gap"):
+            run_pipeline(config, validate=False)
+        with (
+            patch("msspack.pipeline.write_candidate_review") as regenerate,
+            patch("msspack.output_state.atomic_gzip_writer") as compress,
+            self.assertRaisesRegex(MSSPackError, "long_unknown_gap"),
+        ):
+            run_pipeline(config, validate=False, gzip=True)
+        regenerate.assert_not_called()
+        compress.assert_not_called()
+        self.assertEqual(out.final.resolve(), active)
+        self.assertFalse(list(out.final.glob("*.gz")))
+
+    def test_gzip_publication_rechecks_copies_and_review_evidence_before_switching(self) -> None:
+        config = copy_review_fixture(self) / "config.toml"
+        out = run_pipeline(config, validate=False)
+        active = out.final.resolve()
+        signatures = output_state._published_signatures
+
+        def damage(directory, sources):
+            checked = signatures(directory, sources)
+            self.assertIsNotNone(checked)
+            (directory / name).write_bytes(b"changed after verification")
+            return checked
+
+        for name in ("Fix.fasta.gz", "submission-review.tsv", "submission-decisions.toml"):
+            with (
+                self.subTest(name=name),
+                patch("msspack.output_state._published_signatures", side_effect=damage),
+                self.assertRaisesRegex(MSSPackError, f"changed.*{name}"),
+            ):
+                run_pipeline(config, validate=False, gzip=True)
+            self.assertEqual(out.final.resolve(), active)
+            self.assertFalse(list(out.final.glob("*.gz")))
+            self.assertEqual(json.loads(out.manifest_path.read_text())["status"], "failed")
+
+    def test_gzip_keeps_official_validation_on_verified_plain_inputs(self) -> None:
+        base = copy_review_fixture(self)
+        config = base / "config.toml"
+        config.write_text(config.read_text().replace("validate_with_parser = false", "validate_with_parser = true")
+                          .replace("validate_with_transchecker = false", "validate_with_transchecker = true"))
+        tools = {}
+        for name in ("parser", "transchecker"):
+            tools[name] = SimpleNamespace(root=base / name, version="fixture")
+            tools[name].root.mkdir()
+
+        def validate(installation, *, ann_path, fasta_path, log_path, **kwargs):
+            self.assertEqual(ann_path.name, "submission.ann.txt")
+            self.assertEqual(fasta_path.name, "submission.fasta")
+            self.assertEqual(ann_path.read_bytes(), (base / "expected.ann.txt").read_bytes())
+            self.assertEqual(fasta_path.read_bytes(), (base / "expected.fasta").read_bytes())
+            log_path.write_text("ok\n")
+            if installation is tools["transchecker"]:
+                kwargs["aa_out"].write_text(">ctg1\nMK\n")
+                kwargs["nuc_out"].write_text(">ctg1\nATGAAATAA\n")
+
+        with (
+            patch("msspack.pipeline.list_installed", return_value={}),
+            patch("msspack.validation.require_installed", return_value=tools),
+            patch("msspack.validation.run_parser", side_effect=validate) as parser,
+            patch("msspack.validation.run_transchecker", side_effect=validate) as checker,
+        ):
+            out = run_pipeline(config, gzip=True)
+            self.assertEqual(len(out.gzip_paths), 2)
+            self.assertCountEqual(out.final.glob("*.gz"), out.gzip_paths)
+            self.assertEqual((out.final / "transChecker.aa.fasta").read_text(), ">ctg1\nMK\n")
+            self.assertEqual(json.loads((out.final / "ddbj-validation-summary.json").read_text())["status"], "passed")
+            run_pipeline(config)
+        parser.assert_called_once()
+        checker.assert_called_once()
+        self.assertFalse(list(out.final.glob("*.gz")))
+
+    def test_gzip_rejects_redirected_project_paths_before_writing(self) -> None:
+        for folder in ("build", "build/Fixture/.msspack-work/final", "build/Fixture/.msspack-generations"):
+            with self.subTest(folder=folder):
+                base = copy_review_fixture(self)
+                target = base / "other"
+                target.mkdir()
+                link = base / folder
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target, target_is_directory=True)
+                with self.assertRaisesRegex(MSSPackError, "symlink"):
+                    run_pipeline(base / "config.toml", validate=False, gzip=True)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(list(target.iterdir()), [])
+                self.assertFalse((base / "build/Fixture/final").exists())
+
     def test_combined_build_preserves_organelle_input_aliased_to_nuclear_output(self) -> None:
         base = copy_review_fixture(self)
         config = base / "config.toml"

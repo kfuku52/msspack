@@ -47,6 +47,10 @@ distinct names such as `out` and `OUT` on case-sensitive macOS volumes.
 In-place transformations still work. For example, `gapjust` can write its
 FASTA and GFF back to their respective input paths.
 
+`msspack internal fasta-to-mss --input genome.fa --output submission.fasta.gz`
+writes a single gzip file with the usual wrapping and `//` terminators. Use a
+direct output path without symlinks. Omit `.gz` for plain text.
+
 `init` and `demo` refuse to overwrite files, including dangling symlinks.
 With `--force` they can replace regular files and symlinks at output filenames
 without following the links. Parent directories may be symlinks. Neither
@@ -697,6 +701,17 @@ Apply only changes agreed for the submission:
   are retained. The default emits coding mRNAs.
 
 ## Outputs and interpretation
+
+`msspack pack --config my_submission.toml --gzip` adds `.ann.txt.gz` and
+`.fasta.gz` copies in `final/` and, when configured, `organelles/final/`.
+Use a direct `project.output_dir` path without symlinks. Built-in review,
+Parser and transChecker still use the plain files. The command prints the two
+plain nuclear paths first, then the gzip paths. Find `annotation_gz` and
+`fasta_gz` under `outputs` and, when applicable, `organelles` in
+`build-manifest.json`. Run `msspack report --config my_submission.toml` to
+refresh the download links.
+A successful `pack` without `--gzip` or `run` publishes only the plain pair
+for each submission it builds.
 
 Paths below are relative to `project.output_dir`:
 

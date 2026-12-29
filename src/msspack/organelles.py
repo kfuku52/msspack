@@ -404,6 +404,7 @@ def _write_report(
 
 def _prepare_organelle_submission(
     config: MSSPackConfig, *, validate: bool, companion: tuple[Path, str] | None, exceptions: ApprovalSnapshot,
+    gzip: bool = False,
 ) -> OrganelleArtifacts:
     if not config.organelles:
         raise MSSPackError("No [[organelles]] inputs configured")
@@ -578,6 +579,7 @@ def _prepare_organelle_submission(
         final = publish_submission(
             root, sorted(path for path in work.iterdir() if path.is_file()),
             check_inputs=candidate.check, expected_digests=candidate.publication_digests(review_path),
+            gzip_sources=(ann, fasta) if gzip else (),
         )
     except BaseException:
         report_submission_review(review_path, review_summary)
@@ -629,5 +631,10 @@ def _prepare_locked(
         write_build_manifest(manifest, payload)
         raise
     publications["organelles"] = publication_state(root, "published")
+    # A standalone rebuild replaces only the organelle pair with plain files.
+    previous = payload.get("organelles")
+    if isinstance(previous, dict):
+        previous.pop("annotation_gz", None)
+        previous.pop("fasta_gz", None)
     write_build_manifest(manifest, payload)
     return artifacts

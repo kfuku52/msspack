@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.8.31 - 2026-12-29
+
+- Add `pack --gzip` to publish `.ann.txt.gz` and `.fasta.gz` copies beside each
+  plain submission pair. Built-in review and DDBJ validation use the plain files.
+- Write gzip when `internal fasta-to-mss --output` names a `.gz` file.
+
 ## 0.8.30 - 2026-12-29
 
 - Fix a Ruff 0.11.0 UP038 warning in DDBJ metadata validation.

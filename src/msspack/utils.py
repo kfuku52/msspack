@@ -16,6 +16,10 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO, Literal, TextIO
 
+SYSTEM_ALIASES = {
+    Path("/") / name: Path("/private") / name for name in ("tmp", "var", "etc")
+} if sys.platform == "darwin" else {}
+
 
 class MSSPackError(RuntimeError):
     """Base exception for msspack errors."""
@@ -121,6 +125,21 @@ def resolve_path(path: Path) -> Path:
 
 def resolve_user_path(value: str | Path) -> Path:
     return resolve_path(expand_user_path(value))
+
+
+def check_gzip_path(path: Path) -> None:
+    """Check the original output path before resolving links or creating parents."""
+    current = Path()
+    for part in path.absolute().parts:
+        # A missing prefix can become traversable when mkdir creates it.
+        if part == "..":
+            current = current.parent
+            continue
+        current /= part
+        if current.is_symlink():
+            if current not in SYSTEM_ALIASES or current.resolve() != SYSTEM_ALIASES[current]:
+                raise MSSPackError(f"Refusing to write gzip output through a symlink: {current}")
+            current = SYSTEM_ALIASES[current]
 
 
 def is_broad_directory(resolved: Path) -> bool:
@@ -383,6 +402,17 @@ def atomic_binary_writer(path: Path, *, overwrite: _Overwrite = "always") -> Ite
     except BaseException:
         temporary_path.unlink(missing_ok=True)
         raise
+
+
+@contextmanager
+def atomic_gzip_writer(path: Path, *, overwrite: _Overwrite = "files") -> Iterator[gzip.GzipFile]:
+    """Close the gzip stream before publishing, omitting the temp name and timestamp."""
+    check_gzip_path(path)
+    _target_mode(path, files_only=True)
+    with atomic_binary_writer(path, overwrite=overwrite) as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=6) as stream:
+            yield stream
+        check_gzip_path(path)
 
 
 def which(command: str) -> str | None:

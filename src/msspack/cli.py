@@ -9,6 +9,7 @@ import sys
 import tomllib
 from functools import partial
 from pathlib import Path
+from typing import TypedDict
 
 from . import __version__
 from .internal_cli import add_internal_parser, handle_internal
@@ -114,6 +115,10 @@ def _build_parser() -> argparse.ArgumentParser:
     no_validate_help = "skip official DDBJ Parser/transChecker only. Built-in submission review always runs."
     pack_parser = subparsers.add_parser("pack", help="build MSS submission files")
     pack_parser.add_argument("--config", required=True, help="config TOML")
+    pack_parser.add_argument(
+        "--gzip", action="store_true",
+        help="publish .ann.txt.gz and .fasta.gz copies alongside the plain submission files",
+    )
     pack_parser.add_argument("--no-validate", action="store_true", help=no_validate_help)
 
     organelle_parser = subparsers.add_parser(
@@ -413,7 +418,15 @@ def _read_approvals() -> dict[str, str]:
     return data["approvals"]
 
 
-def _review_options(args: argparse.Namespace) -> dict[str, dict[str, str]]:
+class _ReviewOptions(TypedDict, total=False):
+    review_exceptions: dict[str, str]
+
+
+class _PackOptions(TypedDict, total=False):
+    gzip: bool
+
+
+def _review_options(args: argparse.Namespace) -> _ReviewOptions:
     if not args.review_exceptions_stdin:
         return {}
     if _redirected_approval_file() is not None:
@@ -427,9 +440,13 @@ def _review_options(args: argparse.Namespace) -> dict[str, dict[str, str]]:
 def _handle_pack(args: argparse.Namespace) -> int:
     from .pipeline import run_pipeline
 
-    outputs = run_pipeline(args.config, validate=not args.no_validate, **_review_options(args))
+    options: _PackOptions = {"gzip": True} if args.gzip else {}
+    outputs = run_pipeline(args.config, validate=not args.no_validate, **options, **_review_options(args))
     print(outputs.ann_path)
     print(outputs.fasta_path)
+    if args.gzip:
+        for path in outputs.gzip_paths:
+            print(path)
     return 0
 
 

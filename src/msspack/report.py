@@ -445,6 +445,14 @@ def _render_summary_cards(report_root: Path, payload: dict[str, Any]) -> str:
             link_targets["annotation"] = str(annotation["path"])
         if isinstance(fasta, dict) and fasta.get("path"):
             link_targets["fasta"] = str(fasta["path"])
+        organelles = payload.get("organelles")
+        for name in ("annotation", "fasta"):
+            key = name + "_gz"
+            compressed = outputs.get(key)
+            if isinstance(compressed, dict) and compressed.get("path"):
+                link_targets[f"{name} (gzip)"] = str(compressed["path"])
+            if isinstance(organelles, dict) and organelles.get(key):
+                link_targets[f"organelle {name} (gzip)"] = str(organelles[key])
         if isinstance(functional_taxonomy, dict) and functional_taxonomy.get("path"):
             link_targets["functional annotation taxonomy"] = str(
                 functional_taxonomy["path"]
