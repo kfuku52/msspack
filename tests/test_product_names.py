@@ -5,6 +5,7 @@ import unittest
 from msspack.product_names import (
     ProductNameContext,
     audit_product_name,
+    cds_product_review_reasons,
     standardize_product_name,
 )
 
@@ -121,6 +122,71 @@ class ProductNameTests(unittest.TestCase):
                 "localization_suffix",
             },
         )
+
+    def test_review_recognizes_identifiers_inside_products(self) -> None:
+        for identifier in ("AtMg00860", "AT2G31720", "Os04g0629400", "SELMODRAFT_444075", "RCOM_0530710"):
+            with self.subTest(identifier=identifier):
+                self.assertEqual(
+                    cds_product_review_reasons(f"protein {identifier}-like"),
+                    ("locus identifier",),
+                )
+        self.assertEqual(cds_product_review_reasons("AF211538_1Avr9"), ("accession prefix",))
+
+    def test_review_explains_suspicious_final_wording(self) -> None:
+        for product, reason in (
+            ("ABC domain-containing protein domain-containing protein", "repeated"),
+            ("ABC domain-containing protein and DEF domain-containing protein", "repeated"),
+            ("kinase-like domain-containing protein", "-like"),
+            ("subunit 8, mitochondrial domain-containing protein", "subunit"),
+            ("subunit 8,mitochondrial domain-containing protein", "subunit"),
+            ("subunit 8 mitochondrial domain-containing protein", "subunit"),
+            ("small ribosomal subunit protein mS35 mitochondrial domain-containing protein", "subunit"),
+            ("small ribosomal subunit protein (mS35), mitochondrial domain-containing protein", "subunit"),
+            ("subunit protein S2, chloroplastic domain-containing protein", "subunit"),
+            ("DNA -binding protein", "hyphen"),
+            ("DNA- binding protein", "hyphen"),
+            ("domain - containing protein", "hyphen"),
+            ("Fe(3+)/Cu(2+)- chelate reductase", "hyphen"),
+            ("Fe(3+)/Cu(2+) -chelate reductase", "hyphen"),
+            ("glyceraldehyde- 3-phosphate dehydrogenase B", "hyphen"),
+            ("glyceraldehyde - 3-phosphate dehydrogenase B", "hyphen"),
+            ("14- 3-3 protein", "hyphen"),
+            ("14 -3-3 protein", "hyphen"),
+            ("membrane proteiny", "typo"),
+            ("Late", "vague"),
+            ("fiber", "vague"),
+            ("kinase; transferase", "semicolon"),
+            ("WD40 domain", "domain"),
+            ("kinase family", "family"),
+            ("ABC superfamily", "family"),
+            ("protein in ABC region", "region"),
+        ):
+            with self.subTest(product=product):
+                (detail,) = cds_product_review_reasons(product)
+                self.assertIn(reason, detail)
+
+    def test_review_leaves_ordinary_names_and_product_assignment_alone(self) -> None:
+        for product in (
+            "hypothetical protein", "domain-containing protein", "kinase domain-containing protein",
+            "ABC domain-containing protein", "small ribosomal subunit protein mS35, mitochondrial",
+            "small ribosomal subunit protein (mS35), mitochondrial",
+            "subunit 8 domain-containing protein", "mitochondrial domain-containing protein",
+            "PF12345 domain-containing protein", "cd12345 domain-containing protein",
+            "late embryogenesis abundant protein", "fiber protein", "alpha- and beta-tubulin",
+            "Fe(3+)/Cu(2+)-chelate reductase",
+            "glyceraldehyde-3-phosphate dehydrogenase B", "14-3-3 protein",
+            "promoter -10", "promoter -10 element binding protein", "alpha- or beta-tubulin",
+            "NADH dehydrogenase subunit 5", "ABC family protein",
+        ):
+            with self.subTest(product=product):
+                self.assertEqual(cds_product_review_reasons(product), ())
+        product = "Nad5"
+        self.assertIn("organellar symbol", cds_product_review_reasons(product)[0])
+        self.assertEqual(cds_product_review_reasons(product, organelle=True), ())
+        self.assertEqual(audit_product_name(product), ())
+        assigned = standardize_product_name(product)
+        self.assertEqual(assigned.product, product)
+        self.assertEqual(assigned.warnings, ())
 
 
 if __name__ == "__main__":

@@ -280,11 +280,15 @@ genbank = "mt.gb"
 
     def test_load_config_rejects_invalid_settings(self) -> None:
         cases = (
+            (self.original[self.original.index("[project.approvals]"):self.original.index("[inputs]")],
+             "approvals = true\n", "project.approvals"),
+            ("[project.approvals]", "[project.approvals]\nshort_cds = 'all'", "exact"),
+            ("[project.approvals]", "[project.approvals]\n" + "a" * 64 + " = ' '", "justification"),
             ('name = "Fixture"\noutput_dir = "build/Fixture"', 'name = "../other"', "project.name"),
             ("", '\n[[organelles]]\nname = "pt"\nfasta = "pt.fa"\n', "organelle"),
             (
-                '[project]\nname = "Fixture"\noutput_dir = "build/Fixture"',
-                'project = "oops"',
+                self.original.split("[inputs]")[0],
+                'project = "oops"\n',
                 "project",
             ),
             ("", '\n[busco]\nauto_lineage = false\nlineage_dataset = ""\n', "lineage_dataset"),

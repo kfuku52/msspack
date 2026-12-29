@@ -1,0 +1,4 @@
+# Only for the synthetic 120-base pair in test_external_tools.
+[approvals]
+757e5a0e4ee2ae0d2fbb31997d11fc6a4a43d428fc73435867c3f73643115edd = "ctg1 is a deliberately short single-gene BUSCO test sequence."
+d6b829ff18c248734cb94964448f254f8a24dd477c66426b9057d3c137542676 = "Fix_gene1 deliberately has identical RNA and coding intervals for the input and processed comparison."

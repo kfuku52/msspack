@@ -16,6 +16,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from msspack.demo import write_demo_dataset  # noqa: E402
@@ -108,8 +109,11 @@ def benchmark(case: str, base: Path, size: int, repeats: int) -> dict[str, objec
         def checksum(result: object) -> str:
             return file_checksum([options.output_path])
     else:
+        from benchmark_reviews import check_pack_review, pack_approvals
+
         # Each repetition uses a fresh output root; no user outputs are removed.
         config_template = (base / "config.toml").read_text(encoding="utf-8")
+        approvals = pack_approvals(base, size)
         run_number = 0
 
         def action() -> object:
@@ -120,10 +124,11 @@ def benchmark(case: str, base: Path, size: int, repeats: int) -> dict[str, objec
                 encoding="utf-8",
             )
             run_number += 1
-            return run_pipeline(config, validate=False)
+            return run_pipeline(config, validate=False, review_exceptions=approvals)
 
         def checksum(result: object) -> str:
             assert isinstance(result, PipelineOutputs)
+            check_pack_review(result.final, approvals)
             return file_checksum([result.ann_path, result.fasta_path])
 
     expected = checksum(action())  # Untimed warmup, including imports and filesystem caches.

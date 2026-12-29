@@ -18,7 +18,12 @@ from typing import ParamSpec, TypeVar
 from .config import WriterConfig, active_writer, writing_config
 from .execution import _fingerprint
 from .manifest_io import read_build_manifest, read_cached_object
-from .utils import MSSPackError, ensure_dir, expand_user_path, try_file_lock
+from .utils import (
+    MSSPackError,
+    ensure_dir,
+    expand_user_path,
+    try_file_lock,
+)
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -188,12 +193,20 @@ def _write_generation(
     }, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def publish_submission(root: Path, files: list[Path]) -> Path:
+def publish_submission(
+    root: Path, files: list[Path], *, check_inputs: Callable[[], None] | None = None,
+) -> Path:
     """Publish a complete directory, keeping older generations available to readers."""
     root = root.resolve()
     writer = active_writer()
-    if writer is not None:
-        writer.check()
+
+    def check() -> None:
+        if writer is not None:
+            writer.check()
+        if check_inputs is not None:
+            check_inputs()
+
+    check()
     generations = ensure_dir(root / ".msspack-generations")
     final = root / "final"
     backup = root / ".msspack-previous-final"
@@ -211,14 +224,14 @@ def publish_submission(root: Path, files: list[Path]) -> Path:
                 and previous.get("sources") == source_signatures):
             published_signatures = _published_signatures(final, source_signatures)
             if published_signatures is not None and previous.get("published") == published_signatures:
+                check()
                 return final
     generation = generations / uuid.uuid4().hex
     generation.mkdir()
     try:
         destination = final if sys.platform == "win32" else generation
         _write_generation(files, source_signatures, generation, destination)
-        if writer is not None:
-            writer.check()
+        check()
         if sys.platform == "win32":
             # Directory renames preserve a complete pair on platforms without symlinks.
             if final.exists():

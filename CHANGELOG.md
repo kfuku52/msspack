@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.8.28 - 2026-12-29
+
+- Expand submission review to cover WGS entries, gaps, CDS lengths and products,
+  transcript and intron evidence, organelle annotations and paired ANN metadata.
+- Require built-in review before publication and standalone validation, including
+  on cache hits and with official tools disabled. Correct invalid files,
+  gaps, dates and failed CDS checks. Every warning needs correction or an exact, justified
+  human decision supplied in the project config or on standard input. Keep
+  the full review and record approvals with each pair.
+- Add opt-in transcript and organelle tRNA edits to a new ANN. Review the
+  results of both preparation commands without blocking further corrections.
+
 ## 0.8.27 - 2026-12-27
 
 - Defer pipeline imports at CLI startup and show the offline demo in `--help`.

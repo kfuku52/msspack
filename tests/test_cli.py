@@ -789,6 +789,21 @@ finally:
             ],
         )
 
+    def test_prepare_console_shows_advisories_and_preserves_edit_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ann = Path(tmp) / "in.ann"
+            out = Path(tmp) / "out.ann"
+            ann.write_text("seq\tsource\t1..9\n\tCDS\t1..9\tlocus_tag\tA\n")
+            result = subprocess.run([
+                sys.executable, "-c", "from msspack.cli import main; raise SystemExit(main())",
+                "prepare-submission", "--ann", str(ann), "--output", str(out), "--omit-redundant-mrna",
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, f"{out}\tomitted_introns=0\tretained_introns=0"
+                             "\tomitted_mrnas=0\tmarked_mrna_ends=0\n")
+            self.assertIn("1 warning (short_cds=1)", result.stderr)
+            self.assertEqual(ann.read_bytes(), out.read_bytes())
+
     def test_validate_requires_file_inputs_before_creating_directories(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()

@@ -4,6 +4,9 @@
 [project]
 name = "MySubmission"
 output_dir = "build/MySubmission"
+# Optional. Copy only individually reviewed IDs and give a reason for each.
+# [project.approvals]
+# <exact-finding-id> = "Reason for accepting this specific warning"
 
 [inputs]
 fasta = "/absolute/path/to/reference.fa"

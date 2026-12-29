@@ -1,0 +1,7 @@
+# Two-gene synthetic benchmark tests only.
+[approvals]
+fe9c37834959377140c286f9d8a6a949dbc4e6a0f7756f18dcd55b7bfaddf60d = "synthetic_NOT_FOR_SUBMISSION: Short entry deliberately retained to exercise compact fixture assembly."
+2c4ef2c8dac8dc9a740ecb32cbe4e7785ac8e021b56b2d3f7b3759cb2d3887c1 = "MSSPACK_TEST_GENE_g0: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+39088040b20fffdc352ea75c063fe10058a1e54a7b0c0bc8dec55d538bb3a3ab = "MSSPACK_TEST_GENE_g1: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+8e59ffdb940926c9aba98cd5d065256e276e70a0b45b9de9ff975d4e67e4a9f0 = "MSSPACK_TEST_GENE_g0: The synthetic benchmark puts a UTR at only one end by design."
+49021494b4ac3b6398a961f56796670450c394b79f3338e0c25cc3b0c049dce9 = "MSSPACK_TEST_GENE_g1: The synthetic benchmark puts a UTR at only one end by design."

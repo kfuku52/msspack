@@ -62,7 +62,11 @@ Look under `msspack-demo/build/MSSPackDemo/` for the results.
 `--db-dir msspack_db` overrides `MSSPACK_DB_DIR`. The relative path keeps the
 database in `msspack-demo/msspack_db/` beside `config.toml`.
 
-`--no-busco` and `--no-validate` skip BUSCO and DDBJ validation. A
+`--no-busco` skips BUSCO. `--no-validate` skips the official DDBJ tools.
+The built-in submission review still runs. Read `final/submission-review.tsv`
+for findings such as short CDSs in the demo. The demo configs include
+`[project.approvals]` with [review decisions](docs/usage.md#review-and-retry)
+only for their own fictional outputs. A
 `BUSCO lineages: missing` message and `not_run` in
 `final/ddbj-validation-summary.json` are expected.
 
@@ -87,8 +91,8 @@ DDBJ Parser and transChecker. BUSCO selects a lineage automatically and may
 download data. Genome BUSCO and functional annotation are off.
 
 For a trial, choose a separate output directory. This command skips BUSCO,
-DDBJ validation and the HTML report but still publishes the MSS pair and
-generates plots.
+the official DDBJ tools and the HTML report. It checks the MSS pair before
+publication and generates plots.
 
 ```bash
 msspack run --config my_submission.toml --no-busco --no-validate --no-report
@@ -263,11 +267,80 @@ stage and `pack` reuse the same normalized, boundary-adjusted intermediates, and
 | `msspack busco --config my_submission.toml` | Compare BUSCO results for input and processed sequences |
 | `msspack pack --config my_submission.toml` | Clean models, run configured annotation, then build and validate the MSS files |
 | `msspack organelles --config my_submission.toml` | Build the separate MISC submission from supplied organelle annotations ([organelle guide](docs/organelles.md)) |
-| `msspack review-submission --ann FILE --output TSV` | Write advisory warnings for an existing MSS annotation |
+| `msspack review-submission --ann FILE [--companion-ann FILE] --output TSV` | Review an MSS annotation and optionally compare a second file from the same assembly |
+| `msspack prepare-submission --ann FILE --output NEW_ANN [edits]` | Apply reviewed transcript or organelle tRNA edits to a new copy of a grouped final ANN |
 | `msspack prepare-update --ann FILE --fasta FILE --mapping TSV --output-dir DIR` | Prepare existing files for an annotation-only update |
 | `msspack validate --ann FILE --fasta FILE` | Validate existing MSS files |
 | `msspack plot --config my_submission.toml` | Render the pipeline Sankey and supporting figures |
 | `msspack report --config my_submission.toml` | Render/reuse plots and write the HTML report |
+
+### Mandatory submission review
+
+`pack`, `run` and `organelles` require the [built-in review](docs/usage.md#submission-review)
+before publication, even with `--no-validate`, disabled tools or a cached
+report. `validate` checks the existing ANN before starting Parser and
+transChecker. Review needs no Java. Counts and the report path go to stderr.
+Builds publish `submission-review.tsv` with each pair. Standalone validation
+writes `validation/review-*/submission-review.tsv` beside the resolved ANN.
+
+**Every unresolved finding stops the command.** Put shared metadata in an
+optional initial `COMMON` header. Group each sequence's ANN rows under one
+local `source` (exactly `1..N` for WGS) and supply a named FASTA record
+containing nucleotide bases. Fix ambiguous rows, empty records, assembly gap
+errors, unreadable CDS locations, invalid `codon_start` qualifiers and invalid
+or repeated `DATE/hold_date` values at source. Warnings about short entries,
+proteins, transcript models, products and metadata need human review. Correct
+the cause or justify each accepted exception individually. The printed
+`submission-decisions.toml` lists IDs by TSV row. Copy the reviewed entries
+into `[project.approvals]` in your config, add a reason for each and retry.
+Builds and `validate --config` use those decisions by default. You can pipe
+an `[approvals]` table to `--review-exceptions-stdin` to replace them for
+one invocation. Only `validate` also accepts direct file redirection.
+See the [review and retry example](docs/usage.md#review-and-retry).
+
+The previous generation of a blocked target stays active. If a later tool or
+publication step fails, stderr identifies the current candidate's review and
+decisions. Published pairs
+retain every TSV row and a record of approved IDs and reasons. Changed files
+can invalidate approvals. Run the official tools separately if skipped.
+
+Review compares Assembly Name, Genome Coverage,
+Sequencing Technology, strain, isolate and hold date across all single-source
+entries in an ANN, including different organelles. Combined builds compare
+the organelle ANN with the published nuclear ANN. For `organelles`, supply
+`--nuclear-annotation FILE` to enable that comparison. Depths may differ.
+Use `review-submission` for a nonblocking diagnostic, adding
+`--companion-ann FILE` to review both files from one assembly in full.
+Supply only verified expectations with
+`--expected-isolate VALUE`, `--expected-strain VALUE` or
+`--expected-hold-date YYYYMMDD`. See [metadata and organelle review](docs/usage.md#metadata-and-organelle-review)
+for supported layouts, warnings and manual corrections. Review leaves the ANN
+and FASTA unchanged.
+
+Both preparation commands review their edited ANN and print a warning summary.
+Neither editing nor diagnostic review grants approval. To see individual
+rows, use `review-submission`
+with a new TSV path. You can prepare a separate ANN from any software's grouped
+MSS output. For example, this command omits introns that match exact mRNA
+or CDS junctions and carry no qualifier beyond `locus_tag`.
+
+```bash
+msspack prepare-submission --ann input.ann.txt --output prepared.ann.txt --omit-redundant-introns
+```
+
+For an organelle tRNA, verify the gene and product against the evidence and
+obtain curator confirmation before using `--simplify-trna-gene ENTRY LOCUS ORIGINAL_GENE`.
+For example, `--simplify-trna-gene cp T1 trnH-GUG` changes only that gene to
+`trnH` without a rebuild. Repeat the flag for each confirmed locus. Verify
+every `note` yourself. The command preserves all notes exactly, including
+mentions of the old name. See the
+[tRNA selection rules](docs/usage.md#simplifying-an-organelle-trna-gene) and
+use `[organelles.trna_overrides]` for corrections that need a rebuild.
+
+See [preparing a reviewed ANN](docs/usage.md#preparing-a-reviewed-ann) for
+conservative mRNA omission, evidence-confirmed partial ends and action counts.
+Diff and re-review the new ANN, then validate it with the original matching
+FASTA. This command leaves pipeline defaults unchanged.
 
 ## Example Outputs
 

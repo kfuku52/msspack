@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import io
+import logging
+import os
+import stat
 import sys
+import tomllib
 from pathlib import Path
 
 from . import __version__
@@ -13,6 +18,7 @@ from .utils import (
     expand_user_path,
     replaceable_file_exists,
     resolve_path,
+    resolve_user_path,
 )
 
 _OFFLINE_DEMO = """\
@@ -104,7 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tools_list = tools_subparsers.add_parser("list", help="show installed DDBJ tools")
     tools_list.add_argument("--cache-dir", help=cache_dir_help)
 
-    no_validate_help = "skip DDBJ validation (Parser/transChecker)"
+    no_validate_help = "skip official DDBJ Parser/transChecker only. Built-in submission review always runs."
     pack_parser = subparsers.add_parser("pack", help="build MSS submission files")
     pack_parser.add_argument("--config", required=True, help="config TOML")
     pack_parser.add_argument("--no-validate", action="store_true", help=no_validate_help)
@@ -117,7 +123,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     organelle_parser.add_argument("--config", required=True, help="config TOML with [[organelles]]")
     organelle_parser.add_argument("--no-validate", action="store_true", help=no_validate_help)
-    organelle_parser.add_argument("--nuclear-annotation", help="check locus tags against an existing nuclear MSS file")
+    organelle_parser.add_argument(
+        "--nuclear-annotation", help="check locus tags and compare metadata with a nuclear ANN",
+    )
 
     run_parser = subparsers.add_parser(
         "run",
@@ -229,22 +237,72 @@ def _build_parser() -> argparse.ArgumentParser:
 
     validate_parser = subparsers.add_parser(
         "validate", help="run DDBJ Parser/transChecker on existing MSS files",
-        description="Run both DDBJ Parser and transChecker even if disabled in the config.",
+        description="Require built-in submission review before running both DDBJ Parser and "
+        "transChecker even if disabled in the config.",
     )
     validate_parser.add_argument(
-        "--config", help="optional TOML for Java, parallelism and tool cache settings"
+        "--config", help="optional TOML for project approvals, Java, parallelism and tool cache settings"
     )
     ann_help = "existing MSS annotation file (.ann.txt)"
     fasta_help = "matching MSS FASTA file"
     validate_parser.add_argument("--ann", required=True, help=ann_help)
     validate_parser.add_argument("--fasta", required=True, help=fasta_help)
 
+    for command in (pack_parser, run_parser, organelle_parser, validate_parser):
+        command.add_argument(
+            "--review-exceptions-stdin", action="store_true",
+            help="Read a TOML [approvals] table in place of the entire [project.approvals] table. "
+            + ("File redirection is supported." if command is validate_parser
+               else "Use a pipe for stdin or put file-based decisions in the config."),
+        )
+
     review_parser = subparsers.add_parser(
         "review-submission", help="write advisory warnings for an existing MSS annotation",
+        description="List all findings for correction. Diagnostics never approve a submission.",
     )
     review_parser.add_argument("--ann", required=True, type=Path, help=ann_help)
     review_parser.add_argument(
+        "--companion-ann", type=Path, metavar="FILE",
+        help="also review a second MSS annotation from the same assembly and compare metadata",
+    )
+    review_parser.add_argument("--expected-isolate", metavar="VALUE", help="check the verified source isolate")
+    review_parser.add_argument("--expected-strain", metavar="VALUE", help="check the verified source strain")
+    review_parser.add_argument(
+        "--expected-hold-date", metavar="YYYYMMDD", help="check a verified hold date in each annotation",
+    )
+    review_parser.add_argument(
         "--output", required=True, type=Path, help="write advisory warnings to a separate TSV file"
+    )
+
+    prepare_parser = subparsers.add_parser(
+        "prepare-submission",
+        help="apply reviewed transcript or organelle tRNA edits to a new MSS annotation",
+        description="Select at least one edit for a grouped final ANN. Review the new file "
+        "and validate it with the original matching FASTA.",
+    )
+    prepare_parser.add_argument("--ann", required=True, metavar="FILE", help=ann_help)
+    prepare_parser.add_argument(
+        "--output", required=True, metavar="NEW_ANN", help="new annotation path (must not exist)",
+    )
+    prepare_parser.add_argument(
+        "--omit-redundant-introns", action="store_true",
+        help="omit locus_tag-only introns matching an exact mRNA or CDS junction",
+    )
+    prepare_parser.add_argument(
+        "--omit-redundant-mrna", action="store_true",
+        help="omit unmarked mRNAs fully represented by their CDS, keeping those with "
+        "a product qualifier or an explicit partial-end selection",
+    )
+    prepare_parser.add_argument(
+        "--mark-mrna-partial", metavar=("ENTRY", "LOCUS", "END"), nargs=3, action="append",
+        default=[], help="confirm evidence for a partial mRNA end shared with the CDS "
+        "(5, 3 or both, biological orientation). Repeat for additional selections.",
+    )
+    prepare_parser.add_argument(
+        "--simplify-trna-gene", metavar=("ENTRY", "LOCUS", "ORIGINAL_GENE"), nargs=3,
+        action="append", default=[], help="remove the triplet suffix from one curator-confirmed "
+        "organelle tRNA gene by exact entry, locus_tag and current gene (e.g. trnH-GUG). "
+        "Verify notes separately. They are preserved verbatim. Repeat for additional selections.",
     )
 
     update_parser = subparsers.add_parser(
@@ -335,10 +393,40 @@ def _handle_tools(args: argparse.Namespace) -> int:
     raise MSSPackError(f"Unsupported tools command: {args.tools_command}")
 
 
+def _review_options(args: argparse.Namespace) -> dict[str, dict[str, str]]:
+    if not args.review_exceptions_stdin:
+        return {}
+    try:
+        info = os.fstat(sys.stdin.fileno())
+    except io.UnsupportedOperation:
+        info = None  # An in-memory stream has no underlying file.
+    if info is not None and stat.S_ISREG(info.st_mode):
+        # A build has many writers, including external programs. Only standalone
+        # validation has a bounded set of destinations we can check by identity.
+        if args.command != "validate":
+            raise MSSPackError(
+                "Cannot protect a redirected approval file from build outputs. "
+                "Put the reviewed IDs and reasons in [project.approvals] or supply a pipe."
+            )
+        from .validation import ValidationArtifacts, check_validation_outputs
+
+        artifacts = ValidationArtifacts.for_existing_submission(
+            ann_path=resolve_user_path(args.ann), fasta_path=resolve_user_path(args.fasta),
+        )
+        check_validation_outputs(artifacts, redirected_input=info)
+    try:
+        data = tomllib.loads(sys.stdin.read())
+    except (OSError, ValueError, OverflowError, RecursionError) as exc:
+        raise MSSPackError(f"Cannot read review exceptions from stdin: {exc}") from exc
+    if set(data) != {"approvals"} or not isinstance(data["approvals"], dict):
+        raise MSSPackError("Expected only an [approvals] table on stdin")
+    return {"review_exceptions": data["approvals"]}
+
+
 def _handle_pack(args: argparse.Namespace) -> int:
     from .pipeline import run_pipeline
 
-    outputs = run_pipeline(args.config, validate=not args.no_validate)
+    outputs = run_pipeline(args.config, validate=not args.no_validate, **_review_options(args))
     print(outputs.ann_path)
     print(outputs.fasta_path)
     return 0
@@ -348,7 +436,7 @@ def _handle_organelles(args: argparse.Namespace) -> int:
     from .organelles import prepare_organelles
 
     outputs = prepare_organelles(args.config, validate=not args.no_validate,
-                                nuclear_annotation=args.nuclear_annotation)
+                                nuclear_annotation=args.nuclear_annotation, **_review_options(args))
     print(outputs.ann_path)
     print(outputs.fasta_path)
     print(outputs.summary_path)
@@ -367,6 +455,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         run_busco=not args.no_busco,
         validate=not args.no_validate,
         write_report=not args.no_report,
+        **_review_options(args),
     )
     print(render_database_status(artifacts.database_status))
     print(artifacts.pipeline.ann_path)
@@ -458,6 +547,7 @@ def _handle_validate(args: argparse.Namespace) -> int:
         config_file=args.config,
         ann_path=args.ann,
         fasta_path=args.fasta,
+        **_review_options(args),
     )
     for path in outputs.values():
         print(path)
@@ -484,10 +574,37 @@ def _handle_review_submission(args: argparse.Namespace) -> int:
 
     output = expand_user_path(args.output)
     annotation = expand_user_path(args.ann)
+    companion = expand_user_path(args.companion_ann) if args.companion_ann is not None else None
     check_symlink_loop(annotation)
+    if companion is not None:
+        check_symlink_loop(companion)
     check_symlink_loop(output)
-    count = write_submission_review(annotation, output)
+    count = write_submission_review(
+        annotation, output, companion_ann=companion, require_source=True, expected_isolate=args.expected_isolate,
+        expected_strain=args.expected_strain, expected_hold_date=args.expected_hold_date,
+    )
     print(f"{output}\t{count} warnings")
+    return 0
+
+
+def _handle_prepare_submission(args: argparse.Namespace) -> int:
+    from .submission_prepare import prepare_submission
+
+    output = expand_user_path(args.output)
+    counts = prepare_submission(
+        expand_user_path(args.ann), output,
+        omit_redundant_introns=args.omit_redundant_introns,
+        omit_redundant_mrna=args.omit_redundant_mrna,
+        mark_mrna_partial=args.mark_mrna_partial,
+        simplify_trna_gene=args.simplify_trna_gene,
+    )
+    summary = (
+        f"{output}\tomitted_introns={counts.omitted_introns}\tretained_introns={counts.retained_introns}"
+        f"\tomitted_mrnas={counts.omitted_mrnas}\tmarked_mrna_ends={counts.marked_mrna_ends}"
+    )
+    if args.simplify_trna_gene:
+        summary += f"\tsimplified_trna_genes={counts.simplified_trna_genes}"
+    print(summary)
     return 0
 
 
@@ -506,6 +623,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         "busco": _handle_busco,
         "validate": _handle_validate,
         "review-submission": _handle_review_submission,
+        "prepare-submission": _handle_prepare_submission,
         "prepare-update": _handle_prepare_update,
         "internal": handle_internal,
     }
@@ -518,6 +636,15 @@ def _dispatch(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    # The console shows informational edit summaries. Callers embedding the CLI
+    # with an argument list retain their own logging configuration.
+    console = argv is None and args.command in {"prepare-submission", "prepare-update"}
+    if console:
+        logger = logging.getLogger("msspack.submission_checks")
+        previous_level = logger.level
+        handler = logging.StreamHandler()
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
     try:
         return _dispatch(args)
     except MSSPackError as exc:
@@ -526,6 +653,10 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if console:
+            logger.removeHandler(handler)
+            logger.setLevel(previous_level)
 
 
 if __name__ == "__main__":  # pragma: no cover

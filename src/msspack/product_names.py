@@ -204,6 +204,38 @@ _RESIDUAL_AUDITS = (
 )
 
 
+# These checks apply only to final MSS products, independently of name assignment.
+_CDS_PRODUCT_REVIEW = (
+    ("locus identifier", re.compile(r"\b(?:at[1-5mc]g\d{5}|(?:loc_)?os\d{2}g\d{7}|[a-z][a-z0-9]+_\d{5,})\b")),
+    ("accession prefix", re.compile(r"\b(?:[a-z]\d{5}|[a-z]{2}\d{6}|[a-z]{3}\d{5})(?:\.\d+)?_")),
+    ("repeated domain-containing protein", re.compile(r"\bdomain-containing protein\b.*\bdomain-containing protein\b")),
+    ("-like domain-containing protein", re.compile(r"-like domain-containing protein\b")),
+    ("subunit and localization used as a domain", re.compile(
+        r"\bsubunit(?: [\w()-]+)+(?:, ?| )"
+        r"(?:mitochondrial|chloroplastic|plastidial) domain-containing protein\b"
+    )),
+    # A number after " -" can be negative ("promoter -10") or part of a compound ("14 -3-3").
+    ("broken hyphen spacing", re.compile(
+        r"[\w)](?: -(?:[a-z]| [a-z0-9]|\d+-[a-z0-9])|- (?!and\b|or\b)[a-z0-9])"
+    )),
+    ("possible typo 'proteiny'", re.compile(r"\bproteiny\b")),
+    ("vague product", re.compile(r"^(?:late|fiber)$")),
+    ("semicolon", re.compile(r";")),
+    ("ends with a domain or family label", re.compile(r"\b(?:domain|family|superfamily)$")),
+    ("ends with a region description", re.compile(r"\bin [\w-]+ region$")),
+)
+_ORGANELLAR_SYMBOL = re.compile(r"\b(?:nad[1-9]|nad4l|cox[1-3]|cob|atp[4689]|rbcl|matk|ps[ab][a-z]|ndh[a-k])\b")
+
+
+def cds_product_review_reasons(product: str, *, organelle: bool = False) -> tuple[str, ...]:
+    """Describe possible naming problems without standardizing the submitted product."""
+    value = " ".join(product.casefold().split())
+    reasons = [reason for reason, pattern in _CDS_PRODUCT_REVIEW if pattern.search(value)]
+    if not organelle and _ORGANELLAR_SYMBOL.search(value):
+        reasons.append("organellar symbol without an organelle qualifier")
+    return tuple(reasons)
+
+
 @dataclass(frozen=True)
 class ProductNameContext:
     domain: str = ""
@@ -818,5 +850,6 @@ __all__ = [
     "ProductNameContext",
     "ProductNameStandardization",
     "audit_product_name",
+    "cds_product_review_reasons",
     "standardize_product_name",
 ]

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from unittest.mock import patch
 from msspack.cli import main
 from msspack.config import load_config
 from msspack.demo import DEMO_FILENAMES, write_demo_dataset
+from msspack.fasta import iter_fasta
 from msspack.pipeline import run_pipeline
 from msspack.report import run_html_report
 from msspack.utils import MSSPackError
@@ -215,6 +217,44 @@ class DemoDatasetTests(unittest.TestCase):
                     self.assertIn('scope="rowgroup" rowspan="2"', table)
                     self.assertIn("18.review-submission", table)
                     self.assertIn("No metrics recorded", table)
+
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
+    def test_exact_demo_reviews_cover_core_and_five_local_reference_hits(self) -> None:
+        destination = write_demo_dataset(Path(self.enterContext(tempfile.TemporaryDirectory())) / "demo")
+        reference = {r.sequence: r for r in iter_fasta(destination / "reference.faa")}
+
+        def mock_search(args, **kwargs):
+            if args[1] == "makedb":
+                Path(args[args.index("--db") + 1] + ".dmnd").touch()
+                return
+            hits = []
+            if "--id" not in args:  # No close-family peers in this synthetic case.
+                for query in iter_fasta(Path(args[args.index("--query") + 1])):
+                    if query.sequence in reference:
+                        ref = reference[query.sequence]
+                        hits.append(
+                            f"{query.id}\t{ref.id}\t100\t{len(query.sequence)}\t{len(ref.sequence)}\t100\t100\t1e-50"
+                            f"\t300\t{ref.description}\n"
+                        )
+                self.assertEqual(len(hits), 5)
+            Path(args[args.index("--out") + 1]).write_text("".join(hits))
+
+        core = run_pipeline(destination / "config.toml", validate=False)
+        with (
+            patch("msspack.functional_annotation.run_command", mock_search),
+            patch("msspack.annotation_consistency.run_command", mock_search),
+            patch("msspack.annotation_consistency._diamond_version", return_value="test"),
+        ):
+            functional = run_pipeline(destination / "config.functional.toml", validate=False)
+        recorded = {}
+        for result, count, name in ((core, 13, "config.toml"), (functional, 14, "config.functional.toml")):
+            audit = tomllib.loads((result.final / "submission-decisions.toml").read_text())
+            self.assertEqual(len(audit["approvals"]), count)
+            self.assertTrue(all(audit["approvals"].values()))
+            self.assertEqual(audit["approvals"], load_config(destination / name).project.approvals)
+            recorded.update(audit["approvals"])
+        self.assertEqual(len(recorded), 27)
+        self.assertEqual(recorded, tomllib.loads((destination / "review.toml").read_text())["approvals"])
 
     def test_functional_config_uses_only_the_local_reference(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

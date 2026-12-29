@@ -13,6 +13,7 @@ from pathlib import Path
 
 from Bio.SeqFeature import ExactPosition, Location
 
+from .submission_checks import report_edits, review_edits
 from .utils import MSSPackError
 
 
@@ -251,6 +252,8 @@ def prepare_update(
         sequences = _rewrite_fasta(fasta_path, stage / "update.fasta", mapping)
         if any(sequences[entry]["length"] != length for entry, length in lengths.items()):
             raise MSSPackError("Annotation source lengths and FASTA lengths differ")
+        with (stage / "update.ann.txt").open(encoding="utf-8") as prepared:
+            findings = review_edits(prepared)
         manifest = {
             "annotation_input": str(ann_path.resolve()),
             "fasta_input": str(fasta_path.resolve()),
@@ -267,4 +270,5 @@ def prepare_update(
         )
         _check_output_available(output_dir)
         stage.rename(output_dir)
+    report_edits(output_dir / "update.ann.txt", findings)
     return output_dir

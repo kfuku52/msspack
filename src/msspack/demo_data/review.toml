@@ -1,0 +1,33 @@
+# Fictional demo outputs only. Never use these for submission.
+[approvals]
+
+# MSSPackDemo
+4058eaa573af05d017aa408553237ae0a1f242b4bff7b00e82805927ab597c1c = "MSSPACK_TEST_GENE_0001: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+d7f5d168602d2313b94802e16277b4ef43ab81a4c2b20435003aaab1206c444d = "MSSPACK_TEST_GENE_0002: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+5a2a195636fda48758fcbd526dd5476526350e1f646e25f57912715696ceb024 = "MSSPACK_TEST_GENE_0003: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+4942c935f69afd684936dd1f9d7923e6a5845d55281a993135bff10157a227b1 = "MSSPACK_TEST_CONTIG_004: Short entry deliberately retained to exercise compact fixture assembly."
+df6a3c28300ba4d7534420a6194d1944c748ffd1a8cbc11d53ef4e920c5abff3 = "MSSPACK_TEST_GENE_0004: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+2c069df5dfcfa60a55be1a5c5cda4bc7c7b05f66964593867beabd273d6d9382 = "MSSPACK_TEST_GENE_0005: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+e2eb320a508eb500c2b0d079dedc2e2aec8ad2069a041a17338b925810d1f841 = "MSSPACK_TEST_CONTIG_006: Short entry deliberately retained to exercise compact fixture assembly."
+84ff27f61c7919e1e1615c9f902b12ba056e2b3eace8ac2220540c22b3bd208b = "MSSPACK_TEST_GENE_0006: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+a62535fe46c239517a0936f7346d0d853474fc700e5fa1bf9236e93334e471d0 = "MSSPACK_TEST_GENE_0008: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+50b1e7a3057b5d937318f2577de6dc6d9e67b448ee8b74a9ffecfb7024c81cb5 = "MSSPACK_TEST_CONTIG_008: Short entry deliberately retained to exercise compact fixture assembly."
+13ad54425342819f7f31307a9e075ad908d12ac017fdf4f9af2fbc5906477efa = "MSSPACK_TEST_GENE_0009: Intentional miniature partial model exercises frame correction."
+f56f465aafba9b64a1d2351ad89402132ae19f0f6f318d20829ff1ee7fa0bc64 = "MSSPACK_TEST_GENE_0009: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+366b5eb88c04b17bb5ce71df8267ef2042808ce0894914596d13a7eed28b7fea = "MSSPACK_TEST_CONTIG_009: Short entry deliberately retained to exercise compact fixture assembly."
+
+# MSSPackDemoFunctional
+4848de88e1dd22a4c0a81f03a70678b6826fb2dec2625efd5d2f760105a857ec = "MSSPACK_TEST_GENE_0001: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+84a68846321c1c139d1fe3e917491c63ff8d180c111c898b87013023fd5396e1 = "MSSPACK_TEST_GENE_0002: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+13db5316eac377996b9c334036dee2b7ab9dea84b97b8d9e8bfcc6cd1277b91b = "MSSPACK_TEST_GENE_0003: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+52f0325561e58cc66463d63286828faa0da31238c870c9553df7d2feee3293c5 = "MSSPACK_TEST_CONTIG_004: Short entry deliberately retained to exercise compact fixture assembly."
+7313a60bac5d9bcd604a25ac2149a6c515641ff52e09ca116ad9d0964a1337ff = "MSSPACK_TEST_GENE_0004: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+78f0d2e15c551087bca85c5bf6dbee0cda5a474ae303caa1a784e37f979c1a5e = "MSSPACK_TEST_GENE_0005: Retain the exact ClfA-like description to illustrate local reference transfer."
+ea1b086a6d161e79454c0200b11655036da68f2e178525135a2ba6c926b9a511 = "MSSPACK_TEST_GENE_0005: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+4030f8df1a464b7c113bc4dcdc8e243047a035d9177a6c139c51872ef89ee2d3 = "MSSPACK_TEST_CONTIG_006: Short entry deliberately retained to exercise compact fixture assembly."
+06a2e4a93944267ef4f4e37c008cb6ddb236543db2cb6e77c13e3d197c45c8c5 = "MSSPACK_TEST_GENE_0006: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+686521e32e1db84946d51f184cdb53a60c405c2212b26f487bfb79d761bdab5b = "MSSPACK_TEST_GENE_0008: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+e1083263f3b4431ea8791588f4b76c1b74552e3f31b435bfe615e825dfed4ae3 = "MSSPACK_TEST_CONTIG_008: Short entry deliberately retained to exercise compact fixture assembly."
+535765cdacd1ae0031dadde6350cc394302d52000987cbebca26842b9a0efc78 = "MSSPACK_TEST_GENE_0009: Intentional miniature partial model exercises frame correction."
+c063a58f070673e48f28f137bb4a312a7b094ca37d81976c58ca0b129e42519d = "MSSPACK_TEST_GENE_0009: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
+1e0c1d83115fcd1091946667f0d997da1685e0b93fa7fe1d616b7e8fcf9478d3 = "MSSPACK_TEST_CONTIG_009: Short entry deliberately retained to exercise compact fixture assembly."

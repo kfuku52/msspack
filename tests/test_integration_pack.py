@@ -1,25 +1,328 @@
+import io
 import json
 import os
 import shutil
 import tempfile
+import tomllib
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from fixture_reviews import cached_report, copy_review_fixture, include_fixture_variants
+from msspack.cli import main
 from msspack.databases import CDD_DATA_FILES
 from msspack.functional_annotation import write_empty_cdd_results
 from msspack.pipeline import run_pipeline
 from msspack.pipeline_plots import run_pipeline_plots
 from msspack.utils import MSSPackError
+from msspack.validation import run_validation
 
 
 @patch.dict("os.environ", MSSPACK_DB_DIR="")
 class IntegrationPackTests(unittest.TestCase):
+    def test_combined_build_preserves_organelle_input_aliased_to_nuclear_output(self) -> None:
+        base = copy_review_fixture(self)
+        config = base / "config.toml"
+        out = run_pipeline(config, validate=False)
+        active = out.final.resolve()
+        before = {p.name: p.read_bytes() for p in active.iterdir()}
+        with config.open("a") as handle:
+            handle.write('\n[[organelles]]\nname = "mt"\norganelle = "mitochondrion"\nfasta = "mt.fa"\n')
+        source = base / "mt.fa"
+        data = b">mt\nACGT\n"
+        for name in ("Fix.ann.txt", "Fix.fasta", "ddbj-validation-summary.json"):
+            target = out.root / ".msspack-work/final" / name
+            target.unlink()
+            target.write_bytes(data)
+            source.symlink_to(target)
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(MSSPackError, f"overwrite.*{name}"):
+                    run_pipeline(config, validate=False)
+                self.assertEqual(source.read_bytes(), data)
+                self.assertEqual(out.final.resolve(), active)
+                self.assertEqual({p.name: p.read_bytes() for p in active.iterdir()}, before)
+            source.unlink()
+
+    def test_absolute_tmp_build_checks_enabled_validation_paths(self) -> None:
+        temp = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(dir=temp)))
+        shutil.copytree(Path(__file__).parent / "fixtures/minimal_pack", base, dirs_exist_ok=True)
+        config = base / "config.toml"
+        root = temp / base.name / "build"
+        config.write_text(config.read_text().replace("build/Fixture", str(root)).replace(
+            "validate_with_parser = false", "validate_with_parser = true",
+        ))
+        tool = SimpleNamespace(version="1", root=base / "parser")
+        tool.root.mkdir()
+
+        def parser(*args, **kwargs):
+            kwargs["log_path"].write_text("ok")
+
+        with (
+            patch("msspack.pipeline.list_installed", return_value={}),
+            patch("msspack.validation.require_installed", return_value={"parser": tool}),
+            patch("msspack.validation.run_parser", side_effect=parser) as run,
+        ):
+            out = run_pipeline(config)
+        run.assert_called_once()
+        self.assertTrue(out.final.samefile(root / "final"))
+        self.assertEqual(json.loads((out.final / "ddbj-validation-summary.json").read_text())["status"], "passed")
+
+    def test_exact_approvals_required_again_on_cache_hits_and_after_revocation(self) -> None:
+        base = copy_review_fixture(self, approvals=False)
+        config = base / "config.toml"
+        review = base / "review.toml"
+        root = base / "build/Fixture"
+        final = root / "final"
+        args = ["--config", str(config), "--no-validate"]
+        with redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main(["pack", *args]), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("3 unresolved", stderr.getvalue())
+        self.assertIn("--review-exceptions-stdin", stderr.getvalue())
+        self.assertFalse(final.exists())
+        candidate = cached_report(root).parent
+        report = (candidate / "submission-review.tsv").read_bytes()
+        decisions = "submission-decisions.toml"
+        original = review.read_text()
+        approved = tomllib.loads(original)["approvals"]
+        self.assertEqual(len(approved), 3)
+        template = tomllib.loads((candidate / decisions).read_text())["approvals"]
+        self.assertEqual(template, dict.fromkeys(approved, ""))
+        with patch("msspack.pipeline.write_candidate_review") as regenerate:
+            with redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
+                with patch("sys.stdin", io.StringIO(original)):
+                    self.assertEqual(main(["run", *args, "--no-busco", "--review-exceptions-stdin"]), 0)
+            self.assertIn("reused", stderr.getvalue())
+            self.assertIn("3 approved, 0 unresolved", stderr.getvalue())
+            active = final.resolve()
+            old_audit = (final / decisions).read_bytes()
+            self.assertEqual(tomllib.loads(old_audit.decode())["approvals"], approved)
+            self.assertEqual(review.read_text(), original)
+
+            review.write_text(original.rsplit("\n", 2)[0] + "\n")
+            with self.assertRaisesRegex(MSSPackError, "reused.*2 approved, 1 unresolved"):
+                run_pipeline(config, validate=True, review_exceptions=tomllib.loads(review.read_text())["approvals"])
+            self.assertEqual(final.resolve(), active)
+            self.assertEqual((final / decisions).read_bytes(), old_audit)
+            self.assertEqual((candidate / "submission-review.tsv").read_bytes(), report)
+            review.write_text("[approvals]\n")
+            with redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
+                with patch("sys.stdin", io.StringIO(review.read_text())):
+                    self.assertEqual(main(["pack", *args, "--review-exceptions-stdin"]), 1)
+            self.assertIn("0 approved, 3 unresolved", stderr.getvalue())
+            self.assertEqual(final.resolve(), active)
+            review.write_text(original.replace("Short entry", "Compact entry"))
+            run_pipeline(config, validate=False, review_exceptions=tomllib.loads(review.read_text())["approvals"])
+            self.assertIn("Compact entry", (final / decisions).read_text())
+            self.assertNotEqual((final / decisions).read_bytes(), old_audit)
+            self.assertEqual((final / "submission-review.tsv").read_bytes(), report)
+            regenerate.assert_not_called()
+
+    def test_build_decisions_use_config_or_pipe_without_owning_a_redirected_file(self) -> None:
+        base = copy_review_fixture(self, approvals=False)
+        config = base / "config.toml"
+        args = ["--config", str(config), "--no-validate", "--review-exceptions-stdin"]
+        target = base / "build/Fixture/.msspack-work/final/ddbj-validation-summary.json"
+        target.parent.mkdir(parents=True)
+        data = (base / "review.toml").read_bytes()
+        target.write_bytes(data)
+        reviewed = base / "reviewed.toml"
+        reviewed.symlink_to(target)
+        before = set(base.rglob("*"))
+        for command in ("pack", "run", "organelles"):
+            with (
+                self.subTest(command=command), reviewed.open() as stream, patch("sys.stdin", stream),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(main([command, *args]), 1)
+                self.assertIn("[project.approvals]", err.getvalue())
+                self.assertEqual(reviewed.read_bytes(), data)
+                self.assertEqual(set(base.rglob("*")), before)
+        reviewed.unlink()
+        target.unlink()
+        reader, writer = os.pipe()
+        with os.fdopen(reader) as stream, patch("sys.stdin", stream):
+            with os.fdopen(writer, "wb") as output:
+                output.write(data)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main(["pack", *args]), 0)
+                self.assertIn("3 approved, 0 unresolved", err.getvalue())
+        audit = base / "build/Fixture/final/submission-decisions.toml"
+        self.assertEqual(tomllib.loads(audit.read_text()), tomllib.loads(data.decode()))
+
+    def test_inline_approvals_can_be_overridden_and_revoked_without_losing_evidence(self) -> None:
+        base = copy_review_fixture(self)
+        config = base / "config.toml"
+        original = config.read_text()
+        out = run_pipeline(config, validate=False)
+        active = out.final.resolve()
+        before = {p.name: p.read_bytes() for p in active.iterdir()}
+        args = ["pack", "--config", str(config), "--no-validate"]
+        with patch("sys.stdin", io.StringIO("[approvals]\n")), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main([*args, "--review-exceptions-stdin"]), 1)
+        self.assertIn("reused", err.getvalue())
+        self.assertIn("0 approved, 3 unresolved", err.getvalue())
+        self.assertEqual(config.read_text(), original)
+        key = next(iter(tomllib.loads(original)["project"]["approvals"]))
+        config.write_text("".join(line for line in original.splitlines(True) if not line.startswith(key)))
+        with self.assertRaisesRegex(MSSPackError, "2 approved, 1 unresolved"):
+            run_pipeline(config, validate=False)
+        pending = cached_report(out.root).with_name("submission-decisions.toml")
+        self.assertEqual(tomllib.loads(pending.read_text())["approvals"][key], "")
+        self.assertEqual(out.final.resolve(), active)
+        self.assertEqual({p.name: p.read_bytes() for p in active.iterdir()}, before)
+
+    def test_changed_approval_during_validation_and_redirected_outputs_cannot_publish(self) -> None:
+        base = copy_review_fixture(self)
+        config, review = base / "config.toml", base / "review.toml"
+        out = run_pipeline(config, validate=False)
+        active = out.final.resolve()
+        original = review.read_text()
+        audit = cached_report(out.root).with_name("submission-decisions.toml")
+        with self.assertRaisesRegex(MSSPackError, "mapping"):
+            run_pipeline(config, validate=False, review_exceptions=audit)
+        audit.unlink()
+        audit.symlink_to(review)
+        approvals = tomllib.loads(original)["approvals"]
+        run_pipeline(config, validate=False, review_exceptions=approvals)
+        self.assertTrue(audit.is_symlink())
+        self.assertEqual(review.read_text(), original)
+
+        def revoke(**kwargs):
+            result = run_validation(**kwargs)
+            approvals.clear()
+            return result
+
+        with patch("msspack.pipeline.run_validation", side_effect=revoke):
+            with self.assertRaisesRegex(MSSPackError, "exceptions changed"):
+                run_pipeline(config, review_exceptions=approvals)
+        self.assertEqual(out.final.resolve(), active)
+
+    def test_redirected_validation_log_cannot_truncate_approvals_or_start_either_tool(self) -> None:
+        base = copy_review_fixture(self)
+        config, review = base / "config.toml", base / "review.toml"
+        out = run_pipeline(config, validate=False)
+        previous = out.final.resolve()
+        before = {p.name: p.read_bytes() for p in previous.iterdir()}
+        approvals = review.read_bytes()
+        config.write_text(config.read_text().replace(
+            "validate_with_parser = false", "validate_with_parser = true",
+        ).replace("validate_with_transchecker = false", "validate_with_transchecker = true"))
+        for name in ("parser.log", "transchecker.log"):
+            with (
+                self.subTest(name=name),
+                patch("msspack.pipeline.list_installed") as lookup,
+                patch("msspack.pipeline.run_validation") as validate,
+            ):
+                redirected = out.logs / name
+                redirected.symlink_to(review)
+                with self.assertRaisesRegex(MSSPackError, name):
+                    run_pipeline(config)
+                lookup.assert_not_called()
+                validate.assert_not_called()
+                self.assertTrue(redirected.is_symlink())
+                self.assertEqual(review.read_bytes(), approvals)
+                self.assertEqual(out.final.resolve(), previous)
+                self.assertEqual({p.name: p.read_bytes() for p in previous.iterdir()}, before)
+                redirected.unlink()
+
+    def test_completed_review_identifies_current_attempt_when_later_steps_fail(self) -> None:
+        base = copy_review_fixture(self)
+        config = base / "config.toml"
+        out = run_pipeline(config, validate=False)
+        active = out.final.resolve()
+        before = {path.name: path.read_bytes() for path in active.iterdir()}
+        reports = {cached_report(out.root)}
+        config.write_text(config.read_text().replace("validate_with_parser = false", "validate_with_parser = true"))
+        stdin = (base / "review.toml").read_text().replace("Short entry", "Compact entry")
+        for failing_step, reused, flags in (
+            ("list_installed", False, []),
+            ("list_installed", True, ["--review-exceptions-stdin"]),
+            ("publish_submission", True, ["--no-validate"]),
+        ):
+            with (
+                self.subTest(step=failing_step, reused=reused),
+                patch("sys.stdin", io.StringIO(stdin)),
+                patch(f"msspack.pipeline.{failing_step}", side_effect=MSSPackError("injected failure")) as fail,
+                redirect_stdout(io.StringIO()) as stdout,
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                self.assertEqual(main(["pack", "--config", str(config), *flags]), 1)
+                fail.assert_called_once()
+                self.assertEqual(stdout.getvalue(), "")
+                message = stderr.getvalue()
+                self.assertIn("injected failure", message)
+                self.assertEqual(message.count("0 errors, 3 warnings (3 approved, 0 unresolved)"), 1)
+                self.assertEqual("review (reused)" in message, reused)
+                report = cached_report(out.root)
+                self.assertNotIn(report, reports)
+                reports.add(report)
+                audit = report.with_name("submission-decisions.toml")
+                self.assertIn(str(report), message)
+                self.assertIn(str(audit), message)
+                self.assertEqual(report.read_bytes(), before[report.name])
+                expected = stdin if "--review-exceptions-stdin" in flags else (base / "review.toml").read_text()
+                self.assertEqual(tomllib.loads(audit.read_text()), tomllib.loads(expected))
+                self.assertEqual(out.final.resolve(), active)
+                self.assertEqual({path.name: path.read_bytes() for path in active.iterdir()}, before)
+
+    def test_review_enforced_on_cached_failure_and_reported_on_cached_success(self) -> None:
+        fixture = Path(__file__).resolve().parent / "fixtures/minimal_pack"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "input"
+            shutil.copytree(fixture, base)
+            config = base / "config.toml"
+            outputs = run_pipeline(config, validate=False)
+            active = outputs.final.resolve()
+            review = outputs.final / "submission-review.tsv"
+            original = review.read_bytes()
+            args = ["pack", "--config", str(config), "--no-validate"]
+            with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(main(args), 0)
+            self.assertEqual(stdout.getvalue().splitlines(), [str(outputs.ann_path), str(outputs.fasta_path)])
+            self.assertIn("reused", stderr.getvalue())
+            self.assertIn(f"0 errors, {len(original.splitlines()) - 1} warnings", stderr.getvalue())
+            self.assertIn(str(review), stderr.getvalue())
+            self.assertEqual(outputs.final.resolve(), active)
+
+            fasta = base / "input.fa"
+            source = fasta.read_text()
+            fasta.write_text(source.rstrip() + "N" * 1000 + "A\n")
+            with patch("msspack.pipeline.run_validation") as official:
+                with redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(main(args), 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("long_unknown_gap", stderr.getvalue())
+                candidate = cached_report(outputs.root)
+                self.assertIn(str(candidate), stderr.getvalue())
+                self.assertIn("long_unknown_gap", candidate.read_text())
+                with patch("msspack.pipeline.write_candidate_review") as regenerate:
+                    with self.assertRaisesRegex(MSSPackError, "long_unknown_gap"):
+                        run_pipeline(config, validate=True)  # Both tools disabled in this config.
+                    with redirect_stderr(io.StringIO()) as stderr:
+                        self.assertEqual(main(["run", *args[1:], "--no-busco"]), 1)
+                    self.assertIn("long_unknown_gap", stderr.getvalue())
+                    regenerate.assert_not_called()
+                official.assert_not_called()
+            manifest = json.loads(outputs.manifest_path.read_text())
+            self.assertEqual(manifest["publications"]["nuclear"]["status"], "failed")
+            self.assertEqual(manifest["stage_summary"]["ran"], 0)
+            self.assertEqual(outputs.final.resolve(), active)
+            self.assertEqual(review.read_bytes(), original)
+            self.assertEqual(outputs.fasta_path.read_bytes(), (base / "expected.fasta").read_bytes())
+            fasta.write_text(source)
+            run_pipeline(config, validate=False)
+            self.assertEqual(review.read_bytes(), original)
+
     def test_curator_options_apply_to_the_published_pair_and_invalidate_cached_inputs(self) -> None:
         fixture = Path(__file__).resolve().parent / "fixtures" / "minimal_pack"
         with tempfile.TemporaryDirectory() as tmp_dir:
             base = Path(tmp_dir) / "input"
             shutil.copytree(fixture, base)
+            include_fixture_variants(base)
             config_path = base / "config.toml"
             original_config = config_path.read_text()
             config = (
@@ -98,7 +401,7 @@ class IntegrationPackTests(unittest.TestCase):
                 )})
 
             with patch("msspack.pipeline.run_cdd_domain_search", side_effect=no_hits) as search:
-                run_pipeline(config, validate=False)
+                out = run_pipeline(config, validate=False)
                 run_pipeline(config, validate=False)
                 self.assertEqual(search.call_count, 1)
                 (index / "Cdd.00.rps").write_bytes(b"new index")
@@ -107,11 +410,29 @@ class IntegrationPackTests(unittest.TestCase):
                 run_pipeline(config, validate=False)
                 self.assertEqual(search.call_count, 3)
 
+                active = out.final.resolve()
+                before = {p.name: p.read_bytes() for p in active.iterdir()}
+                decisions = cached_report(out.root).with_name("submission-decisions.toml")
+                for calls, source in enumerate((index / "Cdd.00.rps", data / "cdtrack.txt"), 4):
+                    content = source.read_bytes()
+                    decisions.write_bytes(content)
+                    source.unlink()
+                    source.symlink_to(decisions)
+                    with self.subTest(source=source), self.assertRaisesRegex(MSSPackError, "unresolved"):
+                        run_pipeline(config, validate=False, review_exceptions={})
+                    self.assertEqual(source.read_bytes(), content)
+                    self.assertEqual(search.call_count, calls)
+                    self.assertEqual(out.final.resolve(), active)
+                    self.assertEqual({p.name: p.read_bytes() for p in active.iterdir()}, before)
+                    source.unlink()
+                    source.write_bytes(content)
+
     def test_functional_annotation_updates_ann_with_local_reference(self) -> None:
         fixture_dir = Path(__file__).resolve().parent / "fixtures" / "minimal_pack"
         with tempfile.TemporaryDirectory() as tmp_dir:
             base = Path(tmp_dir) / "minimal_pack"
             shutil.copytree(fixture_dir, base)
+            include_fixture_variants(base)
             fake_diamond = base / "fake-diamond.py"
             fake_diamond.write_text(
                 "#!/usr/bin/env python3\n"
@@ -359,6 +680,7 @@ class IntegrationPackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             base = Path(tmp_dir) / "minimal_pack"
             shutil.copytree(fixture_dir, base)
+            include_fixture_variants(base)
             config_path = base / "config.toml"
             input_fasta = base / "input.fa"
 

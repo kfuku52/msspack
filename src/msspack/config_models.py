@@ -29,6 +29,7 @@ def database_directory_override(path: str = "") -> Iterator[None]:
 class ProjectConfig:
     name: str
     output_dir: str | None = None
+    approvals: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass

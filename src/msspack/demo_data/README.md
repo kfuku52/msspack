@@ -22,6 +22,16 @@ than anonymous sequence data.
 - `config.functional.toml`: optional local-reference annotation configuration.
 - `reference.faa`: five small reference proteins for the optional DIAMOND run.
 - `expected-summary.json`: expected pipeline-event counts.
+- `review.toml` contains pre-reviewed exceptions for the two exact demo pairs.
+  The short contigs, miniature CDS and shared RNA ends are intentional.
+  The functional demo also retains one reference product for illustration.
+
+Each config includes only its own decisions in `[project.approvals]`. The combined
+`review.toml` illustrates the format for `--review-exceptions-stdin`.
+The normal review still runs.
+See the full `submission-review.tsv` and matching `submission-decisions.toml`
+in each `final/`. A changed sequence, annotation or search result may require
+fresh review. Never reuse these decisions for a real submission.
 
 The fixture includes coordinate duplication, multiple mRNAs, frame correction,
 CDS boundary adjustment, an unresolved stop-containing CDS, and conversion to

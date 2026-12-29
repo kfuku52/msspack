@@ -13,6 +13,7 @@ from contextvars import copy_context
 from pathlib import Path
 from unittest.mock import patch
 
+from fixture_reviews import include_fixture_variants
 from msspack import output_state, pipeline, workflow
 from msspack.annotation_taxonomy import discover_busco_summary_paths
 from msspack.busco_state import busco_input_provenance, busco_results_available
@@ -60,6 +61,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         shutil.copytree(FIXTURE, self.base, dirs_exist_ok=True)
+        include_fixture_variants(self.base)
         self.config = self.base / "config.toml"
 
     def test_crlf_config_returns_dict_and_records_original_bytes(self) -> None:
@@ -242,8 +244,8 @@ class AuditRegressionTests(unittest.TestCase):
             with self.subTest(error=error):
                 self.config.write_bytes(original)
 
-                def remove(*, artifacts, failure=error):
-                    summary(artifacts=artifacts)
+                def remove(*, failure=error, **kwargs):
+                    summary(**kwargs)
                     self.config.unlink()
                     if failure:
                         raise failure

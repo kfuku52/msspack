@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from datetime import datetime
 
@@ -126,8 +127,19 @@ def _normalize_genome_coverage(value: str, key: str) -> str:
     return f"{match.group('coverage')}x"
 
 
+def validate_approvals(approvals: Mapping[str, str]) -> None:
+    if not isinstance(approvals, Mapping):
+        raise ConfigError("Expected a mapping from exact submission finding IDs to justifications")
+    for key, reason in approvals.items():
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+            raise ConfigError("Expected an exact 64-digit lowercase hexadecimal finding ID in approvals")
+        if not isinstance(reason, str) or not reason.strip() or not reason.isprintable():
+            raise ConfigError(f"Supply a nonblank single-line justification for {key} in approvals")
+
+
 def validate_project_config(project: ProjectConfig) -> None:
     ensure_nonempty(project.name, "project.name")
+    validate_approvals(project.approvals)
 
 
 def validate_sample_config(sample: SampleConfig) -> None:

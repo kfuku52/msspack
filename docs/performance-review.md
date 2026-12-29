@@ -26,6 +26,10 @@ The synthetic benchmarks create and remove only their own temporary data.
 They never use a user config, genome, database or existing output directory.
 Both `pack` cases and the follow-up `workflow` case use a private database root
 beside the temporary config, even when the caller sets `MSSPACK_DB_DIR`.
+The current pack drivers use `scripts/benchmark_reviews.py` to prepare exact
+synthetic decisions before warmup and check the audit outside the timers.
+For the historical comparisons below, copy the driver from the indicated
+candidate version. Earlier baselines lack the current review API.
 
 ```bash
 python scripts/benchmark_sequence_hotspots.py --case attributes --size 2000 --repeats 5

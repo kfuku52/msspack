@@ -2,18 +2,33 @@
 from __future__ import annotations
 
 import csv
+import os
+import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 from Bio.SeqFeature import AfterPosition, BeforePosition, ExactPosition, Location
 
+from .product_names import cds_product_review_reasons
+from .submission_metadata import (
+    MetadataReview,
+    WarningRow,
+    date_warnings,
+    expectations,
+    metadata_ambiguities,
+)
+from .submission_transcripts import transcript_warnings
 from .trna_annotations import trna_amino_acids
-from .utils import MSSPackError, atomic_text_writer
+from .utils import MSSPackError, atomic_binary_writer
 
 SUBMISSION_REVIEW_NAME = "submission-review.tsv"
+DEFAULT_MINIMUM_INTRON_SIZE = 10
+REVIEW_COLUMNS = ["warning", "entry", "feature", "locus_tag", "location", "detail"]
 _FEATURES_WITH_EXCEPTIONS = {"exception", "pseudo", "pseudogene", "trans_splicing"}
+_RESERVED_ENTRY = "COMMON is reserved for shared metadata. Rename the sequence in the annotation and FASTA"
 
 
 @dataclass(slots=True)
@@ -22,13 +37,33 @@ class _Block:
     location: str
     lines: list[str] = field(default_factory=list)
     qualifiers: dict[str, list[str]] = field(default_factory=dict)
+    ambiguous_rows: list[int] = field(default_factory=list)
 
     def value(self, qualifier: str) -> str:
         values = self.qualifiers.get(qualifier)
         return values[0] if values else ""
 
+    def codon_start(self) -> int | None:
+        starts = self.qualifiers.get("codon_start")
+        if starts is None:
+            return 1
+        if len(starts) != 1 or starts[0] not in {"1", "2", "3"}:
+            return None
+        return int(starts[0])
 
-def _entries(lines: Iterable[str]) -> Iterator[tuple[str, list[_Block]]]:
+
+def _ambiguous_row(name: str, feature: str, location: str, qualifier: str, value: str) -> bool:
+    """Detect fields that could hide a feature or misattribute a qualifier."""
+    return (
+        name.startswith("\ufeff")
+        or any(text != text.strip() for text in (name, feature, location, qualifier))
+        or (not feature and (name != "" or location != "" or not qualifier))
+        or (value != "" and not qualifier)
+        or (qualifier == "locus_tag" and value != value.strip())
+    )
+
+
+def _entries(lines: Iterable[str], *, review: bool = False) -> Iterator[tuple[str, list[_Block]]]:
     """Read up to one MSS entry at a time, retaining each original row."""
     entry = ""
     blocks: list[_Block] = []
@@ -41,6 +76,12 @@ def _entries(lines: Iterable[str]) -> Iterator[tuple[str, list[_Block]]]:
         if not 3 <= len(fields) <= 5:
             raise MSSPackError(f"Expected three to five MSS annotation columns at line {number}")
         name, feature, location, qualifier, value = fields + [""] * (5 - len(fields))
+        ambiguous = review and _ambiguous_row(name, feature, location, qualifier, value)
+        if ambiguous:
+            # Recognize padded labels for diagnostics only. Never repair input
+            # or use a recovered row to authorize a submission.
+            name = name.removeprefix("\ufeff").strip()
+            feature, location, qualifier = feature.strip(), location.strip(), qualifier.strip()
         if name and name != entry:
             if blocks:
                 yield entry, blocks
@@ -50,6 +91,8 @@ def _entries(lines: Iterable[str]) -> Iterator[tuple[str, list[_Block]]]:
         if not entry or not blocks:
             raise MSSPackError(f"MSS annotation row without an entry or feature at line {number}")
         blocks[-1].lines.append(line)
+        if ambiguous:
+            blocks[-1].ambiguous_rows.append(number)
         if qualifier:
             blocks[-1].qualifiers.setdefault(qualifier, []).append(value)
     if blocks:
@@ -59,7 +102,8 @@ def _entries(lines: Iterable[str]) -> Iterator[tuple[str, list[_Block]]]:
 def _local_location(text: str) -> Location | None:
     try:
         location = Location.fromstring(text)
-    except (TypeError, ValueError):
+    except (AssertionError, TypeError, ValueError):
+        # Biopython can assert on malformed locations such as bare interval lists.
         return None
     if not all(
         not part.ref and part.strand in {1, -1}
@@ -190,11 +234,138 @@ def _location_label(start: int, end: int, strand: int | None) -> str:
     return f"complement({span})" if strand == -1 else span
 
 
+@dataclass(slots=True)
+class _FileReview:
+    is_wgs: bool = False
+    common_organelle: bool = False
+    first_unknown_gap: tuple[str, str, int] | None = None
+    seen_date: bool = False
+    seen_entries: set[str] = field(default_factory=set)
+
+    def format_warnings(
+        self, entry: str, blocks: list[_Block], *, require_source: bool,
+    ) -> Iterator[WarningRow]:
+        """Check the layout needed for each entry and for a nuclear comparison."""
+        common = entry == "COMMON"
+        for block in blocks:
+            for number in block.ambiguous_rows:
+                yield ("ambiguous_annotation_row", entry, block.feature, "", block.location,
+                       f"Ambiguous MSS annotation row at line {number}. Check field spacing and qualifier columns")
+            is_date = common and block.feature == "DATE"
+            yield from date_warnings(entry, block, repeated=is_date and self.seen_date)
+            self.seen_date |= is_date
+            if common and not block.location and block.feature == "DATATYPE":
+                self.is_wgs |= block.value("type").strip() == "WGS"
+
+        if common and (located := next((b for b in blocks if b.location), None)):
+            yield "reserved_entry_name", entry, located.feature, "", located.location, _RESERVED_ENTRY
+            return
+        if not require_source:
+            return  # Library diagnostics can review individual feature fragments.
+        yield from metadata_ambiguities(entry, blocks)
+        if entry in self.seen_entries or (common and self.seen_entries):
+            yield ("ungrouped_annotation", entry, "", "", "",
+                   "Put COMMON first and keep all rows for each sequence together")
+        self.seen_entries.add(entry)
+        sources = [b for b in blocks if b.feature == "source"]
+        if len(sources) > 1:
+            yield ("unreviewed_source", entry, "source", "", "",
+                   "Multiple source features prevent entry-level review. Supply one source per entry")
+        elif not common:
+            if not entry.strip() or not any(_local_location(b.location) is not None for b in sources):
+                yield ("empty_submission", entry, "source", "", "",
+                       "Each sequence entry needs a name and a nonempty local source span")
+            elif self.is_wgs and _source_length(sources[0]) is None:
+                yield ("unreviewed_source", entry, "source", "", sources[0].location,
+                       "WGS length review requires an exact source span of 1..N")
+
+
+def _simple_length(text: str) -> int | None:
+    """Measure only a single exact local point or interval, without location repair."""
+    if text.startswith("complement(") and text.endswith(")"):
+        text = text.removeprefix("complement(").removesuffix(")")
+    match = re.fullmatch(r"([1-9][0-9]*)(?:\.\.([1-9][0-9]*))?", text)
+    if not match:
+        return None
+    start, end = match.groups()
+    if end is None:
+        return 1
+    try:
+        length = int(end) - int(start) + 1
+    except ValueError:
+        return None
+    return length if length > 0 else None
+
+
+def _source_length(source: _Block) -> int | None:
+    return _simple_length(source.location) if source.location.startswith("1..") else None
+
+
+def _gap_warnings(entry: str, block: _Block, review: _FileReview) -> Iterator[tuple[str, str]]:
+    prohibited = re.search(r"\b(?:join|order|complement)\s*\(", block.location, re.IGNORECASE)
+    if prohibited:
+        yield "invalid_assembly_gap_location", "Do not use join, order or complement on assembly_gap"
+    values = block.qualifiers.get("estimated_length", [])
+    if not values or values == [""]:
+        yield "missing_estimated_length", "Specify estimated_length as known or unknown"
+    elif values not in (["known"], ["unknown"]):
+        yield "invalid_estimated_length", f"Expected known or unknown for estimated_length, found {', '.join(values)}"
+    elif values == ["known"] and not prohibited and _local_location(block.location) is None:
+        yield "invalid_assembly_gap_location", "Supply a nonempty local assembly_gap location"
+    elif values == ["unknown"]:
+        length = _simple_length(block.location)
+        if length is None:
+            if not prohibited:
+                yield ("invalid_assembly_gap_location",
+                       "Unknown gap length cannot be verified. Supply one exact local point or interval")
+            return
+        if length >= 1000:
+            yield "long_unknown_gap", f"Unknown gap spans {length} bp and must be under 1000 bp"
+        if review.first_unknown_gap is None:
+            review.first_unknown_gap = entry, block.location, length
+        else:
+            first_entry, first_location, first_length = review.first_unknown_gap
+            if length != first_length:
+                yield ("inconsistent_unknown_gap_length",
+                       f"Unknown gap spans {length} bp, compared with {first_length} bp at "
+                       f"{first_entry} {first_location}. Check all unknown gaps in this file")
+
+
+def _short_cds_detail(block: _Block, location: Location, coding_bp: int) -> str:
+    partial = []
+    if any(
+        type(part.start) is not ExactPosition or type(part.end) is not ExactPosition
+        for part in location.parts
+    ):
+        partial.append("fuzzy location")
+    if (codon_start := block.value("codon_start")) in {"2", "3"}:
+        partial.append(f"codon_start={codon_start}")
+    exceptions = sorted(block.qualifiers.keys() & {
+        "exception", "transl_except", "ribosomal_slippage", "trans_splicing", "artificial_location",
+    })
+    descriptions = []
+    if partial:
+        descriptions.append(f"partial CDS ({', '.join(partial)})")
+    if exceptions:
+        descriptions.append(f"exceptional CDS ({', '.join(exceptions)})")
+    status = ", ".join(descriptions) or "apparently complete CDS"
+    return (f"{coding_bp} coding bp, {status}. The 93 bp threshold includes any terminal stop. "
+            "Check the evidence for a true short protein.")
+
+
 def _entry_warnings(
-    entry: str, blocks: list[_Block], minimum_intron_size: int,
+    entry: str, blocks: list[_Block], minimum_intron_size: int, review: _FileReview,
 ) -> Iterator[tuple[str, str, str, str, str, str]]:
     exons: dict[tuple[int, int, int | None], set[str]] = defaultdict(set)
     junctions: dict[tuple[int, int, int | None], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    sources = [block for block in blocks if block.feature == "source"]
+    organelle = review.common_organelle or any("organelle" in source.qualifiers for source in sources)
+    if review.is_wgs and len(sources) == 1:
+        source = sources[0]
+        length = _source_length(source)
+        if length is not None and length < 1000:
+            yield ("short_wgs_entry", entry, "source", source.value("locus_tag"), source.location,
+                   f"Review this {length} bp WGS entry against the 1000 bp threshold")
     for block in blocks:
         locus = block.value("locus_tag")
         if block.feature == "tRNA" and (detail := _trna_mismatch(block)):
@@ -216,27 +387,24 @@ def _entry_warnings(
                            f"{end - start} bp; verify the splice or review the predicted CDS")
         if block.feature != "CDS":
             continue
+        pseudo = bool({"pseudo", "pseudogene"}.intersection(block.qualifiers))
+        if not pseudo:
+            for product in block.qualifiers.get("product", []):
+                if reasons := cds_product_review_reasons(product, organelle=organelle):
+                    yield ("cds_product_review", entry, "CDS", locus, block.location,
+                           f"product={product} ({', '.join(reasons)})")
+        codon_start = block.codon_start()
         if location is None:
             yield ("unreviewed_cds_location", entry, "CDS", locus, block.location,
                    "Review the CDS location with the DDBJ validators")
-            continue
-        if {"pseudo", "pseudogene"}.intersection(block.qualifiers):
-            continue
-        codon_start = block.value("codon_start") or "1"
-        if codon_start not in {"1", "2", "3"}:
+        if codon_start is None:
             yield ("unreviewed_codon_start", entry, "CDS", locus, block.location,
-                   f"Unexpected codon_start={codon_start}")
+                   f"Unexpected codon_start={','.join(block.qualifiers['codon_start'])}")
+        if pseudo or location is None or codon_start is None:
             continue
-        coding_bp = len(location) - int(codon_start) + 1
-        partial = codon_start != "1" or any(
-            type(part.start) is not ExactPosition or type(part.end) is not ExactPosition
-            for part in location.parts
-        )
+        coding_bp = len(location) - codon_start + 1
         if coding_bp < 93:
-            description = f"{coding_bp} coding bp; review against the 93 bp threshold"
-            if partial:
-                description += " (partial CDS)"
-            yield "short_cds", entry, "CDS", locus, block.location, description
+            yield "short_cds", entry, "CDS", locus, block.location, _short_cds_detail(block, location, coding_bp)
         for part in location.parts:
             start, end = int(part.start), int(part.end)
             if end - start == 1:
@@ -257,40 +425,154 @@ def _entry_warnings(
             detail = "; ".join(f"{locus} ({'/'.join(sorted(types))})" for locus, types in sorted(loci.items()))
             yield ("shared_intron", entry, features, ",".join(sorted(loci)),
                    _location_label(start, end, strand), detail)
+    yield from transcript_warnings(entry, blocks)
 
 
-def write_submission_review(annotation_path: Path, output_path: Path, *, minimum_intron_size: int = 10) -> int:
-    """Write an advisory TSV from an MSS annotation; return the warning count."""
-    if annotation_path.resolve() == output_path.resolve():
-        raise MSSPackError("The review output must differ from the annotation input")
-    if not annotation_path.is_file():
-        raise MSSPackError(f"MSS annotation not found: {annotation_path}")
-    warnings = 0
-    is_wgs = False
-    common_coverage = False
+def submission_warnings(
+    lines: Iterable[str], minimum_intron_size: int, metadata: MetadataReview, expected: dict[str, str],
+    *, require_source: bool = False, require_complete: bool = False,
+) -> Iterator[WarningRow]:
+    review = _FileReview()
     entry_count = 0
-    missing_coverage: list[str] = []
-    with annotation_path.open(encoding="utf-8") as src, atomic_text_writer(output_path) as dst:
-        writer = csv.writer(dst, delimiter="\t", lineterminator="\n")
-        writer.writerow(["warning", "entry", "feature", "locus_tag", "location", "detail"])
-        for entry, blocks in _entries(src):
-            coverage = any(
-                b.value("Genome Coverage") for b in blocks if b.feature == "ST_COMMENT"
-            )
-            if entry == "COMMON":
-                is_wgs = any(b.feature == "DATATYPE" and b.value("type") == "WGS" for b in blocks)
-                common_coverage = coverage
+    for entry, blocks in _entries(lines, review=True):
+        yield from review.format_warnings(entry, blocks, require_source=require_source or require_complete)
+        for block in blocks:
+            if block.feature == "assembly_gap":
+                for code, detail in _gap_warnings(entry, block, review):
+                    yield code, entry, block.feature, block.value("locus_tag"), block.location, detail
+        if entry == "COMMON":
+            # A contig named COMMON can be grouped with the header or follow another entry.
+            header = [b for b in blocks if not b.location]
+            yield from metadata.review_entry(entry, header)
+            review.common_organelle |= any("organelle" in b.qualifiers for b in header)
+            # A locationless source supplies shared metadata. Other features
+            # still need their checks, including a CDS with a missing location.
+            features = [b for b in blocks if b.feature != "source" or b.location]
+            yield from _entry_warnings(entry, features, minimum_intron_size, review)
+            continue
+        yield from metadata.review_entry(entry, blocks, is_wgs=review.is_wgs)
+        entry_count += 1
+        yield from _entry_warnings(entry, blocks, minimum_intron_size, review)
+    # Standalone diagnostics also support reviewing individual feature fragments.
+    if not entry_count:
+        yield ("empty_submission", "", "source", "", "",
+               "Expected at least one sequence entry with a nonempty local source span outside COMMON")
+    missing_coverage = metadata.missing_coverage
+    if missing_coverage and len(missing_coverage) == entry_count:
+        missing_coverage = ["COMMON"]
+    for entry in missing_coverage:
+        yield ("missing_genome_coverage", entry, "ST_COMMENT", "", "",
+               "Set Genome Coverage to a depth such as 130x or to Unknown")
+    yield from metadata.warnings(expected)
+
+
+def read_companion_metadata(annotation_path: Path) -> MetadataReview:
+    """Collect only the effective values for a build's nuclear reference."""
+    metadata = MetadataReview()
+    review = _FileReview()
+    with annotation_path.open(encoding="utf-8") as src:
+        for entry, blocks in _entries(src, review=True):
+            for code, _, _, _, _, detail in review.format_warnings(entry, blocks, require_source=True):
+                raise MSSPackError(f"Cannot compare nuclear annotation {annotation_path} at {entry}: {code}. {detail}")
+            metadata.observe_entry(entry, blocks)
+    if not metadata.observed:
+        raise MSSPackError(f"No single-source entries to compare in nuclear annotation: {annotation_path}")
+    return metadata
+
+
+def _fasta_warnings(path: Path) -> Iterator[WarningRow]:
+    """Check each FASTA record, with or without the MSS terminator, one line at a time."""
+    entry = ""
+    has_bases = ended = invalid = False
+    detail = "Expected a named FASTA record with nonempty IUPAC nucleotide sequence"
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            text = line.strip()
+            if not text:
                 continue
-            entry_count += 1
-            if is_wgs and not (common_coverage or coverage):
-                missing_coverage.append(entry)
-            for row in _entry_warnings(entry, blocks, minimum_intron_size):
+            if text.startswith(">"):
+                if invalid or (entry and not has_bases):
+                    yield "empty_submission", entry, "FASTA", "", "", detail
+                entry = text[1:].strip().split(maxsplit=1)[0] if text[1:].strip() else ""
+                if entry == "COMMON":
+                    yield "reserved_entry_name", entry, "FASTA", "", "", _RESERVED_ENTRY
+                has_bases = ended = False
+                invalid = not entry
+            elif text == "//" and entry and not ended:
+                ended = True
+            elif not entry or ended or not re.fullmatch("[ACGTURYSWKMBDHVNacgturyswkmbdhvn]+", text):
+                invalid = True
+            else:
+                has_bases = True
+    if invalid or not has_bases:
+        yield "empty_submission", entry, "FASTA", "", "", detail
+
+
+@dataclass
+class _ReviewStream:
+    """Give the gate the same bytes written to the unpublished temporary file."""
+
+    stream: BinaryIO
+    record: Callable[[bytes], None] | None
+
+    def write(self, text: str) -> int:
+        data = text.replace("\n", os.linesep).encode("utf-8")
+        if self.record is not None:
+            self.record(data)
+        return self.stream.write(data)
+
+
+def write_submission_review(
+    annotation_path: Path, output_path: Path, *, minimum_intron_size: int = DEFAULT_MINIMUM_INTRON_SIZE,
+    companion_ann: Path | None = None, expected_isolate: str | None = None,
+    expected_strain: str | None = None, expected_hold_date: str | None = None,
+    require_source: bool = False, require_complete: bool = False, nuclear_metadata: MetadataReview | None = None,
+    fasta_path: Path | None = None, _record: Callable[[bytes], None] | None = None,
+) -> int:
+    """Write a six-column advisory TSV and return its warning count."""
+    expected = expectations(expected_isolate, expected_strain, expected_hold_date)
+    primary = MetadataReview()
+    files = [("primary", annotation_path, primary)]
+    if companion_ann is not None:
+        companion = MetadataReview()
+        files.append(("companion", companion_ann, companion))
+    # The writer can create a missing directory in a path such as missing/../INPUT.ANN.
+    target = output_path.resolve()
+    inputs = [path for _, path, _ in files]
+    if fasta_path is not None:
+        inputs.append(fasta_path)
+    for path in inputs:
+        if not path.is_file():
+            label = "FASTA" if path == fasta_path else "MSS annotation"
+            raise MSSPackError(f"{label} not found: {path}")
+        if path.resolve() == target or (target.exists() and path.samefile(target)):
+            if path == fasta_path:
+                raise MSSPackError("The review output must differ from the FASTA input")
+            raise MSSPackError("The review output must differ from the annotation input")
+
+    warnings = 0
+    # A submission attempt records its bytes in a fresh directory. The standalone
+    # diagnostic retains its existing contract for repeat writes to the selected TSV.
+    with atomic_binary_writer(output_path, overwrite="never" if _record is not None else "always") as dst:
+        writer = csv.writer(_ReviewStream(dst, _record), delimiter="\t", lineterminator="\n")
+        writer.writerow(REVIEW_COLUMNS)
+        for role, path, metadata in files:
+            with path.open(encoding="utf-8") as src:
+                for row in submission_warnings(
+                    src, minimum_intron_size, metadata, expected,
+                    require_source=require_source, require_complete=require_complete,
+                ):
+                    if companion_ann is not None:
+                        row = (*row[:-1], f"{role}: {row[-1]}")
+                    writer.writerow(row)
+                    warnings += 1
+        reference = companion if companion_ann is not None else nuclear_metadata
+        if reference is not None:
+            for row in primary.compare(reference):
                 writer.writerow(row)
                 warnings += 1
-        if missing_coverage and len(missing_coverage) == entry_count:
-            missing_coverage = ["COMMON"]
-        for entry in missing_coverage:
-            writer.writerow(("missing_genome_coverage", entry, "ST_COMMENT", "", "",
-                             "Set Genome Coverage to a depth such as 130x or to Unknown"))
-            warnings += 1
+        if fasta_path is not None:
+            for row in _fasta_warnings(fasta_path):
+                writer.writerow(row)
+                warnings += 1
     return warnings

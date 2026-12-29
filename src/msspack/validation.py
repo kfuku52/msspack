@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import stat
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -12,7 +14,7 @@ from typing import Literal, cast
 
 from Bio.SeqFeature import Location
 
-from .config import MSSPackConfig, load_config
+from .config import MSSPackConfig, _load_config
 from .ddbj_tools import ToolInstallation, require_installed, run_parser, run_transchecker
 from .execution import (
     NamedJob,
@@ -26,6 +28,19 @@ from .execution import (
 from .manifest_io import read_json_object
 from .output_state import OUTPUT_LOCK_NAME, output_directory_lock
 from .step_logging import count_fasta_records
+from .submission_checks import (
+    report_submission_review,
+    require_submission_review,
+    write_candidate_review,
+)
+from .submission_exceptions import (
+    ReviewContext,
+    check_review_output,
+    check_review_path,
+    configured_inputs,
+    review_directory,
+)
+from .submission_review import SUBMISSION_REVIEW_NAME
 from .utils import (
     CommandExecutionError,
     MSSPackError,
@@ -293,6 +308,10 @@ class ValidationArtifacts:
     @property
     def transchecker_result(self) -> Path:
         return self.output_dir / "ddbj-transchecker-result.json"
+
+    @property
+    def submission_review(self) -> Path:
+        return self.output_dir / SUBMISSION_REVIEW_NAME
 
     @property
     def validation_summary(self) -> Path:
@@ -600,7 +619,10 @@ def _summary_status(checks: tuple[ValidationCheckResult, ...]) -> ValidationStat
 
 def _write_validation_summary(
     artifacts: ValidationArtifacts, checks: tuple[ValidationCheckResult, ...],
+    *, protected: tuple[Path | None, ...] = (),
 ) -> ValidationSummary:
+    # The summary is written even when tools are disabled or discovery failed.
+    check_review_output(artifacts.validation_summary, artifacts.ann_path, artifacts.fasta_path, *protected)
     summary = ValidationSummary(
         path=artifacts.validation_summary,
         status=_summary_status(checks),
@@ -617,11 +639,12 @@ def write_validation_not_run_summary(
     *,
     artifacts: ValidationArtifacts,
     reason: str = "validation disabled",
+    protected: tuple[Path | None, ...] = (),
 ) -> ValidationSummary:
     checks = tuple(
         _not_run_result(component, message=reason) for component in VALIDATION_COMPONENTS
     )
-    return _write_validation_summary(artifacts, checks)
+    return _write_validation_summary(artifacts, checks, protected=protected)
 
 
 @dataclass
@@ -678,16 +701,24 @@ def _build_validation_jobs(
     options: ValidationOptions,
     artifacts: ValidationArtifacts,
     requested: dict[str, _ValidationJob],
+    check: Callable[[str | None], None],
 ) -> list[NamedJob]:
     if not requested:
         return []
 
     tools = require_installed(list(requested), cache_dir=options.cache_dir)
+    check(None)
+
+    def run_checked(component: str) -> None:
+        # The worker can start after discovery, scheduling and a second cache lookup.
+        check(component)
+        runner = _run_parser_with_result if component == "parser" else _run_transchecker_with_result
+        runner(installation=tools[component], artifacts=artifacts, options=options)
+
     jobs: list[NamedJob] = []
     for component, job in requested.items():
         try:
             parser = component == "parser"
-            runner = _run_parser_with_result if parser else _run_transchecker_with_result
             cache_key: dict[str, object] = {
                 "component": component,
                 "heap": options.heap,
@@ -708,9 +739,7 @@ def _build_validation_jobs(
                     module_origin("msspack.ddbj_tools"),
                 ),
                 cache_key=cache_key,
-                action=partial(
-                    runner, installation=tools[component], artifacts=artifacts, options=options,
-                ),
+                action=partial(run_checked, component),
             )
             if len(jobs) == job_count:
                 job.use_result = True
@@ -726,7 +755,17 @@ def run_validation(
     *,
     options: ValidationOptions,
     artifacts: ValidationArtifacts,
+    candidate: ReviewContext | None = None,
 ) -> dict[str, Path]:
+    protected = candidate.validation_inputs if candidate else ()
+
+    def check(component: str | None = None) -> None:
+        if candidate:
+            candidate.check()
+            # Another job may still hold a temporary hard link to its translated FASTA.
+            check_validation_outputs(artifacts, *protected, options=options, component=component)
+
+    check()
     ensure_dir(artifacts.logs_dir)
     ensure_dir(artifacts.output_dir)
     requested = {}
@@ -738,8 +777,9 @@ def run_validation(
     jobs: list[NamedJob] = []
     failure = None
     try:
-        jobs = _build_validation_jobs(options=options, artifacts=artifacts, requested=requested)
+        jobs = _build_validation_jobs(options=options, artifacts=artifacts, requested=requested, check=check)
         run_named_jobs(jobs, parallel=options.parallel)
+        check()
     except BaseException as exc:
         failure = exc
         if requested and not any(job.failure is not None for job in requested.values()):
@@ -755,7 +795,7 @@ def run_validation(
             for name in VALIDATION_COMPONENTS
         )
         try:
-            _write_validation_summary(artifacts, checks)
+            _write_validation_summary(artifacts, checks, protected=protected)
         except (OSError, MSSPackError) as exc:
             if failure is None:
                 raise
@@ -777,28 +817,41 @@ def _validation_input(value: str | Path) -> Path:
     return resolve_path(path)
 
 
-def _check_standalone_outputs(artifacts: ValidationArtifacts, config_path: Path | None) -> None:
-    inputs = path_list(artifacts.ann_path, artifacts.fasta_path, config_path)
+def check_validation_outputs(
+    artifacts: ValidationArtifacts, *protected: Path | None, options: ValidationOptions | None = None,
+    component: str | None = None, redirected_input: os.stat_result | None = None,
+) -> None:
+    """Check both jobs before scheduling, then only the starting worker's own files."""
+    inputs = path_list(artifacts.ann_path, artifacts.fasta_path, protected)
 
     def check(path: Path, *, directory: bool = False) -> None:
+        if directory and options is not None:
+            check_review_path(path)
         try:
             info = path.lstat()
         except FileNotFoundError:
             return
         if directory:
-            if not stat.S_ISDIR(info.st_mode) or path.resolve() != path:
+            if not stat.S_ISDIR(info.st_mode) or (options is None and path.resolve() != path):
                 raise MSSPackError(f"Expected a validation directory without redirection: {path}")
         elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise MSSPackError(f"Expected a regular validation output without links: {path}")
-        elif any(path.samefile(source) for source in inputs):
+        elif ((redirected_input is not None and os.path.samestat(info, redirected_input))
+              or any(source.exists() and path.samefile(source) for source in inputs)):
             raise MSSPackError(f"Refusing to overwrite a validation input: {path}")
 
-    check(artifacts.ann_path.parent / OUTPUT_LOCK_NAME)
+    if options is None:
+        check(artifacts.ann_path.parent / OUTPUT_LOCK_NAME)
     # Check parents before resolving job outputs for their cache identities.
     check(artifacts.logs_dir, directory=True)
     check(artifacts.output_dir, directory=True)
     check(artifacts.validation_summary)
-    for outputs in (artifacts.parser_outputs, artifacts.transchecker_outputs):
+    for name, enabled, outputs in (
+        ("parser", options is None or options.run_parser, artifacts.parser_outputs),
+        ("transchecker", options is None or options.run_transchecker, artifacts.transchecker_outputs),
+    ):
+        if not enabled or (component and name != component):
+            continue
         for output in outputs:
             check(output)
         state = _cache_state_path(outputs)
@@ -811,6 +864,7 @@ def validate_existing(
     config_file: str | Path | None,
     ann_path: str | Path,
     fasta_path: str | Path,
+    review_exceptions: Mapping[str, str] | None = None,
 ) -> dict[str, Path]:
     artifacts = ValidationArtifacts.for_existing_submission(
         ann_path=_validation_input(ann_path),
@@ -818,12 +872,30 @@ def validate_existing(
     )
     config_path = _validation_input(config_file) if config_file is not None else None
     # Reject unsafe destinations and invalid configs before creating the lock file.
-    _check_standalone_outputs(artifacts, config_path)
-    config = load_config(config_path) if config_path else None
+    check_validation_outputs(artifacts, config_path)
+    config = None
+    protected = [config_path]
+    if config_path:
+        config, raw = _load_config(config_path)
+        if review_exceptions is None:
+            review_exceptions = config.project.approvals
+        protected.extend(configured_inputs(config))
+        check_validation_outputs(artifacts, *protected)
     with output_directory_lock(artifacts.ann_path.parent):
         # Another writer may have changed the tree since preflight.
-        _check_standalone_outputs(artifacts, config_path)
-        return run_validation(
+        check_validation_outputs(artifacts, *protected)
+        report = review_directory(artifacts.output_dir) / SUBMISSION_REVIEW_NAME
+        candidate = ReviewContext(
+            artifacts.ann_path, artifacts.fasta_path, review_exceptions, protected=protected,
+        )
+        if config_file is not None:
+            candidate.watch(expand_user_path(config_file).absolute(), expected=hashlib.sha256(raw).hexdigest())
+        write_candidate_review(artifacts.ann_path, report, fasta_path=artifacts.fasta_path, candidate=candidate)
+        report_submission_review(report, require_submission_review(report, candidate))
+        results = run_validation(
             options=ValidationOptions.for_explicit_validate(config),
             artifacts=artifacts,
+            candidate=candidate,
         )
+        candidate.check()
+        return results

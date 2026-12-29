@@ -75,6 +75,24 @@ class SubmissionUpdateTests(unittest.TestCase):
         self.assertIn("\t5'UTR\t1..3", ann)
         self.assertNotIn("\texon\t1..6", ann)
 
+    def test_review_warns_about_invalid_update_without_extra_output(self) -> None:
+        self.ann.write_text("COMMON\tDATE\t\thold_date\t20300229\n" + self.ann.read_text())
+        with self.assertLogs("msspack.submission_checks", level="WARNING") as messages:
+            self.run_update()
+        message, = messages.output
+        self.assertIn(str(self.output / "update.ann.txt"), message)
+        self.assertIn("invalid_hold_date=1", message)
+        self.assertIn("short_cds=1", message)
+        self.assertCountEqual([p.name for p in self.output.iterdir()],
+                              ["update.ann.txt", "update.fasta", "update-manifest.json"])
+        self.assertIn("20300229", (self.output / "update.ann.txt").read_text())
+
+    def test_review_failure_discards_staged_directory(self) -> None:
+        with patch.object(submission_update, "review_edits", side_effect=MSSPackError("review failed")):
+            with self.assertRaisesRegex(MSSPackError, "review failed"):
+                self.run_update()
+        self.assertCountEqual(self.base.iterdir(), [self.ann, self.fasta, self.mapping])
+
     def test_refuses_overwrite(self) -> None:
         self.run_update()
         with self.assertRaisesRegex(MSSPackError, "already exists"):

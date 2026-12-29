@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +27,15 @@ from .databases import (
     require_cdd_prefix,
 )
 from .ddbj_tools import describe_installation, list_installed
-from .execution import command_fingerprint, module_origin, path_list, run_if_needed
+from .execution import (
+    _cache_state_path,
+    _fingerprint,
+    command_fingerprint,
+    is_up_to_date,
+    module_origin,
+    path_list,
+    run_if_needed,
+)
 from .functional_annotation import (
     apply_functional_annotations,
     run_cdd_domain_search,
@@ -42,6 +51,7 @@ from .gff_cleanup import (
     fix_gff_semicolons_file,
     trim_gff_to_fasta_bounds,
 )
+from .manifest_io import read_build_manifest
 from .organelles import _prepare_organelle_submission
 from .output_state import locked_config, locked_output, publication_state, publish_submission
 from .padding_tools import write_padding_log_for_gff
@@ -62,16 +72,31 @@ from .pipeline_actions import (
     write_gapjust_passthrough,
     write_submission_fasta,
 )
+from .submission_checks import (
+    report_submission_review,
+    require_submission_review,
+    write_candidate_review,
+)
+from .submission_exceptions import (
+    DECISIONS_NAME,
+    ReviewContext,
+    check_review_output,
+    check_review_path,
+    configured_inputs,
+    review_directory,
+)
 from .submission_render import render_header
-from .submission_review import SUBMISSION_REVIEW_NAME, write_submission_review
+from .submission_review import SUBMISSION_REVIEW_NAME
 from .utils import (
     MSSPackError,
+    atomic_binary_writer,
     ensure_dir,
     expand_path,
 )
 from .validation import (
     ValidationArtifacts,
     ValidationOptions,
+    check_validation_outputs,
     run_validation,
     write_validation_not_run_summary,
 )
@@ -134,20 +159,30 @@ class PipelineContext:
         action: Callable[[], object],
         settings: dict[str, object] | None = None,
         commands: tuple[str, ...] = (),
+        reuse_from: tuple[Path, Callable[[], None]] | None = None,
     ) -> bool:
         output_paths = path_list(outputs)
         dependency_paths = path_list(dependencies)
         started = time.perf_counter()
+        key = {
+            "msspack_version": __version__, "step": name,
+            "settings": settings,
+            "commands": [command_fingerprint(command) for command in commands],
+        }
+        reused = False
+
+        def materialize() -> None:
+            nonlocal reused
+            if reuse_from is not None and is_up_to_date([reuse_from[0]], dependency_paths, cache_key=key):
+                reuse_from[1]()
+                reused = True
+            else:
+                action()
+
+        # Record the current attempt's output and check its dependencies across a copy too.
         ran = run_if_needed(
-            outputs=output_paths,
-            dependencies=dependency_paths,
-            action=action,
-            cache_key={
-                "msspack_version": __version__, "step": name,
-                "settings": settings,
-                "commands": [command_fingerprint(command) for command in commands],
-            },
-        )
+            outputs=output_paths, dependencies=dependency_paths, action=materialize, cache_key=key,
+        ) and not reused
         self.manifest.record_stage(
             name=name,
             outputs=output_paths,
@@ -208,6 +243,9 @@ def _resolve_modules() -> ModulePaths:
 
 
 def _build_outputs(config: MSSPackConfig, *, staged: bool = False) -> PipelineOutputs:
+    if staged:
+        for directory in ("intermediate", "logs", ".msspack-work/final"):
+            check_review_path(config.output_dir / directory)
     output_root = ensure_dir(config.output_dir)
     intermediate = ensure_dir(output_root / "intermediate")
     logs = ensure_dir(output_root / "logs")
@@ -373,17 +411,36 @@ def _prepare_inputs(ctx: PipelineContext) -> PreparedInputs:
 
     stage_fasta = intermediate / "03.fasta.submission.fasta"
     submission_fasta_metrics = logs / "03.write-submission-fasta.metrics.json"
-    ctx.run_step(
-        name="03.write-submission-fasta",
-        outputs=[stage_fasta, ctx.outputs.fasta_path, logs / "03.write-submission-fasta.log", submission_fasta_metrics],
-        dependencies=[downstream_fasta, ctx.modules.fasta_steps, ctx.modules.pipeline_actions],
-        action=lambda: write_submission_fasta(
+
+    def check_fasta_outputs() -> None:
+        # Stage 03 atomically replaces the intermediate. Its other link may still
+        # be the staged FASTA for the previous locus-tag prefix.
+        linked_copy = ctx.outputs.fasta_path
+        if stage_fasta.is_file() and stage_fasta.stat().st_nlink == 2:
+            for path in ctx.outputs.final.glob("*.fasta"):
+                if not path.is_symlink() and path.samefile(stage_fasta):
+                    linked_copy = path
+                    break
+        inputs = (ctx.config_path, *configured_inputs(config))
+        check_review_output(stage_fasta, *inputs, linked_copy=linked_copy)
+        check_review_output(ctx.outputs.fasta_path, *inputs, linked_copy=stage_fasta)
+
+    def write_fasta() -> None:
+        check_fasta_outputs()
+        write_submission_fasta(
             input_path=downstream_fasta,
             stage_output_path=stage_fasta,
             final_output_path=ctx.outputs.fasta_path,
             log_path=logs / "03.write-submission-fasta.log",
             metrics_path=submission_fasta_metrics,
-        ),
+        )
+
+    check_fasta_outputs()
+    ctx.run_step(
+        name="03.write-submission-fasta",
+        outputs=[stage_fasta, ctx.outputs.fasta_path, logs / "03.write-submission-fasta.log", submission_fasta_metrics],
+        dependencies=[downstream_fasta, ctx.modules.fasta_steps, ctx.modules.pipeline_actions],
+        action=write_fasta,
     )
 
     return PreparedInputs(
@@ -1164,12 +1221,69 @@ def _build_annotation_artifacts(
     )
 
 
+def _previous_review(outputs: PipelineOutputs) -> Path | None:
+    """Use the previous stage only as a hint. The normal cache must verify all content."""
+    stages = read_build_manifest(outputs.manifest_path).get("stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if not isinstance(stage, dict) or stage.get("name") != "18.review-submission":
+                continue
+            paths = stage.get("outputs")
+            if isinstance(paths, list) and len(paths) == 1 and isinstance(paths[0], str):
+                path = Path(paths[0])
+                if (path.name == SUBMISSION_REVIEW_NAME and path.parent.name.startswith("review-")
+                        and path.parent.parent == outputs.final.parent and path.is_file()):
+                    check_review_output(path)
+                    check_review_output(_cache_state_path([path]))
+                    return path
+    return None
+
+
+def _review_candidate(ctx: PipelineContext, candidate: ReviewContext) -> tuple[Path, bool]:
+    outputs = ctx.outputs
+    report = review_directory(outputs.final.parent) / SUBMISSION_REVIEW_NAME
+    previous = _previous_review(outputs)
+    before = _fingerprint(previous) if previous else None
+
+    def write_review() -> None:
+        write_candidate_review(
+            outputs.ann_path, report, ctx.config, fasta_path=outputs.fasta_path, candidate=candidate,
+        )
+        candidate.watch(report)
+
+    def copy_review() -> None:
+        assert previous and before
+        digest = candidate.watch(previous, expected=str(before["sha256"]))
+        with previous.open("rb") as source, atomic_binary_writer(report, overwrite="never") as target:
+            shutil.copyfileobj(source, target)
+        candidate.watch(report, expected=digest)
+
+    ran = ctx.run_step(
+        name="18.review-submission", outputs=[report],
+        reuse_from=(previous, copy_review) if previous else None,
+        dependencies=[outputs.ann_path, outputs.fasta_path, ctx.config_path], action=write_review,
+    )
+    # A replacement during cache commit must never become a trusted hit on retry.
+    try:
+        candidate.watch(report)
+    except (MSSPackError, OSError):
+        _cache_state_path([report]).unlink(missing_ok=True)
+        raise
+    return report, not ran
+
+
 @locked_output
-def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineOutputs:
+def run_pipeline(
+    config_file: str | Path, *, validate: bool = True, review_exceptions: Mapping[str, str] | None = None,
+) -> PipelineOutputs:
     ctx = _initialize_pipeline(config_file, staged=True)
     config, outputs, manifest = ctx.config, ctx.outputs, ctx.manifest
     manifest.nuclear_status = "running"
+    review_count = None
     try:
+        exceptions = config.project.approvals if review_exceptions is None else review_exceptions
+        inputs = (ctx.config_path, *configured_inputs(config))
+        check_review_output(outputs.ann_path, *inputs)
         prepared_inputs = _prepare_inputs(ctx)
         prepared_gff = _prepare_gff(ctx, prepared_inputs)
         annotation_artifacts = _build_annotation_artifacts(ctx, prepared_inputs, prepared_gff)
@@ -1199,15 +1313,9 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
             ),
         )
 
-        review_path = outputs.final / SUBMISSION_REVIEW_NAME
-        ctx.run_step(
-            name="18.review-submission",
-            outputs=[review_path],
-            dependencies=[outputs.ann_path, ctx.config_path],
-            action=lambda: write_submission_review(
-                outputs.ann_path, review_path, minimum_intron_size=config.pipeline.min_artificial_intron_size,
-            ),
-        )
+        candidate = ReviewContext(outputs.ann_path, outputs.fasta_path, exceptions, protected=inputs)
+        review_path, reused = _review_candidate(ctx, candidate)
+        review_count = require_submission_review(review_path, candidate, reused=reused)
 
         validation_options = ValidationOptions.from_config(config)
         validation_artifacts = ValidationArtifacts(
@@ -1219,6 +1327,12 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
         validation_requested = (
             validation_options.run_parser or validation_options.run_transchecker
         )
+        if validate:
+            check_validation_outputs(
+                validation_artifacts, *candidate.validation_inputs, options=validation_options,
+            )
+        else:
+            check_review_output(validation_artifacts.validation_summary, *candidate.validation_inputs)
         installed_tools = (
             list_installed(config.cache_dir) if validate and validation_requested else {}
         )
@@ -1246,6 +1360,7 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
             validation_outputs = run_validation(
                 options=validation_options,
                 artifacts=validation_artifacts,
+                candidate=candidate,
             )
             manifest.set_validation(
                 enabled=validation_requested,
@@ -1254,7 +1369,7 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
             )
         else:
             validation_outputs = {"validation_summary": validation_artifacts.validation_summary}
-            write_validation_not_run_summary(artifacts=validation_artifacts)
+            write_validation_not_run_summary(artifacts=validation_artifacts, protected=candidate.validation_inputs)
             manifest.set_validation(
                 enabled=False,
                 result_paths={"validation_summary": validation_artifacts.validation_summary},
@@ -1271,8 +1386,10 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
         if validate and validation_options.run_transchecker:
             final_files.update((validation_artifacts.transchecker_result,
                                 validation_artifacts.aa_fasta, validation_artifacts.nuc_fasta))
-        published = publish_submission(outputs.root, sorted(final_files))
+        final_files.update((review_path, review_path.with_name(DECISIONS_NAME)))
+        published = publish_submission(outputs.root, sorted(final_files), check_inputs=candidate.check)
         manifest.nuclear_status = "published"
+        report_submission_review(published / SUBMISSION_REVIEW_NAME, review_count, reused=reused)
         work_final = outputs.final
         outputs.final = published
         outputs.ann_path = published / outputs.ann_path.name
@@ -1289,8 +1406,9 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
             manifest.write(outputs.manifest_path)
             previous = publication_state(outputs.root / "organelles", "running")
             try:
-                organelles = _prepare_organelle_submission(config, validate=validate,
-                                                          nuclear_annotation=outputs.ann_path)
+                organelles = _prepare_organelle_submission(
+                    config, validate=validate, nuclear_annotation=outputs.ann_path, exceptions=exceptions,
+                )
             except Exception as exc:
                 current = publication_state(outputs.root / "organelles", "failed")
                 if current["path"] is None:
@@ -1313,6 +1431,8 @@ def run_pipeline(config_file: str | Path, *, validate: bool = True) -> PipelineO
     except BaseException as exc:
         if manifest.nuclear_status == "running":
             manifest.nuclear_status = "failed"
+            if review_count is not None:
+                report_submission_review(review_path, review_count, reused=reused)
         if manifest.organelle_status == "running":
             manifest.organelle_status = "failed"
         manifest.mark_failed(exc)

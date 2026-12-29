@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,7 +24,12 @@ from .output_state import output_directory_lock, publication_state
 from .pipeline import PipelineOutputs, run_pipeline
 from .pipeline_plots import PipelinePlotArtifacts, run_pipeline_plots
 from .report import ReportArtifacts, _write_html_report
-from .utils import MSSPackError, expand_user_path, resolve_path, resolve_user_path
+from .utils import (
+    MSSPackError,
+    expand_user_path,
+    resolve_path,
+    resolve_user_path,
+)
 
 
 @dataclass(frozen=True)
@@ -69,23 +75,21 @@ def _check_force_compute_root(
             )
 
 
-def _check_force_compute_links(
-    config: MSSPackConfig, *, run_busco: bool, write_report: bool,
-) -> None:
+def _check_force_compute_links(config: MSSPackConfig, *, run_busco: bool, write_report: bool) -> None:
     # Fail before creating work areas, clearing BUSCO files or publishing.
     # The cache layer also checks each actual record and all declared outputs.
     root = config.output_dir
     owners = [root / "intermediate", root / "logs", root / ".msspack-work/final", root / "plots"]
+    for owner in owners:
+        check_force_path(owner / STAGE_CACHE_DIR)
     if run_busco:
         for mode, enabled in (("cds", config.busco.run_cds), ("genome", config.busco.run_genome)):
             if enabled:
                 group = root / "busco" / mode
-                owners.append(group)
                 check_force_path(group / "raw")
+                check_force_path(group / STAGE_CACHE_DIR)
                 for stage in ("input", "processed"):
                     check_force_path(group / "logs" / f"{stage}.log")
-    for owner in owners:
-        check_force_path(owner / STAGE_CACHE_DIR)
     check_force_path(root / ".msspack-generations")
     if config.organelles:
         for directory in (".msspack-work", "logs", ".msspack-generations"):
@@ -177,6 +181,7 @@ def run_all(
     run_busco: bool = True,
     validate: bool = True,
     write_report: bool = True,
+    review_exceptions: Mapping[str, str] | None = None,
 ) -> RunArtifacts:
     started_at = datetime.now(UTC)
     started = time.perf_counter()
@@ -222,9 +227,7 @@ def run_all(
                 )
                 writer.check()
                 if force_compute:
-                    _check_force_compute_links(
-                        config, run_busco=effective_busco, write_report=write_report,
-                    )
+                    _check_force_compute_links(config, run_busco=effective_busco, write_report=write_report)
 
                 with recompute_stages(config.output_dir if force_compute else None):
                     busco_artifacts: BuscoArtifacts | None = None
@@ -235,7 +238,9 @@ def run_all(
                             prepare_only=True,
                         )
 
-                    pipeline_outputs = run_pipeline(config_file, validate=validate)
+                    pipeline_outputs = run_pipeline(
+                        config_file, validate=validate, review_exceptions=review_exceptions,
+                    )
                     # Stage refresh also covers plots, without unlinking them up front.
                     plot_artifacts = run_pipeline_plots(config_file)
                 writer.check()

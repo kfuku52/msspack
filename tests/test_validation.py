@@ -1,53 +1,81 @@
+import io
 import json
 import os
 import tempfile
+import threading
+import tomllib
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from msspack.cli import main
 from msspack.config import ToolsConfig
+from msspack.execution import append_job_if_needed
 from msspack.output_state import output_directory_lock
-from msspack.utils import CommandExecutionError, MSSPackError
+from msspack.submission_exceptions import review_directory
+from msspack.utils import CommandExecutionError, MSSPackError, link_or_copy
 from msspack.validation import (
     ValidationArtifacts,
-    ValidationCheckResult,
     ValidationOptions,
     load_validation_summary,
     run_validation,
     validate_existing,
 )
+from review_support import ValidationJobCase
 
 
-class ValidationJobTests(unittest.TestCase):
-    def setUp(self) -> None:
-        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.files = ValidationArtifacts(base / "a.ann", base / "a.fa", base / "logs", base / "results")
-        self.files.ann_path.write_text("COMMON\n")
-        self.files.fasta_path.write_text(">demo\nATG\n")
-        self.tools = {
-            name: SimpleNamespace(version="1", root=base / name)
-            for name in ("parser", "transchecker")
-        }
-        for tool in self.tools.values():
-            tool.root.mkdir()
-        self.enterContext(patch("msspack.validation.require_installed", return_value=self.tools))
-        self.parser = self.enterContext(patch("msspack.validation.run_parser"))
-        self.checker = self.enterContext(patch("msspack.validation.run_transchecker"))
-        self.parser.side_effect = lambda *args, **kwargs: self.files.parser_log.touch()
-        self.checker.side_effect = self.fake_transchecker
+class ValidationJobTests(ValidationJobCase):
+    def test_parallel_validation_during_transchecker_staging_with_incomplete_cdd(self) -> None:
+        ann, fasta = self.files.ann_path, self.files.fasta_path
+        self.files = ValidationArtifacts.for_existing_submission(ann_path=ann, fasta_path=fasta)
+        ann.write_text("demo\tsource\t1..3\n")
+        config = ann.parent / "config.toml"
+        settings = (Path(__file__).parent / "fixtures/minimal_pack/config.toml").read_text()
+        config.write_text(settings + '\n[functional_annotation]\nenabled=true\ncdd_enabled=true\n'
+                          'cdd_database="missing/Cdd"\n')
+        linked, started = threading.Event(), threading.Event()
 
-    def fake_transchecker(self, *args: object, **kwargs: object) -> None:
-        self.files.transchecker_log.touch()
-        self.files.aa_fasta.touch()
-        self.files.nuc_fasta.touch()
+        def schedule(jobs, *, action, name, **kwargs):
+            def delayed():
+                self.assertTrue(linked.wait(10))
+                action()
+            append_job_if_needed(jobs, action=delayed if name == "parser" else action, name=name, **kwargs)
 
-    def failed_checks(self) -> tuple[ValidationCheckResult, ...]:
+        def parser(*args, **kwargs):
+            self.assertEqual(self.files.aa_fasta.stat().st_nlink, 2)
+            self.files.parser_log.touch()
+            started.set()
+
+        def checker(*args, **kwargs):
+            with tempfile.TemporaryDirectory(dir=ann.parent) as staging:
+                translated = Path(staging) / "protein.fa"
+                translated.touch()
+                link_or_copy(translated, self.files.aa_fasta)
+                linked.set()
+                self.assertTrue(started.wait(10))
+            self.files.nuc_fasta.touch()
+            self.files.transchecker_log.touch()
+
+        self.files.output_dir.mkdir()
+        self.files.aa_fasta.hardlink_to(fasta)
+        with self.assertRaisesRegex(MSSPackError, "without links"):
+            validate_existing(config_file=config, ann_path=ann, fasta_path=fasta)
+        self.assertEqual(fasta.read_text(), ">demo\nATG\n")
+        self.parser.assert_not_called()
+        self.checker.assert_not_called()
+        self.files.aa_fasta.unlink()
+        self.parser.side_effect = parser
+        self.checker.side_effect = checker
+        with patch("msspack.validation.append_job_if_needed", side_effect=schedule):
+            validate_existing(config_file=config, ann_path=ann, fasta_path=fasta)
+        self.parser.assert_called_once()
+        self.checker.assert_called_once()
+        self.assertEqual(self.files.aa_fasta.stat().st_nlink, 1)
         summary = load_validation_summary(self.files.validation_summary)
-        assert summary is not None
-        self.assertEqual(summary.status, "failed")
-        return summary.checks
+        self.assertEqual([c.status for c in summary.checks], ["passed", "passed"])
 
     def test_parser_pass_then_input_change_fails_parser_and_skips_later_job(self) -> None:
         def change_input(*args: object, **kwargs: object) -> None:
@@ -515,8 +543,8 @@ class ValidationTests(unittest.TestCase):
             config_path = base / "msspack.toml"
             fixture = Path(__file__).parent / "fixtures" / "minimal_pack" / "config.toml"
             config_path.write_text(fixture.read_text(encoding="utf-8"), encoding="utf-8")
-            (base / "sample.ann.txt").touch()
-            (base / "sample.fasta").touch()
+            (base / "sample.ann.txt").write_text("sample\tsource\t1..3\n")
+            (base / "sample.fasta").write_text(">sample\nATG\n")
 
             with patch("msspack.validation.run_validation", return_value={}) as mocked:
                 validate_existing(
@@ -540,6 +568,195 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(set(ann.parent.rglob("*")), before)
         lookup.assert_not_called()
         self.assertIn(str(destination), str(raised.exception))
+
+    def _sample_submission(self) -> tuple[Path, Path, Path]:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        ann, fasta = base / "sample.ann", base / "sample.fasta"
+        ann.write_text("sample\tsource\t1..3\n")
+        fasta.write_text(">sample\nATG\n")
+        return base, ann, fasta
+
+    def test_review_writers_refuse_existing_inputs_links_and_special_files(self) -> None:
+        base, ann, fasta = self._sample_submission()
+        prior = base / "submission-review.tsv"
+        prior.write_text("published")
+        report = base / "validation/submission-review.tsv"
+        report.parent.mkdir()
+        with patch("msspack.validation.review_directory", return_value=report.parent), patch(
+            "msspack.validation.require_installed",
+        ) as lookup:
+            report.write_text("input")
+            with self.assertRaisesRegex(MSSPackError, "overwrite"):
+                validate_existing(config_file=None, ann_path=ann, fasta_path=report)
+            self.assertEqual(report.read_text(), "input")
+            report.unlink()
+            for target in (prior, base / "dangling"):
+                report.symlink_to(target)
+                with self.assertRaisesRegex(MSSPackError, "symlink"):
+                    validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
+                report.unlink()
+            report.hardlink_to(prior)
+            with self.assertRaisesRegex(MSSPackError, "links"):
+                validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
+            report.unlink()
+            report.mkdir()
+            with self.assertRaisesRegex(MSSPackError, "regular"):
+                validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
+            lookup.assert_not_called()
+        self.assertEqual(prior.read_text(), "published")
+
+    def test_review_isolated_from_configured_inputs_and_path_java(self) -> None:
+        settings = (Path(__file__).parent / "fixtures/minimal_pack/config.toml").read_text()
+        cdd = '\n[functional_annotation]\nenabled=true\ncdd_enabled=true\ncdd_database="db"\n'
+        for filename, extra in (
+            ("local-java", ""), ("input.fa", ""), ("db/Cdd.aux", cdd), ("db/Cdd.pal", cdd),
+            ("db/Cdd.rps", cdd), ("support/cdtrack.txt", '\n[functional_annotation]\ncdd_data_dir="support"\n'),
+            ("bin/java", None),
+        ):
+            for name in ("submission-review.tsv", "submission-decisions.toml"):
+                with self.subTest(source=filename, name=name), tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp).resolve()
+                    ann, fasta = base / "sample.ann", base / "sample.fasta"
+                    ann.write_text("sample\tsource\t1..3\n")
+                    fasta.write_text(">sample\nATG\n")
+                    config = None
+                    if extra is not None:
+                        config = base / "config.toml"
+                        java = json.dumps(str(base / "local-java"))
+                        config.write_text(settings.replace("[tools]", f'[tools]\njava = {java}') + extra)
+                    destination = base / "validation" / name
+                    destination.parent.mkdir()
+                    data = b"synthetic input\n"
+                    destination.write_bytes(data)
+                    destination.chmod(0o700)
+                    source = base / filename
+                    source.parent.mkdir(exist_ok=True)
+                    source.symlink_to(destination)
+                    with (
+                        patch.dict(os.environ, PATH=str(base / "bin")),
+                        patch("msspack.validation.run_validation", return_value={}) as official,
+                    ):
+                        # Even a collision inside the allocated directory must stop before any official job.
+                        with patch("msspack.validation.review_directory", return_value=destination.parent):
+                            with self.assertRaisesRegex(MSSPackError, f"overwrite.*{name}"):
+                                validate_existing(config_file=config, ann_path=ann, fasta_path=fasta)
+                        official.assert_not_called()
+                        self.assertEqual(list(destination.parent.iterdir()), [destination])
+                        self.assertEqual(source.read_bytes(), data)
+                        validate_existing(config_file=config, ann_path=ann, fasta_path=fasta)
+                        official.assert_called_once()
+                    [fresh] = destination.parent.glob("review-*/" + name)
+                    self.assertFalse(fresh.samefile(source))
+                    self.assertEqual(fresh.parent.stat().st_mode & 0o077, 0)
+                    self.assertTrue(source.is_symlink())
+                    self.assertEqual(source.read_bytes(), data)
+
+    def test_standalone_validation_preserves_configured_build_approvals(self) -> None:
+        base, ann, fasta = self._sample_submission()
+        settings = (Path(__file__).parent / "fixtures/minimal_pack/config.toml").read_bytes()
+        for name in ("validation/ddbj-validation-summary.json", "logs/parser.log", ".msspack-output.lock"):
+            destination = base / name
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(settings)
+            with self.subTest(name=name):
+                self._assert_unsafe_destination(ann, fasta, destination, config=destination)
+                self.assertEqual(destination.read_bytes(), settings)
+            destination.unlink()
+
+    def test_redirected_decisions_cannot_become_validation_outputs(self) -> None:
+        base, ann, fasta = self._sample_submission()
+        args = ["validate", "--ann", str(ann), "--fasta", str(fasta), "--review-exceptions-stdin"]
+        reviewed = base / "reviewed.toml"
+        data = ('[approvals]\n' + 'a' * 64 + ' = "Synthetic decision for another target"\n').encode()
+        for name in ("validation/ddbj-validation-summary.json", "logs/parser.log", ".msspack-output.lock"):
+            destination = base / name
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(data)
+            reviewed.symlink_to(destination)
+            before = set(base.rglob("*"))
+            with (
+                self.subTest(name=name), reviewed.open() as stream, patch("sys.stdin", stream),
+                patch("msspack.validation.require_installed", side_effect=MSSPackError("missing tools")) as lookup,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(main(args), 1)
+                self.assertEqual(reviewed.read_bytes(), data)
+                self.assertIn(str(destination), err.getvalue())
+                self.assertEqual(set(base.rglob("*")), before)
+                lookup.assert_not_called()
+            reviewed.unlink()
+            destination.unlink()
+
+    def test_validation_protects_additional_configured_inputs_through_aliases(self) -> None:
+        base, ann, fasta = self._sample_submission()
+        config = base / "config.toml"
+        settings = (Path(__file__).parent / "fixtures/minimal_pack/config.toml").read_text()
+        config.write_text(settings + '\njava = "' + str(base / "java") + '"\n'
+                          '[functional_annotation]\nreference_proteins = "ref.fa"\n'
+                          '[[organelles]]\nname = "mt"\norganelle = "mitochondrion"\n'
+                          'genbank = "mt.gb"\nassessment_json = "assessment.json"\n')
+        target = base / "validation/ddbj-validation-summary.json"
+        target.parent.mkdir()
+        for name in ("mt.gb", "assessment.json", "ref.fa", "java"):
+            source = base / name
+            target.write_bytes(b"original input\n")
+            source.symlink_to(target)
+            with self.subTest(name=name):
+                self._assert_unsafe_destination(ann, fasta, target, config=config)
+                self.assertEqual(source.read_bytes(), b"original input\n")
+            source.unlink()
+
+    def test_standalone_review_stops_before_tools_and_rechecks_after_correction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch("msspack.validation.run_validation") as run:
+            base = Path(tmp).resolve()
+            ann, fasta = base / "sample.ann", base / "sample.fasta"
+            fasta.write_text(">sample\nATG\n")
+            prior = base / "submission-review.tsv"
+            prior.write_text("published")
+            def track_review(parent):
+                nonlocal report
+                directory = review_directory(parent)
+                report = directory / "submission-review.tsv"
+                return directory
+
+            report = None
+            self.enterContext(patch("msspack.validation.review_directory", side_effect=track_review))
+            valid = "sample\tsource\t1..3\n\tCDS\t<1..3\tlocus_tag\tA\n"
+            for body, code in (
+                ("", "empty_submission"), ("COMMON\tDATATYPE\t\ttype\tWGS\n", "empty_submission"),
+                ("foo\tST_COMMENT\t\tGenome Coverage\t12x\n", "empty_submission"),
+                ("COMMON\tDATE\t\thold_date\t20410229\n" + valid, "invalid_hold_date"),
+                (valid + "\tassembly_gap\t2..3\n", "missing_estimated_length"),
+            ):
+                with self.subTest(code=code):
+                    ann.write_text(body)
+                    with self.assertRaisesRegex(MSSPackError, code) as error:
+                        validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
+                    self.assertIn(str(report), str(error.exception))
+                    self.assertIn(code, report.read_text())
+            ann.write_text("invalid row\n")
+            with self.assertRaisesRegex(MSSPackError, "submission review.*line 1"):
+                validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
+            run.assert_not_called()
+            self.assertFalse((base / "validation/ddbj-validation-summary.json").exists())
+            ann.write_text(valid)
+            run.return_value = {"validation_summary": base / "validation/ddbj-validation-summary.json"}
+            with self.assertRaisesRegex(MSSPackError, "1 unresolved.*short_cds"):
+                validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
+            run.assert_not_called()
+            audit = report.with_name("submission-decisions.toml")
+            [key] = tomllib.loads(audit.read_text())["approvals"]
+            decisions = base / "reviewed.toml"
+            decisions.write_text(f'[approvals]\n{key} = "Deliberate three-base partial test CDS"\n')
+            outputs = validate_existing(
+                config_file=None, ann_path=ann, fasta_path=fasta,
+                review_exceptions=tomllib.loads(decisions.read_text())["approvals"],
+            )
+            self.assertEqual(outputs, run.return_value)
+            run.assert_called_once()
+            self.assertIn("short_cds", report.read_text())
+            self.assertNotIn("missing_estimated_length", report.read_text())
+            self.assertEqual(prior.read_text(), "published")
 
     def test_validate_existing_protects_inputs_before_failure_summary_or_cleanup(self) -> None:
         for name in (
@@ -565,9 +782,9 @@ class ValidationTests(unittest.TestCase):
             submission.mkdir()
             ann, fasta = base / "sample.ann", base / "sample.fasta"
             original = submission / "original.ann"
-            original.touch()
+            original.write_text("sample\tsource\t1..3\n")
             ann.symlink_to(original)
-            fasta.touch()
+            fasta.write_text(">sample\nATG\n")
 
             def validate() -> None:
                 worker.submit(
@@ -710,10 +927,20 @@ class ValidationTests(unittest.TestCase):
                 patch("msspack.validation.run_parser", side_effect=fake_tool) as parser,
                 patch("msspack.validation.run_transchecker", side_effect=fake_tool) as checker,
             ):
-                for _ in range(2):
+                reports = set()
+                for attempt in range(2):
+                    if attempt:
+                        [previous] = reports
+                        previous.write_text("stale review")
                     outputs = validate_existing(
                         config_file=None, ann_path=ann_link, fasta_path=fasta_link,
                     )
+                    fresh = set((submission / "validation").glob("review-*/submission-review.tsv"))
+                    if attempt:
+                        self.assertEqual(previous.read_text(), "stale review")
+                    [review] = fresh - reports
+                    reports = fresh
+                    self.assertEqual(review.read_text(), "warning\tentry\tfeature\tlocus_tag\tlocation\tdetail\n")
                     self.assertEqual(outputs["parser_log"], submission / "logs/parser.log")
                     summary = load_validation_summary(outputs["validation_summary"])
                     assert summary is not None

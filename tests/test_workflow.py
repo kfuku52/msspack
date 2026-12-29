@@ -16,8 +16,14 @@ from msspack.cli import main
 from msspack.config import load_config
 from msspack.databases import DatabaseStatus
 from msspack.demo import write_demo_dataset
-from msspack.execution import append_job_if_needed, run_if_needed, run_named_jobs
-from msspack.pipeline import PipelineOutputs
+from msspack.execution import (
+    _cache_state_path,
+    append_job_if_needed,
+    recompute_stages,
+    run_if_needed,
+    run_named_jobs,
+)
+from msspack.pipeline import PipelineOutputs, prepare_pipeline_for_busco, run_pipeline
 from msspack.pipeline_plots import PipelinePlotArtifacts, run_pipeline_plots
 from msspack.report import ReportArtifacts
 from msspack.utils import MSSPackError
@@ -26,6 +32,70 @@ from msspack.workflow import _check_force_compute_root, _preflight, run_all
 
 @patch.dict("os.environ", MSSPACK_DB_DIR="")
 class WorkflowTests(unittest.TestCase):
+    def test_busco_preparation_does_not_require_the_annotation_database(self) -> None:
+        base = write_demo_dataset(Path(self.enterContext(tempfile.TemporaryDirectory())) / "demo")
+        config = base / "config.toml"
+        config.write_text(config.read_text().replace("[functional_annotation]\nenabled = false",
+                          '[functional_annotation]\nenabled=true\nswissprot_enabled=false\n'
+                          'pfam_enabled=false\ncdd_enabled=true\ncdd_database="missing/Cdd"'))
+        out = prepare_pipeline_for_busco(config)
+        for name in ("02.gap-normalized.genome.fasta", "12.gff.final-sorted.gff"):
+            self.assertGreater((out.intermediate / name).stat().st_size, 0)
+        with self.assertRaisesRegex(MSSPackError, "No complete CDD database prefix.*missing/Cdd"):
+            run_pipeline(config, validate=False)
+        self.assertFalse((out.root / "final").exists())
+
+    def test_busco_lineage_input_is_untouched_by_review_even_with_a_reverse_link(self) -> None:
+        base = write_demo_dataset(Path(self.enterContext(tempfile.TemporaryDirectory())) / "demo")
+        config = base / "config.toml"
+        with config.open("a") as handle:
+            handle.write('\n[busco]\nrun_cds=true\nlineage_dataset="synthetic_odb10"\n')
+        settings = load_config(config)
+        dataset = settings.busco_database_dir / "lineages/synthetic_odb10/dataset.cfg"
+        dataset.parent.mkdir(parents=True)
+        target = settings.output_dir / ".msspack-work/final/submission-decisions.toml"
+        target.parent.mkdir(parents=True)
+        original = b"name=synthetic_odb10\n"
+        target.write_bytes(original)
+        dataset.symlink_to(target)
+
+        def compare(*args, **kwargs):
+            self.assertEqual(dataset.read_bytes(), original)
+
+        with patch("msspack.workflow._preflight"), patch("msspack.workflow.run_busco_comparison", compare):
+            # An actual clash must fail before either review artifact is published.
+            with patch("msspack.pipeline.review_directory", return_value=target.parent):
+                with self.assertRaisesRegex(MSSPackError, "overwrite.*submission-decisions"):
+                    run_all(config, validate=False)
+            self.assertEqual(dataset.read_bytes(), original)
+            self.assertFalse(target.with_name("submission-review.tsv").exists())
+            self.assertFalse((settings.output_dir / "final").exists())
+            with self.assertRaisesRegex(MSSPackError, "13 unresolved"):
+                run_all(config, validate=False, review_exceptions={})
+            self.assertFalse((settings.output_dir / "final").exists())
+            result = run_all(config, validate=False)
+        self.assertTrue(dataset.is_symlink())
+        self.assertEqual(dataset.read_bytes(), original)
+        self.assertIn("(approved)", (result.pipeline.final / target.name).read_text())
+
+    def test_ordinary_run_refuses_staging_redirected_into_active_generation(self) -> None:
+        base = write_demo_dataset(Path(self.enterContext(tempfile.TemporaryDirectory())) / "demo")
+        config = base / "config.toml"
+        out = run_pipeline(config, validate=False)
+        active = out.final.resolve()
+        original = {p.name: p.read_bytes() for p in active.iterdir()}
+        with (base / "genome.fa").open("a") as handle:
+            handle.write("ACGT\n")
+        staged = out.root / ".msspack-work/final"
+        staged.rename(staged.with_name("saved"))
+        staged.symlink_to(active, target_is_directory=True)
+        for command, options in ((run_all, {"run_busco": False, "validate": False}), (prepare_pipeline_for_busco, {})):
+            with self.subTest(command=command.__name__), self.assertRaisesRegex(MSSPackError, "symlink"):
+                command(config, **options)
+            self.assertTrue(staged.is_symlink())
+            self.assertEqual(out.final.resolve(), active)
+            self.assertEqual({p.name: p.read_bytes() for p in active.iterdir()}, original)
+
     def test_force_compute_is_local_to_run_and_expires_on_parallel_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
             base = write_demo_dataset(Path(tmp) / "demo")
@@ -72,6 +142,15 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(contexts[0].run(stage, untouched))
             self.assertFalse(stage(logs / "transchecker"))
             self.assertTrue(stage(logs / "parser"))
+
+    def test_force_checks_sibling_cache_when_output_is_the_refresh_root(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = base / "output"
+        root.mkdir()
+        (base / ".msspack-cache").symlink_to(root, target_is_directory=True)
+        with recompute_stages(root), self.assertRaisesRegex(MSSPackError, r"symlink.*\.msspack-cache"):
+            _cache_state_path([root])
+        self.assertEqual(list(root.iterdir()), [])
 
     def test_force_checks_actual_stage_outputs_and_cache_before_mutation(self) -> None:
         for relative in ("owner", "owner/.msspack-cache", "owner/secondary", "record"):

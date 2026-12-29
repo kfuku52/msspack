@@ -27,6 +27,7 @@ _PACKAGE_FILES = (
     "msspack/demo_data/expected-summary.json",
     "msspack/demo_data/genome.fa",
     "msspack/demo_data/reference.faa",
+    "msspack/demo_data/review.toml",
     "msspack/functional_annotation.py",
     "msspack/output_state.py",
     "msspack/product_names.py",
@@ -59,11 +60,15 @@ _SDIST_FILES = (
     "tests/test_workflow.py",
     "tests/test_submission_update.py",
     "tests/test_audit_regressions.py",
+    "tests/fixtures/minimal_pack/benchmark-reviews.toml",
+    "tests/fixtures/minimal_pack/busco-reviews.toml",
     "tests/fixtures/minimal_pack/config.toml",
     "tests/fixtures/minimal_pack/expected.ann.txt",
     "tests/fixtures/minimal_pack/expected.fasta",
     "tests/fixtures/minimal_pack/input.fa",
     "tests/fixtures/minimal_pack/input.gff3",
+    "tests/fixtures/minimal_pack/review.toml",
+    "tests/fixtures/minimal_pack/variant-reviews.txt",
 )
 
 

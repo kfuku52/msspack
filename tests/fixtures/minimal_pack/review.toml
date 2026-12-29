@@ -1,0 +1,5 @@
+# Exact minimal test pair only. Never use this fixture for submission.
+[approvals]
+d9ed51499e2ada2678d3719110540bee7e80b143beb893bc949282a6f4983d5b = "ctg1: Short entry deliberately retained to exercise compact fixture assembly."
+951df5e674d7db042474585eb8d3af60e709f20e47e32b4f59bd453adab8a6bd = "Fix_gene1: Short coding model intentionally used to test rendering and translation."
+784790f36c6538d1ec4ef322f6efd720874d6bc983baaf15fb923e7c505fb6d4 = "Fix_gene1: Shared RNA and CDS ends exercise transcript retention without invented UTRs."

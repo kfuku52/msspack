@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 
@@ -219,9 +221,12 @@ def prepare_case(base: Path, args: argparse.Namespace) -> Workload:
                          svg=result.plots.gene_flow_svg)
 
         return Workload(action, lambda: paths)
+
+    from benchmark_reviews import check_pack_review, pack_approvals
     from msspack.pipeline import run_pipeline
 
     template = (base / "config.toml").read_text()
+    approvals = pack_approvals(base, size, exons=args.exons)
     run_number = 0
 
     def action() -> object:
@@ -229,10 +234,14 @@ def prepare_case(base: Path, args: argparse.Namespace) -> Workload:
         config = base / "config.toml"
         config.write_text(template.replace("build/MSSPackDemo", f"build/run{run_number}"))
         run_number += 1
-        result = run_pipeline(config, validate=False)
+        result = run_pipeline(config, validate=False, review_exceptions=approvals)
         paths.update(annotation=result.ann_path, fasta=result.fasta_path)
 
-    return Workload(action, lambda: paths)
+    def outputs() -> dict[str, Path]:
+        check_pack_review(paths["annotation"].parent, approvals)
+        return paths
+
+    return Workload(action, outputs)
 
 
 def main() -> None:
@@ -255,6 +264,14 @@ def main() -> None:
 
             stack.enter_context(database_directory_override(str(base.resolve() / "msspack_db")))
         workload = prepare_case(base, args)
+        if args.case == "pack":
+            # A single review field can contain the entire joined location. The
+            # synthetic GFF includes both exon and CDS rows for every interval.
+            gff_size = (base / "annotation.gff3").stat().st_size
+            limit = csv.field_size_limit()
+            if gff_size > limit:
+                stack.callback(csv.field_size_limit, limit)
+                csv.field_size_limit(gff_size)
         workload.action()
         expected = workload.checksum()
         wall, cpu, allocations = [], [], []

@@ -2,8 +2,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from msspack.busco import run_busco_comparison
+from msspack.busco import BuscoSummary, _write_summary_json, run_busco_comparison
 from msspack.ddbj_tools import install_component, run_parser, run_transchecker
 from msspack.mss_converter import ConversionOptions, convert_gff_to_mss
 from msspack.organelles import prepare_organelles
@@ -191,42 +192,79 @@ class ExternalDdbjTests(unittest.TestCase):
             self.assertIn("jParser (Ver. 6.80) finished", (base / "parser.log").read_text())
 
 
+def _busco_fixture(
+    base: Path, *, lineage: str = "bacteria_odb12", download_path: str = "", offline: bool = True,
+) -> Path:
+    fixture = Path(__file__).parent / "fixtures" / "minimal_pack"
+    decisions = (fixture / "busco-reviews.toml").read_text().split("[approvals]")[1]
+    sequence = "ATG" + "AAA" * 38 + "TAA"
+    (base / "input.fa").write_text(f">ctg1\n{sequence}\n", encoding="utf-8")
+    (base / "input.gff3").write_text(
+        "##gff-version 3\n"
+        "ctg1\tsrc\tgene\t1\t120\t.\t+\t.\tID=gene1\n"
+        "ctg1\tsrc\tmRNA\t1\t120\t.\t+\t.\tID=tx1;Parent=gene1;product=test%20protein\n"
+        "ctg1\tsrc\texon\t1\t120\t.\t+\t.\tID=tx1.ex1;Parent=tx1\n"
+        "ctg1\tsrc\tCDS\t1\t120\t.\t+\t0\tID=tx1.cds1;Parent=tx1\n",
+        encoding="utf-8",
+    )
+    config_text = (fixture / "config.toml").read_text(encoding="utf-8")
+    config_text = config_text.replace("[project.approvals]", "[project.approvals]" + decisions)
+    config_text += (
+        "\n[busco]\n"
+        'command = "busco"\n'
+        "run_cds = true\n"
+        "run_genome = false\n"
+        'cds_mode = "transcriptome"\n'
+        f'lineage_dataset = "{lineage}"\n'
+        "auto_lineage = false\n"
+        "threads = 2\n"
+        f'download_path = "{download_path}"\n'
+        f'offline = {"true" if offline else "false"}\n'
+    )
+    config_path = base / "config.toml"
+    config_path.write_text(config_text, encoding="utf-8")
+    return config_path
+
+
+class OfflineBuscoFixtureTests(unittest.TestCase):
+    @patch.dict(os.environ, MSSPACK_DB_DIR="")
+    def test_external_fixture_passes_review_before_both_busco_comparisons(self) -> None:
+        def synthetic_summary(*, label, input_fasta, summary_json_path, lineage_dataset, **kwargs):
+            summary = BuscoSummary(
+                label, input_fasta, "transcriptome", lineage_dataset, "fixture", 0, 0, 0, 0, 100, 1,
+            )
+            _write_summary_json(summary, summary_json_path)
+            return summary
+
+        with tempfile.TemporaryDirectory() as tmp_dir, patch(
+            "msspack.busco._run_busco_once", side_effect=synthetic_summary,
+        ) as compare:
+            base = Path(tmp_dir)
+            config = _busco_fixture(base)
+            artifacts = run_busco_comparison(config)
+            self.assertEqual([call.kwargs["label"] for call in compare.call_args_list], ["input", "processed"])
+            self.assertIsNotNone(artifacts.cds)
+            self.assertTrue(artifacts.cds.comparison_json.is_file())
+            final = base / "build/Fixture/final"
+            report = (final / "submission-review.tsv").read_text()
+            self.assertIn("short_wgs_entry", report)
+            self.assertIn("mrna_cds_exact_match", report)
+            self.assertNotIn("short_cds", report)
+            self.assertEqual((final / "submission-decisions.toml").read_text().count("(approved)"), 2)
+
+
 @unittest.skipUnless(
     os.environ.get("MSSPACK_RUN_BUSCO_EXTERNAL") == "1",
     "set MSSPACK_RUN_BUSCO_EXTERNAL=1 to run BUSCO",
 )
 class ExternalBuscoTests(unittest.TestCase):
     def test_busco_comparison_completes_with_real_binary(self) -> None:
-        fixture = Path(__file__).parent / "fixtures" / "minimal_pack"
         with tempfile.TemporaryDirectory() as tmp_dir:
-            base = Path(tmp_dir)
-            sequence = "ATG" + "AAA" * 38 + "TAA"
-            (base / "input.fa").write_text(f">ctg1\n{sequence}\n", encoding="utf-8")
-            (base / "input.gff3").write_text(
-                "##gff-version 3\n"
-                "ctg1\tsrc\tgene\t1\t120\t.\t+\t.\tID=gene1\n"
-                "ctg1\tsrc\tmRNA\t1\t120\t.\t+\t.\tID=tx1;Parent=gene1;product=test%20protein\n"
-                "ctg1\tsrc\texon\t1\t120\t.\t+\t.\tID=tx1.ex1;Parent=tx1\n"
-                "ctg1\tsrc\tCDS\t1\t120\t.\t+\t0\tID=tx1.cds1;Parent=tx1\n",
-                encoding="utf-8",
+            config_path = _busco_fixture(
+                Path(tmp_dir), lineage=os.environ.get("MSSPACK_BUSCO_LINEAGE", "bacteria_odb12"),
+                download_path=os.environ.get("MSSPACK_BUSCO_DOWNLOAD_PATH", ""),
+                offline=os.environ.get("MSSPACK_BUSCO_OFFLINE") == "1",
             )
-            config_text = (fixture / "config.toml").read_text(encoding="utf-8")
-            download_path = os.environ.get("MSSPACK_BUSCO_DOWNLOAD_PATH", "")
-            config_text += (
-                "\n[busco]\n"
-                'command = "busco"\n'
-                "run_cds = true\n"
-                "run_genome = false\n"
-                'cds_mode = "transcriptome"\n'
-                f'lineage_dataset = "{os.environ.get("MSSPACK_BUSCO_LINEAGE", "bacteria_odb12")}"\n'
-                "auto_lineage = false\n"
-                "threads = 2\n"
-                f'download_path = "{download_path}"\n'
-                f'offline = {"true" if os.environ.get("MSSPACK_BUSCO_OFFLINE") == "1" else "false"}\n'
-            )
-            config_path = base / "config.toml"
-            config_path.write_text(config_text, encoding="utf-8")
-
             artifacts = run_busco_comparison(config_path)
 
             self.assertIsNotNone(artifacts.cds)

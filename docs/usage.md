@@ -104,8 +104,9 @@ the config directory. An explicit `busco.download_path` independently overrides
 Use a dedicated database directory. If `manifest.json` belongs to another
 application, leave it in place and choose a different database root.
 
-`run --no-busco` skips BUSCO. Both `run` and `pack` accept `--no-validate` to
-skip configured DDBJ validation without editing the config. `run --no-report`
+`run --no-busco` skips BUSCO. `run`, `pack` and `organelles` accept `--no-validate`
+to skip Parser and transChecker. [Built-in review](#submission-review) still
+runs with this flag or with both tools disabled in the config. `run --no-report`
 still generates plots. `pack` omits BUSCO, plots and the HTML report.
 Use `plot` for standalone figures or `report` to create or reuse the plots
 and write the HTML report.
@@ -133,7 +134,7 @@ Useful settings omitted from the starter file include:
 | `pipeline.gapjust_gap_len` | `100` | Normalized internal gap length, in bases |
 | `pipeline.gapjust_min`, `pipeline.gapjust_max` | `80`, `120` | Lower bound for expanding shorter gaps / upper bound for shrinking longer gaps, in bases |
 | `pipeline.replace_product_with` | `"hypothetical protein"` | Replacement for configured product patterns |
-| `pipeline.validate_with_parser`, `pipeline.validate_with_transchecker` | `true`, `true` | Enable validation in `pack`/`run` |
+| `pipeline.validate_with_parser`, `pipeline.validate_with_transchecker` | `true`, `true` | Enable the respective official tool during builds |
 | `tools.java` | `"java"` | Java executable |
 | `tools.java_heap` | `"16G"` | Java maximum heap setting |
 | `tools.cache_dir` | platform cache | DDBJ tool cache location |
@@ -176,9 +177,12 @@ and keeps other verified tools. It never falls back to an older version.
 Use `doctor --config` with your project TOML to check the cache location and
 see how to reinstall a damaged tool. Disabled checks remain optional.
 
-`validate --ann FILE --fasta FILE` always requests **both** DDBJ tools, even if
-`--config` disables pipeline validation. Its optional config supplies Java/cache
-settings; without it, platform cache and `java` with a `16G` heap are used.
+`validate --ann FILE --fasta FILE` first writes and enforces a fresh
+`validation/review-*/submission-review.tsv` beside the resolved ANN. It preserves
+any `submission-review.tsv` next to the ANN. If review succeeds, it requests
+**both** DDBJ tools, even if `--config` disables pipeline validation.
+The optional config supplies tool settings and [review decisions](#review-and-retry).
+Without it, `validate` uses the platform cache and `java` with a `16G` heap.
 Standalone validation writes `logs/` and `validation/` beside the resolved
 annotation file regardless of `project.output_dir`. It does not upload a submission.
 
@@ -192,9 +196,12 @@ pairs concurrently, put their annotations in separate directories.
 The annotation, FASTA and optional config must be regular files or symlinks to
 regular files. Before creating the lock file or directories, `validate`
 rejects redirected output directories, linked or special output files, and
-outputs that would overwrite an input. This check covers the lock file, logs,
-tool results, translated FASTA files, the summary and both cache records under
-`logs/.msspack-cache/`. Existing regular outputs can be reused.
+outputs that would overwrite the ANN, FASTA or config. This check covers
+the lock file, logs, tool results, translated FASTA files, the summary and
+both cache records under `logs/.msspack-cache/`. Existing regular tool
+outputs can be reused. Each attempt writes the TSV and decision record
+in a fresh private directory under `validation/`. Use the paths printed
+for that attempt.
 
 `doctor --config` requires a BUSCO executable and usable database directory
 when either comparison mode is enabled. The demo config disables DDBJ validation
@@ -204,6 +211,145 @@ with both modes disabled or during `run --no-busco` preflight. Without a config,
 `doctor` treats BUSCO as optional. It neither runs BUSCO nor verifies lineage contents.
 
 ## Submission review
+
+### What stops submission
+
+`run`, `pack` and `organelles` require a complete built-in review of each
+candidate ANN before publication. A build can reuse a content-verified review,
+but enforces the result again on every run. `validate` requires the same
+checks before looking up the official tools. The CLI prints counts and the
+report path to stderr. These checks run locally without Java.
+
+**Any unresolved finding stops the command with a nonzero exit status.**
+Correct each warning or [record a human decision](#review-and-retry) for that
+specific finding. Neither disabling external tools nor forcing a rebuild
+bypasses review. The following errors always require correction.
+
+- Review must be able to read the annotation and produce a complete report.
+  Keep the three to five tab-separated columns unambiguous. Remove any UTF-8
+  byte order mark or padding around entry, feature, location and qualifier
+  fields. A qualifier continuation needs a name in column four and blank
+  columns one through three. Review can recognize padded labels to report
+  additional findings, but `ambiguous_annotation_row` always requires correction.
+- The ANN needs at least one sequence entry outside `COMMON`. Group each
+  sequence's rows together with one name and one local `source` span. For
+  WGS use an exact `1..N` span so review can measure the entry. The FASTA needs at least
+  one record. Every record needs an identifier and an IUPAC nucleotide
+  sequence. A header followed only by `//` fails, even after a valid record.
+  Reserve `COMMON` for shared metadata. If it names a contig, rename that
+  contig consistently in the sequence and annotation inputs before retrying.
+  Diagnostic review still lists warnings for features at those coordinates.
+- Review must be able to read each CDS location. A supplied `codon_start`
+  must occur once and have value `1`, `2` or `3`. Fix `unreviewed_cds_location`
+  and `unreviewed_codon_start` at source. Neither can be approved. A measurable
+  short or partial CDS can still be reviewed on its evidence.
+- Each `assembly_gap` needs exactly one `estimated_length` of `known` or
+  `unknown`. Numbers are invalid. The location must not use `join`, `order`
+  or `complement`. An unknown gap needs an exact local point or interval.
+  Fuzzy, missing or reversed coordinates prevent length verification.
+  Unknown gaps in one ANN must have the same length across all entries and
+  each must be under 1000 bp. Known gaps can have different lengths. Review never infers
+  a length from a different file or changes the sequence.
+- `DATE` is optional. If supplied, use one `DATE` block in `COMMON` with
+  one `hold_date`. Supply a real calendar date in eight ASCII digits (`YYYYMMDD`).
+  See the [DDBJ MSS file format](https://www.ddbj.nig.ac.jp/ddbj/file-format.html).
+
+On failure, read the error and open the indicated candidate report if
+written. Even if review succeeds and tool discovery, validation or publication
+then fails, stderr gives the counts and paths to that attempt's TSV and
+decision record. Correct the inputs or configuration and rerun. The previous
+generation for a failed target remains active. In a combined build the
+nuclear pair may already be published. See [recovery](execution-integrity.md#recovering-from-a-failed-run).
+The official validation summary records Parser and transChecker only.
+If review stopped the command, any older tool results refer to a previous attempt.
+
+### Review and retry
+
+For example, with `project.output_dir = "build/MySubmission"`, run a local
+build and inspect both files at the paths printed on failure.
+
+```bash
+msspack pack --config my_submission.toml --no-validate
+```
+
+1. Open the reported `build/MySubmission/.msspack-work/review-*/submission-review.tsv`.
+   Read the complete rows, including locations and details. For example, fix
+   an invalid hold date using the verified release plan. Check any short CDS
+   against the underlying evidence. Correct the source data or config and
+   repeat the build before considering exceptions. Never edit a cached report.
+2. If a warning remains and you have evidence to keep the feature, open the
+   adjacent `submission-decisions.toml`. Match its numbered comments to the
+   TSV (header is row 1). Copy only the reviewed ID lines into
+   `[project.approvals]` in `my_submission.toml` outside the output tree.
+   Replace each empty string with your own reason. For example,
+   a reviewer who verified a deliberately different organelle depth could
+   record the following, substituting the actual ID and evidence.
+
+   ```toml
+   [project.approvals]
+   "<exact 64-character ID from this row>" = "Independent read mapping confirms the plastid depth in the assembly log."
+   ```
+
+3. Retry using the updated config. Any unresolved rows still stop the build.
+   Once ready, run with the configured official checks enabled.
+
+```bash
+msspack pack --config my_submission.toml
+```
+
+For combined builds, keep the nuclear decisions and add the reviewed
+organelle IDs under the same `[project.approvals]` heading. Use the printed
+`organelles/.msspack-work/candidate-*/` path for that attempt. Use the gate's
+IDs even if you first ran `review-submission` for diagnostics.
+
+Each ID covers the exact ANN and FASTA bytes, the nuclear ANN when used
+as a companion, all six warning fields and the TSV record number. Identical
+rows therefore need separate decisions. Unmatched IDs grant nothing.
+Changes to a file can require fresh review of every warning. Supply one
+nonblank single-line reason per ID. Duplicate keys, wildcards and code names
+are invalid. To revoke a decision, remove the line and retry.
+
+`pack`, `run`, `organelles` and `validate --config` read the config again
+on each invocation. To override all configured decisions once, pipe a single
+TOML `[approvals]` table to `--review-exceptions-stdin`. An empty table
+grants no exceptions. Keep decision files outside managed output, database
+and tool directories. Builds reject direct file redirection because their
+stages and external programs can write to many locations.
+
+For an existing pair, inspect both reports under `validation/review-*/`.
+`validate` can also check a redirected file against all its destinations.
+Copy the reviewed IDs and reasons under `[approvals]` in a separate
+`reviewed.toml` and retry with
+`msspack validate --ann input.ann.txt --fasta input.fasta --review-exceptions-stdin < reviewed.toml`.
+Without a config, `validate` has no approvals unless you supply them on stdin.
+It always reviews the explicit ANN and FASTA. It does not load a companion
+ANN or apply build-specific sample, date or intron settings.
+
+In Python, `run_pipeline`, `run_all`, `prepare_organelles` and
+`validate_existing` accept `review_exceptions` as a mapping from exact
+IDs to reasons. For example, `review_exceptions=tomllib.loads(text)["approvals"]`
+uses the same table as the CLI. Omitting the mapping or passing `None` uses
+the configured decisions. An explicit mapping replaces them, so `{}` grants
+no exceptions.
+
+The six-column TSV always includes approved findings. The adjacent
+`submission-decisions.toml` records matching IDs and justifications.
+Treat those reasons as part of your output when sharing files. They document
+the reviewer's judgment and do not establish DDBJ acceptance.
+
+The demo and `tests/fixtures/minimal_pack/` configs include exact synthetic
+decisions under `[project.approvals]`. Their `review.toml` files show the
+standard input format for those pairs. The minimal fixture provides
+`variant-reviews.txt` and `busco-reviews.toml` for synthetic test variants.
+Never use these decisions for a real submission.
+
+The [synthetic pack benchmarks](performance-review.md) supply their own
+decisions for the exact pair and findings predicted by each generator
+before warmup. The scripts check the published audit after each run.
+`benchmark-reviews.toml` in the minimal fixture records the two-gene
+expectations for tests only. No benchmark decisions ship in the demo configs.
+
+### Findings for curator review
 
 With `pipeline.feature_with_gap = "misc_feature"`, the final annotation retains
 the joined coding fragments and a note when a gap-adjusted mRNA and a coding
@@ -218,18 +364,309 @@ Use the review and the available splice or assembly evidence to decide how to
 represent each flagged feature.
 
 `pack`, `run`, and `organelles` write `submission-review.tsv` beside the
-published ANN/FASTA files. The table reports missing WGS coverage, CDSs under
-93 coding bases (including the terminal codon, when present), one-base CDS
-segments, shared segments on the same strand at distinct loci, and tRNA
-gene/product mismatches. Partial CDSs are flagged for separate review. Warnings
-include locations and locus tags and require a decision from the curator or
-submitter. They do not change models or replace Parser/transChecker.
+published ANN/FASTA files. The six columns give the warning, entry, feature,
+locus tag, location and detail. The table also reports missing WGS coverage,
+one-base CDS segments, shared same-strand segments at distinct loci and tRNA
+gene/product mismatches. Use these warnings and thresholds for curator review.
+Review preserves all submitted data and does not replace Parser/transChecker.
 
-Review an existing MSS ANN without rebuilding or validating its sequences:
+- `short_wgs_entry` flags entries under 1000 bp only when the COMMON
+  `DATATYPE` has `type=WGS` and the entry has exactly one `source` with an
+  exact `1..N` span. Check the assembly evidence before deciding whether
+  to retain a short entry.
+- `missing_genome_coverage` uses the same effective Genome Coverage as
+  metadata comparison. An entry inherits the `COMMON` value unless it
+  supplies its own. An empty or whitespace-only value counts as missing,
+  even when it overrides a depth in `COMMON`. The report names `COMMON`
+  if all WGS entries lack coverage. Supply a verified depth such as
+  `30x` or use `Unknown` when the depth is unknown.
+- `short_cds` flags fewer than 93 coding bases. Review sums the spliced
+  intervals on either strand, subtracts `codon_start - 1` once and counts
+  the terminal stop if present. It does not infer a translation. Check the
+  evidence for a true short protein in an apparently complete
+  [CDS](https://www.ddbj.nig.ac.jp/ddbj/cds.html). Review partial CDSs
+  (fuzzy boundaries or an initial offset) and exceptional CDSs in light
+  of their locations and qualifiers.
+- `cds_product_review` gives the final [product](https://www.ddbj.nig.ac.jp/ddbj/qualifiers.html#product)
+  and reasons to check it, such as a locus or accession identifier, repeated
+  domain wording, a vague name or broken punctuation. An `organelle`
+  qualifier in COMMON or the entry's `source` suppresses only the check for
+  organellar symbols such as `Nad5`. These heuristics never assign or rewrite
+  products. Both size and product checks skip CDSs marked `pseudo` or
+  `pseudogene`.
+
+For a nonblocking diagnostic of a readable ANN, choose a separate output
+path. `review-submission` lists all ANN findings as warnings, including a
+missing sequence source or repeated `source` blocks in a sequence or
+`COMMON` (`unreviewed_source`). It takes no FASTA and grants no approval.
+Findings alone leave the exit status
+at zero. File, parsing and option errors still fail.
 
 ```bash
 msspack review-submission --ann input.ann.txt --output submission-review.tsv
 ```
+
+### Transcript and intron review
+
+Automatic and standalone reviews use the features that survive in each final
+ANN. They leave the annotation unchanged. Within one entry and `locus_tag`,
+review compares a single mRNA and CDS on the same strand. It clips the mRNA
+exons to the CDS bounds and requires every resulting interval to match a CDS
+interval in order. Extra terminal exons are allowed outside those bounds.
+
+- `mrna_cds_exact_match` reports the mRNA when both outer coordinates match.
+- `mrna_cds_shared_end` reports the mRNA when only one outer coordinate
+  matches. Both checks compare numeric coordinates even if the CDS has a
+  partial marker. The detail identifies shared ends and existing mRNA markers.
+  On the forward strand, the left (low) end is 5′ and the right (high) end is
+  3′. On the reverse strand these are 3′ and 5′ respectively. The marker is
+  always `<` at the low end and `>` at the high end. Mark an mRNA end only
+  when transcript evidence confirms it is partial. Matching ends alone
+  establish neither partiality nor the presence or extent of a UTR.
+- `redundant_intron` reports an explicit `intron` spanning exactly the bases
+  between consecutive exons of the same local, stranded model. A lone mRNA
+  or CDS can also establish the junction. Check for and preserve any unique
+  annotation before considering omission.
+
+Review compares explicit `gene` qualifiers and transcript IDs across the
+mRNA, CDS and same-strand features at the locus. An `exon` or `intron` must
+match a segment or junction of either model exactly. Even an exceptional
+intron can supply conflicting evidence, though it cannot trigger
+`redundant_intron`.
+
+Review considers an explicit `5'UTR` or `3'UTR` when it exactly matches
+whole mRNA exons, whole CDS segments or the portions of mRNA exons on one
+side of the CDS. A joined UTR must match consecutive segments in one such
+chain. Review ignores fuzzy, opposite-strand or nonmatching exon, intron
+and UTR rows.
+
+The `5'UTR` must precede the `3'UTR` in transcript order, at lower
+coordinates on the forward strand and higher coordinates on the reverse
+strand. Overlapping or reversed labels suppress the structural warnings
+even for a lone mRNA with matching IDs. When a CDS is present, each matched
+UTR must lie entirely on its named side of the CDS. An exact match to a
+coding segment rules out the candidate even for a lone CDS. Review does
+not infer missing UTRs or CDS boundaries.
+
+If a matching exon, intron or UTR has multiple `locus_tag` qualifiers,
+review skips the candidate even when the tag values are identical. This
+rule applies only to named loci where the part matches on the same strand.
+
+A `gene` feature with the same `locus_tag` in the entry can also supply a
+gene name or transcript ID. Conflicting names or IDs suppress all three
+warnings for that locus. Review ignores missing or blank names and IDs.
+
+Review reads transcript IDs from `transcript_id` qualifiers and notes that
+begin with `transcript_id:` or `transcript_id=` after any leading whitespace.
+It ignores labels embedded in database references, URLs or other prose.
+The converter writes each ID in a separate note. Colons, commas, semicolons
+and spaces within the decoded ID are significant. If a transcript ID note
+contains a second label, review skips the candidate because that label could
+be part of the ID itself. Separate notes with the same ID are unambiguous.
+
+These checks cover local points, ranges, `join(...)` and their outer
+`complement(...)` forms in genomic order. They skip ambiguous loci,
+exceptional models such as pseudogenes or trans-splicing, remote or
+noncollinear intervals and fuzzy internal splice boundaries. They do not
+reconstruct GFF relationships or validate general INSDC locations.
+
+### Preparing a reviewed ANN
+
+`prepare-submission` reads a final ANN from any software, one entry at a time.
+It supports [transcript edits](#transcript-and-intron-review) and
+[selected organelle tRNA genes](#simplifying-an-organelle-trna-gene) in the
+same run. It needs no config, warning TSV or FASTA. Choose at least one edit
+and an unused output path outside `final/`. Existing files and links, including
+dangling links, are refused. The new ANN is published only after all entries
+and explicit requests pass. Both `prepare-submission` and `prepare-update`
+review the resulting ANN and print warning counts by code to stderr without
+creating a sidecar. These intermediate edits can proceed even when findings
+would block submission. Neither editing nor diagnostic review approves any
+finding. Run `review-submission` on the result for details.
+
+Use a headerless, tab-separated ANN with three to five columns, encoded as
+UTF-8 without a byte order mark (BOM). An optional initial `COMMON` holds
+metadata. Keep each sequence's rows together with one `source` at `1..N`
+before biological features. Metadata such as `TOPOLOGY` may precede the
+source. Qualifier continuations need a qualifier name and blank entry,
+feature and location columns.
+
+Every participating mRNA and CDS must fit within that entry's `1..N`. If
+`codon_start` is present on a model, it must occur once with value `1`, `2`
+or `3`. Both omission options leave the locus unchanged if either check
+fails. Explicitly requesting a partial end there stops the command without
+publishing an ANN. These checks apply only to the models used for edits.
+
+- `--omit-redundant-introns` removes an explicit intron only when its sole
+  qualifier is one `locus_tag` and it exactly matches a junction of a surviving
+  mRNA or CDS. Unmatched introns, additional evidence and introns supported
+  only by a `misc_feature` stay in the ANN.
+- `--omit-redundant-mrna` removes an unmarked mRNA only if its same-locus CDS
+  has identical ordered, stranded exons and preserves every mRNA qualifier
+  and value. An mRNA with a `product` qualifier always stays, even when the CDS
+  has the same product. CDS partial markers stay on the CDS.
+- Repeat `--mark-mrna-partial ENTRY LOCUS END` for exact entry names and
+  `locus_tag` values. Use `5`, `3` or `both` only when evidence confirms
+  partiality at those biological ends. Each must match the CDS boundary of
+  one unambiguous pair. On `complement(...)`, including joined exons, 5′ is
+  high (`>`) and 3′ is low (`<`). On the forward strand 5′ is low (`<`) and
+  3′ is high (`>`). Existing markers stay in place. A selected mRNA takes
+  priority over omission. Unsupported locations, singleton terminal exons
+  at requested ends and unmatched selections abort the edit.
+
+For example, if evidence confirms a partial 5′ end at `Gene_001` on `ctg1`,
+combine that selection with the desired omissions. Inspect the diff and
+repeat review before running DDBJ validation with the original matching FASTA.
+
+```bash
+msspack prepare-submission --ann input.ann.txt --output revised.ann.txt \
+  --omit-redundant-introns --omit-redundant-mrna --mark-mrna-partial ctg1 Gene_001 5
+diff -u input.ann.txt revised.ann.txt
+msspack review-submission --ann revised.ann.txt --output revised-review.tsv
+msspack validate --ann revised.ann.txt --fasta input.fasta
+```
+
+The summary counts explicit introns removed and kept (`omitted_introns`,
+`retained_introns`), mRNA blocks removed (`omitted_mrnas`) and newly inserted
+markers (`marked_mrna_ends`). Repeating an existing mark adds zero. No UTRs
+are inferred. Entry names, sequences, CDS blocks, products, gaps and metadata
+stay unchanged.
+
+### Simplifying an organelle tRNA gene
+
+Use `--simplify-trna-gene ENTRY LOCUS ORIGINAL_GENE` only after verifying the
+gene and product against the annotation evidence and confirming with the
+curator that the suffix should be removed. An `organelle_trna_gene_suffix`
+warning alone is insufficient. For example, if both changes are confirmed,
+this writes a new ANN with `trnH` and `trnfM` at the two selected loci
+without rebuilding the submission.
+
+```bash
+msspack review-submission --ann organelles.ann.txt --output before.tsv
+msspack prepare-submission --ann organelles.ann.txt --output revised.ann.txt \
+  --simplify-trna-gene cp T1 trnH-GUG --simplify-trna-gene mt T2 trnfM-CAU
+diff -u organelles.ann.txt revised.ann.txt
+msspack review-submission --ann revised.ann.txt --output after.tsv
+```
+
+Repeat the flag once per locus. Copy all three values exactly from the final
+ANN. The following constraints apply only to the selections.
+
+- Use a sequence entry name without whitespace. The entry must have one
+  local `source` at `1..N` with a single explicit
+  `organelle` of `mitochondrion`, `plastid` or `plastid:chloroplast`. A value
+  inherited from `COMMON` is insufficient.
+- The tRNA must have exactly one each of `locus_tag`, `gene` and `product`.
+  The tag must be unique within the entry and use only ASCII letters, digits,
+  underscores, dots or hyphens. Only `note` may appear in addition, once or
+  repeatedly. A separate `anticodon`, `exception` or any other qualifier
+  prevents the edit.
+- Verify every note yourself, including text such as `plastid-derived` or
+  references to the old gene. The command preserves each note byte for byte.
+  It never uses notes to select a tRNA or interpret its biology.
+- Use exact local points, ranges or `join(...)` intervals in genomic order,
+  optionally inside `complement(...)`. The tRNA must fit within the source.
+  Partial ends and `order(...)` are unsupported on the selected tRNA.
+- Check other `gene` features and all features carrying `gene` or
+  `gene_synonym` in the entry. An unresolved location blocks the edit.
+  For local locations, including `order(...)`, the command checks each
+  part on the tRNA strand against the full tRNA span, including introns.
+  It allows for the reach of partial ends, including mRNA markers requested
+  in the same command.
+- A possible overlap blocks the edit unless the other feature has a single
+  different tag, at least one exact outer boundary that differs and no
+  matching gene name or synonym. This protects untagged features and linked
+  exons or introns even if they have their own tags. The comparison ignores
+  surrounding whitespace on other names and checks both current and proposed
+  names before editing. For example, `trnH-GUG` and `trnH-GTG` can both
+  become `trnH` at separate loci in either request order. They cannot both
+  change if their spans overlap on the same strand.
+- The original gene must be `trn` plus a recognized uppercase amino-acid
+  letter or `fM`, followed by a hyphen and three uppercase RNA or DNA bases.
+  The product must name the same amino acid in canonical form, such as
+  `tRNA-His` or `tRNA-Met`.
+
+Each selection removes only the literal hyphen and triplet from that gene.
+The command neither predicts genes nor derives amino acids from anticodons.
+It leaves products, anticodons and sequence data unchanged. The summary adds
+`simplified_trna_genes`. Duplicate, missing, ambiguous, unsupported or stale
+selections abort the whole command without creating an ANN.
+
+Inspect the diff and review results, then validate with the original matching
+FASTA. For a gene or product correction, or a change that should persist
+across rebuilds, set `[organelles.trna_overrides]` for the verified input
+locus tag as described in the [organelle guide](organelles.md#inputs) and rebuild.
+
+### Metadata and organelle review
+
+Use `--companion-ann` only when you have verified that the files describe the
+same assembly. For example, to check two parts of a submission against a
+verified isolate, set `verified_isolate` to the BioSample value and run
+
+```bash
+msspack review-submission --ann input.ann.txt --companion-ann companion.ann.txt \
+  --expected-isolate "$verified_isolate" --output paired-review.tsv
+```
+
+Both files receive the full review independently. The detail column identifies
+`primary` and `companion`, even when entry names coincide. Choose a TSV path
+separate from both inputs.
+
+In a combined build, the organelle review compares the organelle ANN with
+the actual published nuclear ANN. With standalone `organelles`, pass
+`--nuclear-annotation FILE` for that comparison and the locus-tag collision
+check. No command guesses a companion path. The organelle TSV includes
+`companion_*_mismatch` rows, with organelles as primary, without repeating
+the nuclear feature warnings. Build reviews also check nonempty
+`sample.strain`, `sample.isolate` and `submission.hold_date` against the
+generated entries. A valid date or sample value that differs from an
+expectation requires correction or a justified decision. Review cannot
+infer a missing BioSample, its
+attributes or the intended release date.
+
+The metadata checks support an optional initial `COMMON` with at most one
+shared `source`, followed by grouped sequence entries with one `source`
+each. Each entry inherits fields from `COMMON` and overrides only the fields
+it supplies. Use one Genome-Assembly-Data comment per level. Give each
+reviewed source or assembly field, `tagset_id` and `DATATYPE/type` only once
+per block. Mandatory review stops if the layout makes these values ambiguous,
+including in an explicit nuclear ANN. A diagnostic comparison can still
+show findings for the single-source entries in an incomplete file.
+
+Review compares each field across all single-source entries in one ANN,
+including different organelle types in a single MISC file. It keeps the first
+entry for each distinct effective value, including `<missing>`. With a
+companion, it also compares the two files' sets of values for each field
+without matching entry names or organelle labels. Check the evidence for
+each difference. Two organelles may have different sequencing depths.
+
+- Check Assembly Name, Genome Coverage and Sequencing Technology in
+  `ST_COMMENT` with `tagset_id=Genome-Assembly-Data` in `COMMON` or an entry.
+  Review also recognizes Genome Coverage in an untagged `ST_COMMENT`.
+  It ignores other tag sets and Assembly Method. Verify differences against assembly
+  records before correcting `assembly_name`, `genome_coverage` or
+  `sequencing_technology` in `[st_comment]` or the relevant
+  `[organelles.st_comment]`.
+- Check `strain` and `isolate` separately across all sources. Set each applicable
+  field in `[sample]` from the verified BioSample. A strain alone is valid.
+  Use `--expected-strain VALUE` or `--expected-isolate VALUE` to flag a missing
+  or different value even if the files agree.
+- The `COMMON` feature `DATE` and its `hold_date` are optional. Check
+  `submission.hold_date` against the release plan. Omit it for immediate
+  release or use `--expected-hold-date YYYYMMDD` to check a verified hold.
+  All three expectation options work with one or both files.
+- For an organelle source with a valueless `TOPOLOGY` qualifier `circular`,
+  review any `ff_definition` containing “draft”. Circularity alone does not
+  establish completeness. Check the evidence before editing the sequence's
+  `ff_definition` in the corresponding `[[organelles]]` table.
+- An organelle tRNA gene such as `trnH-GUG` or `trnfM-CAU` triggers a suffix
+  warning independently of a gene/product mismatch. Check the evidence and
+  curator guidance before [removing a suffix](#simplifying-an-organelle-trna-gene)
+  or correcting the verified gene and product in `[organelles.trna_overrides]`.
+
+After any approved configuration changes, rebuild and review the new files.
+
+### Other submission adjustments
 
 Apply only changes agreed for the submission:
 
@@ -258,7 +695,8 @@ Paths below are relative to `project.output_dir`:
 | `final/<sample.locus_tag>.ann.txt` | Headerless, five-column MSS annotation: entry, feature, location, qualifier, value; blank cells continue the current entry/feature |
 | `final/<sample.locus_tag>.fasta` | MSS nucleotide sequences with `//` after each entry, not plain FASTA for arbitrary downstream tools |
 | `final/ddbj-validation-summary.json` | Published validation status and individual tool checks. Disabled validation records `not_run` |
-| `final/submission-review.tsv` | Advisory warnings with entry, feature, locus tag and location |
+| `final/submission-review.tsv` | Full built-in review, including approved warnings |
+| `final/submission-decisions.toml` | Approved IDs and reasons linked to rows in the TSV |
 | `intermediate/` | Numbered prepared FASTA/GFF and annotation tables (`ID`, `Description`, `Locus_tag` for the core annotation tables) |
 | `logs/` | Per-stage logs, metrics JSON, and ID/duplicate audit tables |
 | `build-manifest.json` | Recorded pack and run outcomes, publications, stage execution/cache decisions, timings and optional plot/report metadata |

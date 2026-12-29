@@ -44,9 +44,23 @@ and references without changing sequence IDs, free-text metadata, or embedded FA
 The sample locus-tag prefix is also used in output filenames. Configuration rejects
 POSIX/Windows path separators and colons before creating output directories.
 
-`pack` builds candidates in `.msspack-work/final/` under the output root and
-runs enabled validation there. It publishes the annotation, FASTA and validation
-summary together to `final/` only after generation and enabled checks succeed.
+`pack` builds candidates in `.msspack-work/final/` under the output root.
+Stage `18.review-submission` writes a six-column `submission-review.tsv` or
+reuses the content-verified result for that annotation, FASTA and config. The
+[built-in checks](usage.md#what-stops-submission) apply on every attempt,
+including cache hits and `--no-validate`. A missing or unreadable review
+cannot authorize publication. The writer hashes the TSV bytes before making
+them visible. A change during the review stage stops the build and prevents
+reuse of the replacement. Each attempt independently evaluates the
+[review exceptions](usage.md#review-and-retry) against the current files.
+Unresolved warnings or errors stop publication. After review and any enabled
+external checks succeed, `pack` publishes the annotation, FASTA, full TSV,
+`submission-decisions.toml` and official tool summary together to `final/`.
+Keep the config and inputs stable during a command. The publisher
+rechecks the candidate, decisions, approvals and any companion ANN after
+copying and before switching `final/`, or before returning a reused generation.
+A change detected at that point
+leaves the previous generation active.
 Logs, plots, reports and the build manifest can change independently of that pair.
 
 Publication requires a nonempty list of regular source files. Source symlinks
@@ -125,15 +139,44 @@ remain, including a pair published before a later plot or report failure.
    leaves the previous pair in place, if one exists. A plot or report failure
    can leave a new pair with status `published` despite a failed `run`.
    Check that generation's `ddbj-validation-summary.json` for tool results.
-3. **Diagnose and retry.** Inspect `logs/` and any remaining candidates in
-   `.msspack-work/final/`. Never copy candidates into `final/`. Save any
-   diagnostics you need. Fix the reported cause and rerun the same command
-   with the intended checks. Verify the new timestamps and outcomes.
+3. **Diagnose and retry.** Inspect `logs/` and the failed candidate. For
+   built-in findings, open the reported `.msspack-work/review-*/submission-review.tsv` or
+   the reported `organelles/.msspack-work/candidate-*/submission-review.tsv`.
+   Check `submission-decisions.toml` beside that TSV for pending IDs.
+   The TSV in `final/` belongs to the active generation. A parsing or write
+   failure may leave no complete report for that attempt. Never copy candidates
+   into `final/`. Fix the reported cause and rerun the same command. Verify the
+   new timestamps and outcomes.
 
 A combined build publishes nuclear output first. If organelle preparation
 fails, the error identifies the published nuclear output and the active
 organelle generation under `organelles/final/`, if any. A standalone
 `organelles` command updates its own publication outcome.
+
+Nuclear review uses a new private directory for each attempt. A previous
+stage location in the manifest is a cache hint. Reuse still requires the
+usual input, output and implementation checks. A hit copies the verified TSV
+and evaluates decisions again. The stage records the current attempt's TSV
+on both hits and misses. If a later step fails before publication, stderr
+shows the completed review counts and the retained TSV and decision paths.
+Neither path edits a previous report or decision record. Organelle review
+uses its own fresh candidate directory.
+
+Standalone `validate` holds the resolved ANN directory lock and writes
+`submission-review.tsv` and `submission-decisions.toml` together in a new
+`validation/review-*/` directory. This leaves earlier diagnostics and any
+inputs pointing to them intact. When given a config, validation uses its
+`[project.approvals]` unless overridden and rechecks the parsed config's
+content through tool execution and reuse. Use a copy of the pair outside `final/` to
+avoid adding validation files to a stamped generation.
+
+Builds check the validation summary path even when both tools are disabled.
+The shared preflight checks all enabled jobs' logs and outputs. After tool
+lookup, validation rechecks the reviewed inputs and destinations. Each
+starting worker checks the inputs and its own destinations so temporary
+hard links held by the other tool during staging are safe. After both jobs
+finish, validation rechecks the pair and both jobs' outputs, including
+on cache hits.
 
 The validation summary records the outcome of each job, including local cache
 checks. A tool can finish successfully and still have a failed job if an input

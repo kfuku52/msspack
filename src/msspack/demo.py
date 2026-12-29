@@ -19,6 +19,7 @@ DEMO_FILENAMES = (
     "expected-summary.json",
     "genome.fa",
     "reference.faa",
+    "review.toml",
 )
 
 

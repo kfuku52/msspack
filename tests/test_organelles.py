@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import shutil
 import tempfile
+import tomllib
 import unittest
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote
@@ -13,9 +17,12 @@ from Bio.Seq import Seq
 from Bio.SeqFeature import BeforePosition, CompoundLocation, SeqFeature, SimpleLocation
 from Bio.SeqRecord import SeqRecord
 
+from fixture_reviews import include_fixture_variants
+from msspack.cli import main
 from msspack.config import ConfigError, load_config
 from msspack.organelles import _write_report, prepare_organelles
 from msspack.pipeline import run_pipeline
+from msspack.submission_exceptions import ReviewContext
 from msspack.utils import MSSPackError
 from msspack.workflow import run_all
 
@@ -27,6 +34,7 @@ class OrganelleTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         source = Path(__file__).parent / "fixtures" / "minimal_pack"
         shutil.copytree(source, self.root, dirs_exist_ok=True)
+        include_fixture_variants(self.root)
         self.config = self.root / "config.toml"
         self.base = self.config.read_text()
 
@@ -224,8 +232,14 @@ sequencing_technology = "PacBio Revio"
             [record["omitted_feature_counts"] for record in summary["records"]],
             [{"exon": 1}, {"intron": 1}],
         )
-        self.assertEqual(summary["submission_review_warning_count"], 2)
-        self.assertIn("short_cds\tmt_ctg1", (result.final / "submission-review.tsv").read_text())
+        self.assertEqual(summary["submission_review_warning_count"], 3)
+        review = (result.final / "submission-review.tsv").read_text()
+        self.assertIn("short_cds\tmt_ctg1", review)
+        self.assertIn("short_cds\tpt_ctg1", review)
+        self.assertIn("inconsistent_genome_coverage\tpt_ctg1\tST_COMMENT", review)
+        self.assertIn("Genome Coverage is '80x', compared with 'Unknown' at mt_ctg1", review)
+        self.assertNotIn("inconsistent_assembly_method", review)
+        self.assertNotIn("Assembly Method", review)
 
     def test_reviewed_trna_overrides_change_only_selected_qualifiers(self) -> None:
         source = self.genbank()
@@ -315,6 +329,112 @@ fasta = "org.fa"
         warnings = json.loads(result.summary_path.read_text())["warnings"]
         self.assertTrue(any("source-only" in value for value in warnings))
         self.assertTrue(any("completeness" in value for value in warnings))
+
+    def test_review_workspace_cannot_redirect_candidates_into_the_active_generation(self) -> None:
+        self.genbank()
+        self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
+        result = prepare_organelles(self.config, validate=False)
+        active = result.final.resolve()
+        before = set(active.iterdir())
+        workspace = result.final.parent / ".msspack-work"
+        workspace.rmdir()
+        workspace.symlink_to(active, target_is_directory=True)
+        with self.assertRaisesRegex(MSSPackError, "symlink"):
+            prepare_organelles(self.config, validate=False)
+        self.assertEqual(active, result.final.resolve())
+        self.assertEqual(set(active.iterdir()), before)
+
+    def test_completed_organelle_review_survives_discovery_and_publication_failure(self) -> None:
+        self.genbank()
+        self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
+        previous = prepare_organelles(self.config, validate=False)
+        active = previous.final.resolve()
+        before = {path.name: path.read_bytes() for path in active.iterdir()}
+        self.config.write_text(self.config.read_text().replace(
+            "validate_with_parser = false", "validate_with_parser = true",
+        ))
+        for step, flags in (("validation.require_installed", []), ("organelles.publish_submission", ["--no-validate"])):
+            with (
+                self.subTest(step=step),
+                patch(f"msspack.{step}", side_effect=MSSPackError("injected failure")) as fail,
+                redirect_stderr(io.StringIO()) as stderr,
+                redirect_stdout(io.StringIO()) as stdout,
+            ):
+                self.assertEqual(main(["organelles", "--config", str(self.config), *flags]), 1)
+                fail.assert_called_once()
+                self.assertEqual(stdout.getvalue(), "")
+                message = stderr.getvalue()
+                self.assertIn("injected failure", message)
+                candidates = (previous.final.parent / ".msspack-work").glob("candidate-*/submission-review.tsv")
+                [report] = [path for path in candidates if str(path) in message]
+                audit = report.with_name("submission-decisions.toml")
+                self.assertIn(str(audit), message)
+                self.assertEqual(report.read_bytes(), before[report.name])
+                self.assertEqual(audit.read_bytes(), before[audit.name])
+                count = len(tomllib.loads(audit.read_text())["approvals"])
+                self.assertGreater(count, 0)
+                self.assertIn(f"{count} approved, 0 unresolved", message)
+                self.assertEqual(previous.final.resolve(), active)
+                self.assertEqual({path.name: path.read_bytes() for path in active.iterdir()}, before)
+
+    def test_unmeasurable_unknown_gap_keeps_previous_organelle_pair_without_tools(self) -> None:
+        path = self.genbank()
+        self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
+        previous = prepare_organelles(self.config, validate=False)
+        generation = previous.final.resolve()
+        record = SeqIO.read(path, "genbank")
+        record.features = [SeqFeature(
+            SimpleLocation(BeforePosition(100), 120, strand=1), type="assembly_gap",
+            qualifiers={"estimated_length": ["unknown"]},
+        )]
+        SeqIO.write(record, path, "genbank")
+        # Render the fuzzy GenBank location normally. Simulate malformed renderer output
+        # for spans that Biopython cannot represent in a SimpleLocation.
+        for location in ("<101..120", "", "120..101"):
+            render = (nullcontext() if location.startswith("<")
+                      else patch("msspack.organelles._location", return_value=location))
+            with self.subTest(location=location), render, patch("msspack.organelles.run_validation") as tools:
+                with self.assertRaisesRegex(MSSPackError, "1 error .*invalid_assembly_gap_location") as blocked:
+                    prepare_organelles(self.config, validate=False)
+                tools.assert_not_called()
+                self.assertEqual(previous.final.resolve(), generation)
+                reports = (previous.final.parent / ".msspack-work").glob("*/submission-review.tsv")
+                [report] = [p for p in reports if str(p) in str(blocked.exception)]
+                self.assertIn(f"\tassembly_gap\t\t{location}\t", report.read_text())
+                self.assertIn("cannot approve", report.with_name("submission-decisions.toml").read_text())
+
+    def test_companion_changed_during_copy_cannot_publish_organelle_decisions(self) -> None:
+        self.genbank()
+        self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
+        previous = prepare_organelles(self.config, validate=False)
+        generation = previous.final.resolve()
+        nuclear = self.root / "nuclear.ann"
+        original = self.root / "expected.ann.txt"
+        changed = self.root / "changed.ann"
+        changed.write_text(original.read_text().replace("10x", "15x"))
+        copy = shutil.copy2
+
+        def change_companion(source, target):
+            result = copy(source, target)
+            if target.name == "submission-decisions.toml":
+                if nuclear.is_symlink():
+                    nuclear.unlink()
+                    nuclear.symlink_to(changed)
+                else:
+                    nuclear.write_bytes(changed.read_bytes())
+            return result
+
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink), patch("msspack.output_state.shutil.copy2", side_effect=change_companion):
+                if symlink:
+                    nuclear.symlink_to(original)
+                else:
+                    nuclear.write_bytes(original.read_bytes())
+                with self.assertRaisesRegex(MSSPackError, "review input changed.*nuclear.ann"):
+                    prepare_organelles(self.config, validate=False, nuclear_annotation=nuclear)
+                self.assertEqual(previous.final.resolve(), generation)
+                self.assertNotIn("companion_", (previous.final / "submission-review.tsv").read_text())
+                nuclear.unlink()
 
     def test_failed_validation_keeps_previous_published_pair(self) -> None:
         self.genbank()
@@ -507,6 +627,192 @@ genbank = "annotated.gb"
 ''')
         with self.assertRaisesRegex(MSSPackError, "Ambiguous organelle gene locus_tag: ctg1/Fix_shared"):
             prepare_organelles(self.config, validate=False)
+
+    def test_incomplete_nuclear_metadata_cannot_publish_a_partial_comparison(self) -> None:
+        self.genbank()
+        self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
+        previous = prepare_organelles(self.config, validate=False)
+        published = previous.final.resolve()
+        review = (previous.final / "submission-review.tsv").read_bytes()
+        nuclear = self.root / "nuclear.ann"
+        valid = "first\tsource\t1..2000\n"
+        for body, code in (
+            (valid + "second\tsource\t1..500\n\tsource\t501..1000\tstrain\tDifferent\n", "unreviewed_source"),
+            ("COMMON\tDATATYPE\t\ttype\tWGS\n" + valid + "second\tsource\t1..>1000\n", "unreviewed_source"),
+            (valid + "second\tgene\t1..100\n", "empty_submission"),
+            (valid + "second\tsource\t1..900\tstrain \tDifferent\n", "ambiguous_annotation_row"),
+            (valid + "\t\t\tisolate\tA\n\t\t\tisolate\tB\n", "ambiguous_metadata"),
+            ("COMMON\tDATE\t\thold_date\t20320101\n\tDATE\t\thold_date\t20330101\n" + valid, "invalid_hold_date"),
+        ):
+            with self.subTest(body=body):
+                nuclear.write_text(body)
+                with self.assertRaisesRegex(MSSPackError, code) as error:
+                    prepare_organelles(self.config, validate=False, nuclear_annotation=nuclear)
+                self.assertIn(str(nuclear), str(error.exception))
+                self.assertEqual(previous.final.resolve(), published)
+                self.assertEqual((previous.final / "submission-review.tsv").read_bytes(), review)
+
+    def test_explicit_nuclear_metadata_only_and_no_implicit_file_search(self) -> None:
+        self.genbank()
+        self.configure('''[[organelles]]
+name = "mt"
+organelle = "mitochondrion"
+genbank = "annotated.gb"
+''')
+        nuclear = self.root / "nuclear.ann"
+        nuclear.write_text(
+            "COMMON\tDATE\t\thold_date\t20320601\n"
+            "\tST_COMMENT\t\ttagset_id\tGenome-Assembly-Data\n"
+            "\t\t\tAssembly Name\tAnother assembly\n"
+            "\t\t\tGenome Coverage\t25x\n"
+            "\t\t\tSequencing Technology\tOther technology\n"
+            "nuc\tsource\t1..900\tstrain\tS2\n"
+            "\t\t\tisolate\tI2\n"
+            "\tCDS\t1..30\tlocus_tag\tNuclear_short\n"
+        )
+        artifacts = prepare_organelles(self.config, validate=False, nuclear_annotation=nuclear)
+        review = (artifacts.final / "submission-review.tsv").read_text()
+        for name in ("assembly_name", "genome_coverage", "sequencing_technology",
+                     "isolate", "strain", "hold_date"):
+            self.assertIn(f"companion_{name}_mismatch\t", review)
+        self.assertIn("Another assembly", review)
+        self.assertIn("short_cds\tmt_ctg1", review)
+        self.assertNotIn("Nuclear_short", review)
+        self.assertEqual(json.loads(artifacts.summary_path.read_text())["submission_review_warning_count"],
+                         len(review.splitlines()) - 1)
+        published = artifacts.final.resolve()
+        # The metadata and the organelle ANN are unchanged, but the companion bytes differ.
+        nuclear.write_text(nuclear.read_text().replace("Nuclear_short", "Other_short"))
+        with patch("msspack.organelles.run_validation") as official:
+            with self.assertRaisesRegex(MSSPackError, "7 unresolved.*companion_assembly_name_mismatch"):
+                prepare_organelles(self.config, nuclear_annotation=nuclear)
+            official.assert_not_called()
+        self.assertEqual(artifacts.final.resolve(), published)
+        self.assertEqual((artifacts.final / "submission-review.tsv").read_text(), review)
+        standalone = prepare_organelles(self.config, validate=False)
+        self.assertNotIn("companion_", (standalone.final / "submission-review.tsv").read_text())
+
+    def test_large_companion_coverage_finding_requires_exact_review(self) -> None:
+        (self.root / "org.fa").write_text(">C\nACGTACGT\n")
+        self.configure('''[[organelles]]
+name = "mt"
+organelle = "mitochondrion"
+fasta = "org.fa"
+topology = { C = "linear" }
+[organelles.st_comment]
+assembly_method = "Assembler"
+assembly_name = "Fixture_1.0"
+genome_coverage = "30x"
+sequencing_technology = "Illumina"
+''')
+        nuclear = self.root / "nuclear.ann"
+        depths = {f"contig{i:06d}": f"{1 + i / 100:.2f}x" for i in range(7000)}
+        nuclear.write_text(
+            "COMMON\tDATE\t\thold_date\t20271231\n"
+            "\tST_COMMENT\t\ttagset_id\tGenome-Assembly-Data\n"
+            "\t\t\tAssembly Name\tFixture_1.0\n\t\t\tSequencing Technology\tIllumina\n"
+            + "".join(f"{entry}\tsource\t1..2000\tisolate\tIso1\n\tST_COMMENT\t\tGenome Coverage\t{depth}\n"
+                      for entry, depth in depths.items())
+        )
+        limit = csv.field_size_limit()
+        code = "companion_genome_coverage_mismatch"
+        with self.assertRaisesRegex(MSSPackError, f"0 errors and 1 warning .*0 approved, 1 unresolved.*{code}=1"):
+            prepare_organelles(self.config, validate=False, nuclear_annotation=nuclear)
+        self.assertEqual(csv.field_size_limit(), limit)
+        root = load_config(self.config).output_dir / "organelles"
+        self.assertFalse((root / "final").exists())
+        [attempt] = (root / ".msspack-work").glob("candidate-*")
+        report = (attempt / "submission-review.tsv").read_text()
+        header, finding = report.splitlines()
+        self.assertEqual(len(header.split("\t")), 6)
+        examples = ", ".join(f"{entry}='{depth}'" for entry, depth in depths.items())
+        detail = f"Genome Coverage differs between primary (mt_C='30x') and companion ({examples})"
+        row = [code, "contig000000", "ST_COMMENT", "", "", detail]
+        self.assertEqual(finding.split("\t"), row)
+        candidate = ReviewContext(attempt / "Fix.organelles.ann.txt", attempt / "Fix.organelles.fasta",
+                                  companion=nuclear)
+        key = candidate.finding_id(2, row)
+        audit = attempt / "submission-decisions.toml"
+        self.assertEqual(tomllib.loads(audit.read_text())["approvals"], {key: ""})
+        approvals = {key: "Synthetic contigs deliberately have distinct coverage values."}
+        with redirect_stderr(io.StringIO()) as stderr:
+            result = prepare_organelles(self.config, validate=False, nuclear_annotation=nuclear,
+                                        review_exceptions=approvals)
+        self.assertEqual(csv.field_size_limit(), limit)
+        self.assertIn("1 warning (1 approved, 0 unresolved)", stderr.getvalue())
+        self.assertEqual(json.loads(result.summary_path.read_text())["submission_review_warning_count"], 1)
+        self.assertEqual((result.final / "submission-review.tsv").read_text(), report)
+        self.assertEqual(tomllib.loads((result.final / audit.name).read_text())["approvals"], approvals)
+
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
+    def test_combined_mismatch_blocks_only_organelles_until_explicit_review(self) -> None:
+        self.genbank()
+        self.configure('[[organelles]]\nname="mt"\norganelle="mitochondrion"\ngenbank="annotated.gb"')
+        approved = self.root / "review.toml"
+        original = approved.read_bytes()
+        previous = prepare_organelles(self.config, validate=False)
+        generation = previous.final.resolve()
+        # Only the baseline nuclear decisions have been supplied for this attempt.
+        nuclear_only = Path(__file__).parent / "fixtures/minimal_pack/review.toml"
+        with self.assertRaisesRegex(MSSPackError, "Nuclear submission published.*companion_genome_coverage_mismatch"):
+            run_pipeline(self.config, validate=False, review_exceptions=tomllib.loads(nuclear_only.read_text())["approvals"])
+        self.assertEqual(previous.final.resolve(), generation)
+        root = load_config(self.config).output_dir
+        [attempt] = (root / "organelles/.msspack-work").glob("candidate-*")
+        blocked = (attempt / "submission-review.tsv").read_bytes()
+        self.assertIn(b"companion_assembly_name_mismatch", blocked)
+        self.assertNotIn(b"short_wgs_entry", blocked)
+        [nuclear] = (root / "final").glob("*.ann.txt")
+        with (
+            patch("sys.stdin", io.StringIO(approved.read_text())), redirect_stderr(io.StringIO()) as stderr,
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            self.assertEqual(main([
+                "organelles", "--config", str(self.config), "--no-validate",
+                "--nuclear-annotation", str(nuclear), "--review-exceptions-stdin",
+            ]), 0)
+        self.assertEqual(len(stdout.getvalue().splitlines()), 4)
+        self.assertIn("4 approved", stderr.getvalue())
+        self.assertEqual((previous.final / "submission-review.tsv").read_bytes(), blocked)
+        self.assertEqual(approved.read_bytes(), original)
+
+    @patch.dict("os.environ", MSSPACK_DB_DIR="")
+    def test_combined_review_uses_published_nuclear_ann_and_retains_failed_target(self) -> None:
+        path = self.genbank()
+        self.configure('''[[organelles]]
+name = "mt"
+organelle = "mitochondrion"
+genbank = "annotated.gb"
+[organelles.st_comment]
+assembly_method = "Assembler"
+assembly_name = "Fixture_1.0"
+genome_coverage = "20x"
+sequencing_technology = "Illumina"
+''')
+        first = run_pipeline(self.config, validate=False)
+        organelles = first.root / "organelles/final"
+        generation = organelles.resolve()
+        review = (organelles / "submission-review.tsv").read_text()
+        self.assertIn("companion_genome_coverage_mismatch", review)
+        self.assertIn("10x", review)
+        self.assertNotIn("short_wgs_entry", review)
+        self.assertNotIn("companion_assembly_name_mismatch", review)
+        nuclear = first.final.resolve()
+        self.config.write_text(self.config.read_text().replace('"10x"', '"15x"'))
+        record = SeqIO.read(path, "genbank")
+        record.features.append(SeqFeature(SimpleLocation(100, 120, strand=-1), type="assembly_gap",
+                                          qualifiers={"estimated_length": ["known"]}))
+        SeqIO.write(record, path, "genbank")
+        with self.assertRaisesRegex(MSSPackError, "Nuclear submission published.*invalid_assembly_gap_location"):
+            run_pipeline(self.config, validate=False)
+        self.assertNotEqual(first.final.resolve(), nuclear)
+        self.assertIn("15x", first.ann_path.read_text())
+        self.assertEqual(organelles.resolve(), generation)
+        self.assertEqual((organelles / "submission-review.tsv").read_text(), review)
+        reports = list((organelles.parent / ".msspack-work").glob("*/submission-review.tsv"))
+        self.assertEqual(len(reports), 1)
+        self.assertIn("invalid_assembly_gap_location", reports[0].read_text())
+        self.assertIn("15x", reports[0].read_text())
 
     def test_nuclear_locus_tag_collision_prevents_publication(self) -> None:
         path = self.genbank()

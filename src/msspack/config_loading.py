@@ -33,7 +33,7 @@ ExpectedType = type[Any] | tuple[type[Any], ...]
 
 
 SECTION_TYPES: dict[str, dict[str, ExpectedType]] = {
-    "project": {"name": str, "output_dir": str},
+    "project": {"name": str, "output_dir": str, "approvals": dict},
     "inputs": {"fasta": str, "gff": str, "exclude_contigs": list},
     "sample": {
         "locus_tag": str,
@@ -327,6 +327,7 @@ def load_project_config(data: dict[str, Any]) -> ProjectConfig:
     return ProjectConfig(
         name=str(require(data, "name", "project")),
         output_dir=data.get("output_dir"),
+        approvals=data.get("approvals", {}),
     )
 
 

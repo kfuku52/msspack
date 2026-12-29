@@ -29,10 +29,24 @@ All four `prepare-update` paths accept a leading `~/` even inside quotes.
 Relative paths start in the working directory. Use `./~literal` for a name
 that starts with a literal tilde.
 
-Install the DDBJ tools before the `validate` step. For custom Java/cache settings,
-pass `--config your_config.toml`; explicit `validate` requests both tools even if
-pipeline validation is disabled. Its logs and results are written beside the
-annotation file; see [validation behavior](usage.md#external-tools-and-validation).
+`prepare-update` runs the [built-in review](usage.md#submission-review) on
+the renamed ANN and prints warning counts. Findings allow further edits.
+For individual rows, run
+`msspack review-submission --ann update/update.ann.txt --output update-review.tsv`
+with a new TSV path. Check the renamed entries and correct the source before
+preparing another copy in an unused directory.
+
+Install the DDBJ tools before the `validate` step. It first enforces the
+built-in checks and writes `update/validation/review-*/submission-review.tsv`. Invalid
+gap or hold-date data and empty or unreadable submissions stop the command
+before tool lookup. Correct every warning or [document a reviewed
+exception](usage.md#review-and-retry) for the renamed pair and pass
+`--review-exceptions-stdin < reviewed.toml` to `validate`. Preparation grants no
+approval. After review passes, `validate` requests both tools even
+if pipeline validation is disabled. `--config your_config.toml` supplies
+Java/cache settings and any `[project.approvals]` for the exact renamed pair.
+An explicit stdin table replaces those approvals for this invocation.
+See [validation behavior](usage.md#external-tools-and-validation).
 
 The command writes a new directory with `update.ann.txt`, `update.fasta`, and
 `update-manifest.json`. It renames annotation entries and FASTA headers together,

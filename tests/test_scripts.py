@@ -1,3 +1,4 @@
+import csv
 import hashlib
 import io
 import json
@@ -9,15 +10,17 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
-from contextlib import chdir, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from msspack.databases import collect_database_status
 from msspack.pipeline import PipelineOutputs, run_pipeline
+from msspack.submission_review import submission_warnings
 from msspack.utils import MSSPackError, file_digest, try_file_lock
 from msspack.workflow import database_directory_override
 
@@ -70,6 +73,7 @@ class DistributionTests(unittest.TestCase):
             "README.md",
             "scripts/check_distribution.py",
             "tests/test_workflow.py",
+            "tests/fixtures/minimal_pack/busco-reviews.toml",
         ):
             with self.subTest(name=name):
                 self._write_sdist(omit=name)
@@ -151,6 +155,7 @@ class DistributionTests(unittest.TestCase):
             "msspack/py.typed",
             "msspack/templates/msspack.example.toml",
             "msspack/demo_data/config.toml",
+            "msspack/demo_data/review.toml",
         ):
             with self.subTest(wheel=name):
                 self._write_wheel(omit=name)
@@ -310,14 +315,105 @@ class SyntheticBenchmarkTests(unittest.TestCase):
         self.caller = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, MSSPACK_DB_DIR=str(self.caller)))
 
-    def _run(self, script: str, case: str) -> None:
-        args = [str(SCRIPTS / script), "--case", case, "--size", "2", "--repeats", "1"]
+    def _run(self, script: str, case: str, size: int = 2, exons: int | None = None) -> None:
+        args = [str(SCRIPTS / script), "--case", case, "--size", str(size), "--repeats", "1"]
+        if exons is not None:
+            args.extend(["--exons", str(exons)])
         with (
             patch.object(sys, "path", sys.path.copy()),
             patch.object(sys, "argv", args),
-            redirect_stdout(io.StringIO()),
+            redirect_stdout(io.StringIO()) as stdout,
+            redirect_stderr(io.StringIO()) as stderr,
         ):
             runpy.run_path(args[0], run_name="__main__")
+        result = json.loads(stdout.getvalue())
+        self.assertEqual((result["case"], result["warmups"], result["repeats"]), (case, 1, 1))
+        self.assertEqual(len(result["seconds" if script == "benchmark_sequence_hotspots.py" else "wall_seconds"]), 1)
+        self.assertRegex(result["output_sha256"], r"^[0-9a-f]{64}$")
+        if case == "pack":
+            count, checksum = {
+                ("benchmark_sequence_hotspots.py", 2, None):
+                    (3, "cb1cfc94126e3cc197187cfbee473121d93033a7a7136ff0bd6df117f76775bc"),
+                ("benchmark_followup.py", 2, None):
+                    (2, "9e0d8987972ec7045a53ea0ddc43d6b1a04698c7ffbd914304af08da2d816aa8"),
+                ("benchmark_sequence_hotspots.py", 3, None):
+                    (3, "ec116bac1f59cd2d2f6b0f42416d86b24e335740a0fa734742aa38e577a618fb"),
+                ("benchmark_followup.py", 3, None):
+                    (3, "38aa1c6a942806bb934e3954db108e31d6b4ef3f2d0a191ba19d4b39018e253c"),
+                ("benchmark_followup.py", 3, 2):
+                    (4, "c98335e7e0b19538c14801c54acd5001e07ce69ad25857726860adef257b4a5b"),
+                ("benchmark_followup.py", 3, 1):
+                    (7, "c897555c65bcbf9cf1fe0d9ad4196a9bb6cd3d8a5fbf599d9ed8c765a533c751"),
+                ("benchmark_followup.py", 1, 10000):
+                    (1, "891937c06bbaa15b156b8b298e9704e5b2cd6aab522d333732ef8f756b44bc6e"),
+            }[script, size, exons]
+            self.assertEqual(result["output_sha256"], checksum)
+            self.assertEqual(stderr.getvalue().count(f"{count} approved, 0 unresolved"), 2)
+
+    def test_pack_entry_points_use_exact_script_decisions(self) -> None:
+        fixture = Path(__file__).parent / "fixtures/minimal_pack/benchmark-reviews.toml"
+        approvals = tomllib.loads(fixture.read_text())["approvals"]
+        demo = SCRIPTS.parent / "src/msspack/demo_data/config.toml"
+        self.assertEqual(len(approvals), 5)
+        self.assertTrue(approvals.keys().isdisjoint(tomllib.loads(demo.read_text())["project"]["approvals"]))
+        supplied = {}
+        for script, case in self.cases:
+            if case == "pack":
+                with self.subTest(script=script), patch("msspack.pipeline.run_pipeline", wraps=run_pipeline) as run:
+                    self._run(script, case)
+                    warmup, timed = run.call_args_list
+                    decisions = warmup.kwargs["review_exceptions"]
+                    self.assertEqual(decisions, timed.kwargs["review_exceptions"])
+                    self.assertTrue(supplied.keys().isdisjoint(decisions))
+                    supplied.update(decisions)
+        self.assertEqual(supplied, approvals)
+
+    def test_nondefault_pack_sizes_and_single_exon_models(self) -> None:
+        self._run("benchmark_sequence_hotspots.py", "pack", size=3)
+        for exons in (None, 2, 1):
+            with self.subTest(exons=exons):
+                self._run("benchmark_followup.py", "pack", size=3, exons=exons)
+
+    def test_pack_reviews_long_joined_locations_in_warmup_and_timed_run(self) -> None:
+        limit = csv.field_size_limit()
+        expected = {
+            "1e29e7318682a04cc8b9aeb329ffd452a6f0310819af7aedcb5a9d39e793db32":
+                "MSSPACK_TEST_GENE_g0: The synthetic benchmark puts a UTR at only one end by design.",
+        }
+        with patch("msspack.pipeline.run_pipeline", wraps=run_pipeline) as run:
+            self._run("benchmark_followup.py", "pack", size=1, exons=10000)
+        self.assertEqual([call.kwargs["review_exceptions"] for call in run.call_args_list], [expected, expected])
+        self.assertEqual(csv.field_size_limit(), limit)
+
+    def test_synthetic_decisions_reject_changed_content_and_review_drift(self) -> None:
+        def change_sequence(config, **kwargs):
+            fasta = config.parent / "genome.fa"
+            fasta.write_text(fasta.read_text().replace("AAA", "AAG", 1))
+            return run_pipeline(config, **kwargs)
+
+        def change_detail(*args, **kwargs):
+            for row in submission_warnings(*args, **kwargs):
+                yield (*row[:-1], row[-1] + " Changed detail.")
+
+        def extra_occurrence(*args, **kwargs):
+            rows = list(submission_warnings(*args, **kwargs))
+            return [*rows, rows[-1]]
+
+        for script, case in self.cases:
+            if case != "pack":
+                continue
+            with self.subTest(script=script), patch("msspack.pipeline.run_pipeline", side_effect=change_sequence):
+                with self.assertRaisesRegex(MSSPackError, "0 approved, 3 unresolved"):
+                    self._run(script, case, size=3)
+            with self.subTest(script=script), patch("msspack.submission_review.submission_warnings", change_detail):
+                with self.assertRaisesRegex(MSSPackError, "0 approved, 3 unresolved"):
+                    self._run(script, case, size=3)
+            with self.subTest(script=script), patch("msspack.submission_review.submission_warnings", extra_occurrence):
+                with self.assertRaisesRegex(MSSPackError, "3 approved, 1 unresolved"):
+                    self._run(script, case, size=3)
+            with self.subTest(script=script), patch("msspack.submission_review.submission_warnings", return_value=[]):
+                with self.assertRaisesRegex(RuntimeError, "Synthetic pack review changed"):
+                    self._run(script, case, size=3)
 
     def test_warmup_and_repeat_use_private_databases(self) -> None:
         marker = self.caller / "manifest.json"
@@ -593,6 +689,19 @@ assessment_json = "assessment.json"
             self.main([*self.args, "--json-out", str(summary)])
         self.assertEqual(summary.read_text(), "{}")
         self.assertEqual(list(self.base.glob(".result.json.*.tmp")), [])
+
+    def test_cleanup_cannot_clear_inline_approvals_through_config_alias(self) -> None:
+        self.output.mkdir(parents=True)
+        path = self.output / "project.toml"
+        self.config.rename(path)
+        path.write_text(path.read_text().replace('output_dir = "build/Fixture"', 'output_dir = "."'))
+        self.config.symlink_to(path)
+        original = path.read_bytes()
+        self.assertIn(b"[project.approvals]", original)
+        for flag in ("--clean-first", "--clean-between-runs"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "protected"):
+                self.main([*self.args, flag])
+            self.assertEqual(path.read_bytes(), original)
 
     def test_cleanup_rejects_redirected_parent_and_lock(self) -> None:
         target = self.base / "data"
