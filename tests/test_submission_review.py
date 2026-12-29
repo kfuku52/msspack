@@ -2,6 +2,7 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from msspack.submission_review import (
     consolidate_gap_mrna,
@@ -189,6 +190,64 @@ class SubmissionReviewTests(unittest.TestCase):
         result, count = omit_redundant_mrna(source + mrna + cds + others)
         self.assertEqual(count, 1)
         self.assertEqual(result, source + cds + others)
+
+    def test_spliced_review_preserves_biological_and_genomic_warning_order(self) -> None:
+        # Intron diagnostics follow genomic order. CDS segments follow transcription order.
+        location = "complement(join(<1..10,13,19,25..>35))"
+        ann = (
+            "seq\tsource\t1..500\n"
+            f"\tmRNA\t{location}\tlocus_tag\tA\n"
+            f"\tCDS\t{location}\tlocus_tag\tA\n\t\t\tcodon_start\t2\n"
+            "\tintron\tcomplement(14..18)\tlocus_tag\tA\n"
+            "\tCDS\tcomplement(join(1..10,13,19,25..35))\tlocus_tag\tB\n"
+            "\tCDS\tjoin(40..>80,85..140)\tlocus_tag\tC\n"
+            "\tCDS\torder(150..210,215..260)\tlocus_tag\tD\n"
+            "\tCDS\tjoin(300..310,complement(313..490))\tlocus_tag\tE\n"
+        )
+        rows = self._review(ann)
+        with patch("msspack.submission_review.exon_chain", return_value=None):
+            self.assertEqual(rows, self._review(ann))
+        self.assertEqual(
+            [r["location"] for r in rows if r["warning"] == "short_cds_intron" and r["locus_tag"] == "A"],
+            ["complement(11..12)", "complement(14..18)", "complement(20..24)"],
+        )
+        self.assertEqual([r["location"] for r in rows if r["warning"] == "shared_cds_segment"],
+                         ["complement(19)", "complement(13)"])
+        self.assertIn("22 coding bp, partial CDS (fuzzy location, codon_start=2)", rows[3]["detail"])
+        self.assertEqual([r["warning"] for r in rows[-2:]], ["mrna_cds_exact_match", "redundant_intron"])
+
+    def test_repeated_loci_do_not_create_or_duplicate_shared_coordinates(self) -> None:
+        rows = self._review(
+            "seq\tsource\t1..900\n"
+            "\tCDS\tjoin(10..70,101..180)\tlocus_tag\tB\n"
+            "\tCDS\tjoin(10..70,101..180)\tlocus_tag\tB\n"
+            "\tmRNA\tjoin(1..70,101..200)\tlocus_tag\tB\n"
+            "\tCDS\tjoin(10..70,101..175)\tlocus_tag\tA\n"
+            "\tCDS\tjoin(310..370,401..480)\tlocus_tag\tC\n"
+            "\tCDS\tjoin(310..370,401..480)\tlocus_tag\tC\n"
+        )
+        self.assertEqual(
+            [(r["warning"], r["locus_tag"], r["location"]) for r in rows],
+            [("shared_cds_segment", "A,B", "10..70"), ("shared_intron", "A,B", "71..100")],
+        )
+        self.assertEqual(rows[1]["feature"], "CDS,mRNA")
+        self.assertEqual(rows[1]["detail"], "A (CDS); B (CDS/mRNA)")
+
+    def test_wrapped_fasta_keeps_record_and_terminator_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            ann, fasta, report = base / "a.ann", base / "a.fa", base / "report.tsv"
+            ann.write_text("seq\tsource\t1..500\n")
+            fasta.write_text(
+                ">seq description\n" + " acgTUrYSWkMbdhVn \n" * 5000 + "//\n"
+                ">invalid\nACGT\nZ\nACGT\n>after_end\nAGT\n//\nA\n"
+                ">empty\n//\n>double\nGCA\n//\n//\n>final\nT"
+            )
+            self.assertEqual(write_submission_review(ann, report, fasta_path=fasta), 4)
+            with report.open(newline="") as handle:
+                rows = list(csv.DictReader(handle, delimiter="\t"))
+            self.assertEqual([r["entry"] for r in rows], ["invalid", "after_end", "empty", "double"])
+            self.assertTrue(all(r["warning"] == "empty_submission" for r in rows))
 
     def test_advisory_review_identifies_specific_loci_and_strands(self) -> None:
         ann = (

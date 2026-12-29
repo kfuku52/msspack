@@ -4,48 +4,56 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
+import tempfile
 from collections import Counter
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 
 from Bio.SeqFeature import Location
 
-from .config import MSSPackConfig, _load_config
+from . import execution
+from .config import MSSPackConfig, _load_config, active_writer
 from .ddbj_tools import ToolInstallation, require_installed, run_parser, run_transchecker
 from .execution import (
+    CACHE_SCHEMA_VERSION,
     NamedJob,
     _cache_state_path,
-    append_job_if_needed,
+    _normalized_cache_key,
     command_fingerprint,
     module_origin,
     path_list,
     run_named_jobs,
 )
-from .manifest_io import read_json_object
+from .fasta import iter_fasta_handle
+from .manifest_io import read_cached_object, read_json_object
 from .output_state import OUTPUT_LOCK_NAME, output_directory_lock
-from .step_logging import count_fasta_records
 from .submission_checks import (
+    evaluate_submission_review,
     report_submission_review,
-    require_submission_review,
     write_candidate_review,
 )
 from .submission_exceptions import (
+    ApprovalSnapshot,
     ReviewContext,
     check_review_output,
     check_review_path,
     configured_inputs,
     review_directory,
 )
-from .submission_review import SUBMISSION_REVIEW_NAME
+from .submission_review import SUBMISSION_REVIEW_NAME, review_input
 from .utils import (
     CommandExecutionError,
     MSSPackError,
+    atomic_text_writer,
     ensure_dir,
     expand_user_path,
+    file_digest,
     resolve_path,
     write_text,
 )
@@ -269,6 +277,7 @@ class ValidationArtifacts:
     fasta_path: Path
     logs_dir: Path
     output_dir: Path
+    input_files: tuple[os.stat_result, ...] = ()
 
     @classmethod
     def for_existing_submission(
@@ -325,6 +334,11 @@ class ValidationArtifacts:
     def transchecker_outputs(self) -> list[Path]:
         return [self.transchecker_log, self.aa_fasta, self.nuc_fasta, self.transchecker_result]
 
+    def protect_inputs(self, *paths: Path | None) -> ValidationArtifacts:
+        """Retain file identities even if a tool moves an input away from its name."""
+        files = set(path_list(self.ann_path, self.fasta_path, paths))
+        return replace(self, input_files=self.input_files + tuple(path.stat() for path in files if path.is_file()))
+
     def result_paths(
         self,
         *,
@@ -341,12 +355,10 @@ class ValidationArtifacts:
         return paths
 
 
-def _diagnostic_counts(log_path: Path) -> tuple[int, int]:
-    if not log_path.is_file():
-        return 0, 0
+def _diagnostic_counts(log: str) -> tuple[int, int]:
     warnings = 0
     errors = 0
-    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in log.splitlines():
         if re.search(r"(?:^|:)WAR(?=:)|\[\s*WARN(?:ING)?\s*\]", line, re.IGNORECASE):
             warnings += 1
         if re.search(r"(?:^|:)(?:ERR|ER\d)(?=:)|\[\s*ERROR\s*\]", line, re.IGNORECASE):
@@ -354,12 +366,12 @@ def _diagnostic_counts(log_path: Path) -> tuple[int, int]:
     return warnings, errors
 
 
-def _mss_cds_catalog(ann_path: Path) -> list[tuple[str, str, dict[str, str]]]:
+def _mss_cds_catalog(ann_path: Path, expected: str | None = None) -> list[tuple[str, str, dict[str, str]]]:
     """Keep entry/location identity for CDS skipped by the official exception policy."""
     catalog: list[tuple[str, str, dict[str, str]]] = []
     entry = ""
     active: dict[str, str] | None = None
-    with ann_path.open(encoding="utf-8") as handle:
+    with review_input(ann_path, expected) as handle:
         for line in handle:
             fields = line.rstrip("\r\n").split("\t")
             if len(fields) < 3:
@@ -377,9 +389,9 @@ def _mss_cds_catalog(ann_path: Path) -> list[tuple[str, str, dict[str, str]]]:
     return catalog
 
 
-def _translated_locations(path: Path) -> Counter[tuple[str, str]]:
+def _translated_locations(path: Path, expected: str) -> Counter[tuple[str, str]]:
     locations: Counter[tuple[str, str]] = Counter()
-    with path.open(encoding="utf-8") as handle:
+    with review_input(path, expected) as handle:
         for line in handle:
             if not line.startswith(">"):
                 continue
@@ -393,16 +405,20 @@ def _translated_locations(path: Path) -> Counter[tuple[str, str]]:
     return locations
 
 
-def _review_trans_splicing_warnings(ann_path: Path, log_path: Path) -> bool:
+def _review_trans_splicing_warnings(
+    ann_path: Path, log_path: Path, expected: str | None = None, log_digest: str | None = None,
+) -> bool:
     """Prove JP0082 is a non-monotonic trans-splicing path, not overlapping DNA."""
-    log = log_path.read_text(encoding="utf-8")
+    with review_input(log_path, log_digest) as handle:
+        log = handle.read()
     diagnostics = [line for line in log.splitlines() if re.match(r"JP\d+:", line)]
     if not diagnostics or not re.search(r"jParser .* finished", log):
         return False
-    warnings, errors = _diagnostic_counts(log_path)
+    warnings, errors = _diagnostic_counts(log)
     if errors or warnings != len(diagnostics):
         return False
-    annotation = ann_path.read_text(encoding="utf-8").splitlines()
+    with review_input(ann_path, expected) as handle:
+        annotation = handle.read().splitlines()
     for line in diagnostics:
         match = re.match(r"JP0082:WAR:LOC:ANN:Line \[(\d+)\]:", line)
         if not match:
@@ -433,8 +449,16 @@ def _review_trans_splicing_warnings(ann_path: Path, log_path: Path) -> bool:
     return True
 
 
+def _result_text(result: ValidationCheckResult | ValidationSummary) -> str:
+    return json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n"
+
+
+def _result_digest(result: ValidationCheckResult | ValidationSummary) -> str:
+    return hashlib.sha256(_result_text(result).replace("\n", os.linesep).encode()).hexdigest()
+
+
 def _write_check_result(path: Path, result: ValidationCheckResult) -> Path:
-    write_text(path, json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n")
+    write_text(path, _result_text(result))
     return path
 
 
@@ -455,7 +479,8 @@ def _result_for_component(
     record_counts: dict[str, int] | None = None,
     message: str | None = None,
 ) -> ValidationCheckResult:
-    warning_count, error_count = _diagnostic_counts(log_path)
+    log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    warning_count, error_count = _diagnostic_counts(log)
     return ValidationCheckResult(
         component=component,
         label=VALIDATION_LABELS[component],
@@ -470,131 +495,137 @@ def _result_for_component(
     )
 
 
-def _run_parser_with_result(
-    *,
-    installation: ToolInstallation,
-    artifacts: ValidationArtifacts,
-    options: ValidationOptions,
+def _check_translations(
+    artifacts: ValidationArtifacts, ann_digest: str | None, digests: dict[Path, str], record_counts: dict[str, int],
 ) -> None:
-    review_message: str | None = None
+    catalog = _mss_cds_catalog(artifacts.ann_path, ann_digest)
+    expected_records = len(catalog)
+    exceptions = [row for row in catalog if row[2].get("exception") and row[2].get("translation")]
+    computed_records = expected_records - len(exceptions)
+
+    def count_records(path: Path) -> int:
+        with review_input(path, digests[path]) as handle:
+            return sum(1 for _ in iter_fasta_handle(handle))
+
+    aa_records = count_records(artifacts.aa_fasta)
+    nuc_records = count_records(artifacts.nuc_fasta)
+    record_counts.update({
+        "annotation_cds": expected_records,
+        "aa_fasta": aa_records,
+        "nuc_fasta": nuc_records,
+    })
+    if exceptions:
+        record_counts.update(exception_cds=len(exceptions), expected_translated_cds=computed_records)
+    if aa_records != computed_records or nuc_records != computed_records:
+        raise MSSPackError(
+            "transChecker output record counts do not match the final annotation: "
+            f"annotation CDS={expected_records}, AA={aa_records}, "
+            f"nucleotide={nuc_records}"
+        )
+    if exceptions:
+        # transChecker deliberately omits supplied translations with /exception.
+        # Require exact coverage of every remaining entry/location, not just a lower count.
+        expected_locations = Counter(
+            (entry, re.sub(r"\s+", "", location)) for entry, location, qualifiers in catalog
+            if not (qualifiers.get("exception") and qualifiers.get("translation"))
+        )
+        if (_translated_locations(artifacts.aa_fasta, digests[artifacts.aa_fasta]) != expected_locations
+                or _translated_locations(artifacts.nuc_fasta, digests[artifacts.nuc_fasta]) != expected_locations):
+            raise MSSPackError("transChecker outputs do not cover the non-exception CDS locations exactly")
+
+
+@contextmanager
+def _tool_outputs(
+    paths: list[Path], protect: Callable[[Path], None], digests: dict[Path, str],
+) -> Iterator[list[Path]]:
+    """Keep wrapper writes private until the command returns, including late log appends."""
+    directories = {parent: Path(tempfile.mkdtemp(prefix=".ddbj-", dir=parent))
+                   for parent in {path.parent for path in paths}}
+    staged = [directories[path.parent] / path.name for path in paths]
+    failure = None
+    try:
+        yield staged
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            for source, destination in zip(staged, paths, strict=True):
+                protect(source)
+                if failure and not source.exists():
+                    continue
+                if not source.is_file():
+                    raise MSSPackError(f"Missing DDBJ validation output: {destination}")
+                digest = ReviewContext.input_digest(source, allow_empty=True)
+                protect(destination)
+                source.replace(destination)
+                if ReviewContext.input_digest(destination, allow_empty=True) != digest:
+                    raise MSSPackError(f"DDBJ validation output changed: {destination}")
+                digests[destination] = digest
+            for directory in directories.values():
+                directory.rmdir()
+        except (MSSPackError, OSError) as exc:
+            # Never remove a file moved into staging or replace the tool's own error.
+            if failure is None:
+                raise
+            failure.add_note(str(exc))
+
+
+def _run_component(
+    job: _ValidationJob, installation: ToolInstallation, artifacts: ValidationArtifacts,
+    options: ValidationOptions, ann_digest: str | None, protect: Callable[[Path], None],
+    tool_inputs: tuple[Path, Path],
+) -> None:
+    parser = job.component == "parser"
+    log = job.outputs[0]
+    outputs = {} if parser else {"aa_fasta": artifacts.aa_fasta, "nuc_fasta": artifacts.nuc_fasta}
+    counts: dict[str, int] = {}
+    message = None
+
+    def save(status: ValidationStatus, message: str | None) -> None:
+        protect(log)
+        result = _result_for_component(
+            component=job.component, installation=installation, status=status, log_path=log,
+            output_paths={key: path for key, path in outputs.items() if path in job.digests},
+            record_counts=counts, message=message,
+        )
+        protect(job.result_path)
+        _write_check_result(job.result_path, result)
+        job.generated = result
+
     try:
         try:
-            run_parser(
-                installation,
-                ann_path=artifacts.ann_path,
-                fasta_path=artifacts.fasta_path,
-                heap=options.heap,
-                java_cmd=options.java_cmd,
-                log_path=artifacts.parser_log,
-            )
+            with _tool_outputs(job.outputs[:-1], protect, job.digests) as paths:
+                if parser:
+                    run_parser(
+                        installation, ann_path=tool_inputs[0], fasta_path=tool_inputs[1],
+                        heap=options.heap, java_cmd=options.java_cmd, log_path=paths[0],
+                    )
+                else:
+                    run_transchecker(
+                        installation, ann_path=tool_inputs[0], fasta_path=tool_inputs[1],
+                        aa_out=paths[1], nuc_out=paths[2], heap=options.heap, java_cmd=options.java_cmd,
+                        log_path=paths[0],
+                    )
         except CommandExecutionError as exc:
-            if not (exc.returncode == 2 and options.review_trans_splicing_overlaps
-                    and _review_trans_splicing_warnings(artifacts.ann_path, artifacts.parser_log)):
+            if not (parser and exc.returncode == 2 and options.review_trans_splicing_overlaps
+                    and log in job.digests and _review_trans_splicing_warnings(
+                        artifacts.ann_path, log, ann_digest, job.digests[log],
+                    )):
                 raise
-            review_message = (
+            message = (
                 "JP0082 warnings retained: all affected CDS declare trans_splicing and their "
                 "genomic intervals do not overlap. Curator/biological review is still required."
             )
+        if not parser:
+            _check_translations(artifacts, ann_digest, job.digests, counts)
     except Exception as exc:
-        _write_check_result(
-            artifacts.parser_result,
-            _result_for_component(
-                component="parser",
-                installation=installation,
-                status="failed",
-                log_path=artifacts.parser_log,
-                message=str(exc) or type(exc).__name__,
-            ),
-        )
+        try:
+            save("failed", str(exc) or type(exc).__name__)
+        except (OSError, MSSPackError) as error:
+            exc.add_note(f"Could not write {job.result_path}: {error}")
         raise
-    _write_check_result(
-        artifacts.parser_result,
-        _result_for_component(
-            component="parser",
-            installation=installation,
-            status="passed",
-            log_path=artifacts.parser_log,
-            message=review_message,
-        ),
-    )
-
-
-def _run_transchecker_with_result(
-    *,
-    installation: ToolInstallation,
-    artifacts: ValidationArtifacts,
-    options: ValidationOptions,
-) -> None:
-    outputs = {
-        "aa_fasta": artifacts.aa_fasta,
-        "nuc_fasta": artifacts.nuc_fasta,
-    }
-    record_counts: dict[str, int] = {}
-    try:
-        run_transchecker(
-            installation,
-            ann_path=artifacts.ann_path,
-            fasta_path=artifacts.fasta_path,
-            aa_out=artifacts.aa_fasta,
-            nuc_out=artifacts.nuc_fasta,
-            heap=options.heap,
-            java_cmd=options.java_cmd,
-            log_path=artifacts.transchecker_log,
-        )
-        catalog = _mss_cds_catalog(artifacts.ann_path)
-        expected_records = len(catalog)
-        exceptions = [row for row in catalog if row[2].get("exception") and row[2].get("translation")]
-        computed_records = expected_records - len(exceptions)
-        aa_records = count_fasta_records(artifacts.aa_fasta)
-        nuc_records = count_fasta_records(artifacts.nuc_fasta)
-        record_counts = {
-            "annotation_cds": expected_records,
-            "aa_fasta": aa_records,
-            "nuc_fasta": nuc_records,
-        }
-        if exceptions:
-            record_counts.update(exception_cds=len(exceptions), expected_translated_cds=computed_records)
-        if aa_records != computed_records or nuc_records != computed_records:
-            raise MSSPackError(
-                "transChecker output record counts do not match the final annotation: "
-                f"annotation CDS={expected_records}, AA={aa_records}, "
-                f"nucleotide={nuc_records}"
-            )
-        if exceptions:
-            # transChecker deliberately omits supplied translations with /exception.
-            # Require exact coverage of every remaining entry/location, not just a lower count.
-            expected_locations = Counter(
-                (entry, re.sub(r"\s+", "", location)) for entry, location, qualifiers in catalog
-                if not (qualifiers.get("exception") and qualifiers.get("translation"))
-            )
-            if (_translated_locations(artifacts.aa_fasta) != expected_locations
-                    or _translated_locations(artifacts.nuc_fasta) != expected_locations):
-                raise MSSPackError("transChecker outputs do not cover the non-exception CDS locations exactly")
-    except Exception as exc:
-        _write_check_result(
-            artifacts.transchecker_result,
-            _result_for_component(
-                component="transchecker",
-                installation=installation,
-                status="failed",
-                log_path=artifacts.transchecker_log,
-                output_paths={key: path for key, path in outputs.items() if path.is_file()},
-                record_counts=record_counts,
-                message=str(exc) or type(exc).__name__,
-            ),
-        )
-        raise
-    _write_check_result(
-        artifacts.transchecker_result,
-        _result_for_component(
-            component="transchecker",
-            installation=installation,
-            status="passed",
-            log_path=artifacts.transchecker_log,
-            output_paths=outputs,
-            record_counts=record_counts,
-        ),
-    )
+    save("passed", message)
 
 
 def _not_run_result(component: str, *, message: str) -> ValidationCheckResult:
@@ -622,16 +653,16 @@ def _write_validation_summary(
     *, protected: tuple[Path | None, ...] = (),
 ) -> ValidationSummary:
     # The summary is written even when tools are disabled or discovery failed.
-    check_review_output(artifacts.validation_summary, artifacts.ann_path, artifacts.fasta_path, *protected)
+    check_review_output(
+        artifacts.validation_summary, artifacts.ann_path, artifacts.fasta_path, *protected,
+        input_files=artifacts.input_files,
+    )
     summary = ValidationSummary(
         path=artifacts.validation_summary,
         status=_summary_status(checks),
         checks=checks,
     )
-    write_text(
-        artifacts.validation_summary,
-        json.dumps(summary.to_dict(), indent=2, sort_keys=True) + "\n",
-    )
+    write_text(artifacts.validation_summary, _result_text(summary))
     return summary
 
 
@@ -640,35 +671,88 @@ def write_validation_not_run_summary(
     artifacts: ValidationArtifacts,
     reason: str = "validation disabled",
     protected: tuple[Path | None, ...] = (),
+    candidate: ReviewContext | None = None,
 ) -> ValidationSummary:
     checks = tuple(
         _not_run_result(component, message=reason) for component in VALIDATION_COMPONENTS
     )
-    return _write_validation_summary(artifacts, checks, protected=protected)
+    if candidate:
+        protected = (*protected, *candidate.validation_inputs)
+    summary = _write_validation_summary(artifacts, checks, protected=protected)
+    if candidate:
+        candidate.bind_validation({summary.path: _result_digest(summary)})
+    return summary
 
 
 @dataclass
 class _ValidationJob:
     component: str
-    result_path: Path
+    outputs: list[Path]
+    digests: dict[Path, str] = field(default_factory=dict)
+    dependencies: list[Path] = field(default_factory=list)
+    options: dict[str, object] = field(default_factory=dict)
+    cache_key: object = None
+    generated: ValidationCheckResult | None = None
     use_result: bool = False
     failure: BaseException | None = None
 
-    def run(self, cached_action: Callable[[], object]) -> None:
-        # The tool writes its result before the cache verifies inputs and commits.
+    @property
+    def result_path(self) -> Path:
+        return self.outputs[-1]
+
+    def reuse(self) -> bool:
+        """Pin the verified result before other jobs or the scheduler can change files."""
+        if not execution.is_up_to_date(self.outputs, self.dependencies, cache_key=self.options):
+            return False
+        state_path = _cache_state_path(self.outputs)
+        state = read_cached_object(state_path) or {}
+        saved = state.get("outputs")
+        if (state.get("schema_version") != CACHE_SCHEMA_VERSION or not isinstance(saved, dict)
+                or state.get("cache_key") != self.cache_key):
+            raise MSSPackError(f"DDBJ validation cache changed: {state_path}")
+        for path in self.outputs:
+            entry = saved.get(str(path.resolve()))
+            digest = entry.get("sha256") if isinstance(entry, dict) else None
+            if not isinstance(digest, str) or self.digests.setdefault(path, digest) != digest:
+                raise MSSPackError(f"DDBJ validation output changed: {path}")
         self.use_result = True
-        try:
-            cached_action()
-        except BaseException as exc:
-            self.failure = exc
-            raise
+        return True
+
+    def verify_outputs(self) -> None:
+        for path in self.outputs:
+            if ReviewContext.input_digest(path, allow_empty=True) != self.digests[path]:
+                raise MSSPackError(f"DDBJ validation output changed: {path}")
+
+    def commit(
+        self, state: Path, dependencies: dict[str, dict[str, object]], protect: Callable[[Path], None],
+    ) -> None:
+        # The general cache writer replaces its destination. Validation shares a
+        # directory with user inputs, so require the invalidated name to stay free.
+        outputs = execution._fingerprints(self.outputs)
+        for path in self.outputs:
+            if not outputs or outputs.get(str(path.resolve()), {}).get("sha256") != self.digests[path]:
+                raise MSSPackError(f"DDBJ validation output changed: {path}")
+        record = {
+            "schema_version": CACHE_SCHEMA_VERSION, "cache_key": self.cache_key,
+            "dependencies": dependencies, "outputs": outputs,
+        }
+        protect(state)
+        with atomic_text_writer(state, overwrite="never") as handle:
+            handle.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        refreshed = execution._refreshed_for(state)
+        if refreshed is not None:
+            refreshed.add(state)
+        self.use_result = True
 
     def result(self) -> ValidationCheckResult:
-        check = None
+        check = self.generated
         if self.use_result:
             try:
+                self.verify_outputs()
                 check = _read_check_result(self.result_path, self.component)
-            except MSSPackError as exc:
+                if _result_digest(check) != self.digests[self.result_path]:
+                    raise MSSPackError(f"DDBJ validation result changed: {self.result_path}")
+            except (MSSPackError, OSError) as exc:
                 if self.failure is None:
                     self.failure = exc
 
@@ -696,59 +780,91 @@ class _ValidationJob:
         return replace(check, status="failed", message=message, error_count=max(1, check.error_count))
 
 
-def _build_validation_jobs(
+@contextmanager
+def _validation_jobs(
     *,
     options: ValidationOptions,
     artifacts: ValidationArtifacts,
     requested: dict[str, _ValidationJob],
     check: Callable[[str | None], None],
-) -> list[NamedJob]:
+    protect: Callable[[Path], None],
+    reviewed_pair: tuple[str, ...] | None,
+) -> Iterator[list[NamedJob]]:
     if not requested:
-        return []
+        yield []
+        return
 
     tools = require_installed(list(requested), cache_dir=options.cache_dir)
     check(None)
+    sources = (artifacts.ann_path, artifacts.fasta_path)
 
-    def run_checked(component: str) -> None:
-        # The worker can start after discovery, scheduling and a second cache lookup.
-        check(component)
-        runner = _run_parser_with_result if component == "parser" else _run_transchecker_with_result
-        runner(installation=tools[component], artifacts=artifacts, options=options)
+    def run(job: _ValidationJob) -> None:
+        try:
+            check(job.component)
+            if job.reuse():
+                return
+            before = execution._fingerprints(job.dependencies)
+            if before is None:
+                raise MSSPackError(f"Missing DDBJ validation dependency for {job.component}")
+            # Direct callers may have no review context. The cache must always
+            # describe the private copies that the tool will actually read.
+            for source, digest in zip(sources, staged_digests, strict=True):
+                if before.get(str(source.resolve()), {}).get("sha256") != digest:
+                    raise MSSPackError(f"DDBJ validation input changed after staging: {source}. Retry validation.")
+            state = _cache_state_path(job.outputs)
+            protect(state)
+            state.unlink(missing_ok=True)
+            check(job.component)
+            _run_component(job, tools[job.component], artifacts, options, staged_digests[0], protect, tool_inputs)
+            check(job.component)
+            if job.cache_key != _normalized_cache_key(job.options):
+                raise MSSPackError("Implementation changed while the step was running; rerun the step")
+            if before != execution._fingerprints(job.dependencies):
+                raise MSSPackError("Action dependencies changed while the step was running; rerun the step")
+            assert job.generated is not None
+            job.digests[job.result_path] = _result_digest(job.generated)
+            job.commit(state, before, protect)
+        except BaseException as exc:
+            job.failure = exc
+            raise
 
     jobs: list[NamedJob] = []
     for component, job in requested.items():
         try:
-            parser = component == "parser"
-            cache_key: dict[str, object] = {
-                "component": component,
-                "heap": options.heap,
-                "java": command_fingerprint(options.java_cmd),
-            }
-            if parser:
-                cache_key["review_trans_splicing_overlaps"] = options.review_trans_splicing_overlaps
-            job_count = len(jobs)
-            append_job_if_needed(
-                jobs,
-                name=component,
-                outputs=artifacts.parser_outputs if parser else artifacts.transchecker_outputs,
-                dependencies=path_list(
-                    artifacts.ann_path,
-                    artifacts.fasta_path,
-                    tools[component].root,
-                    module_origin("msspack.validation"),
-                    module_origin("msspack.ddbj_tools"),
-                ),
-                cache_key=cache_key,
-                action=partial(run_checked, component),
+            job.dependencies = path_list(
+                *sources, tools[component].root,
+                module_origin("msspack.validation"), module_origin("msspack.ddbj_tools"),
             )
-            if len(jobs) == job_count:
-                job.use_result = True
-            else:
-                job.result_path.unlink(missing_ok=True)
+            job.options = {
+                "component": component, "heap": options.heap, "java": command_fingerprint(options.java_cmd),
+            }
+            if reviewed_pair is not None:
+                job.options["reviewed_pair"] = reviewed_pair
+            if component == "parser":
+                job.options["review_trans_splicing_overlaps"] = options.review_trans_splicing_overlaps
+            job.cache_key = _normalized_cache_key(job.options)
+            if not job.reuse():
+                jobs.append((component, partial(run, job)))
         except BaseException as exc:
             job.failure = exc
             raise
-    return [(name, partial(requested[name].run, action)) for name, action in jobs]
+
+    if not jobs:
+        yield []
+        return
+    # The wrappers use symlinks. Share one private, verified pair across the
+    # fresh jobs so their Java processes never follow the live submission paths.
+    with tempfile.TemporaryDirectory(prefix=".ddbj-inputs-", dir=artifacts.output_dir) as directory:
+        tool_inputs = (Path(directory) / "submission.ann.txt", Path(directory) / "submission.fasta")
+        staged_digests = []
+        for index, source in enumerate(sources):
+            target = tool_inputs[index]
+            shutil.copyfile(source, target)
+            digest = file_digest(target)
+            if reviewed_pair and digest != reviewed_pair[index]:
+                raise MSSPackError(f"Submission review input changed: {source}. Review and retry.")
+            staged_digests.append(digest)
+        yield jobs
 
 
 def run_validation(
@@ -758,28 +874,43 @@ def run_validation(
     candidate: ReviewContext | None = None,
 ) -> dict[str, Path]:
     protected = candidate.validation_inputs if candidate else ()
+    writer = active_writer()
+    if writer:
+        protected = (*protected, writer.path, writer.source)
+    artifacts = artifacts.protect_inputs(*protected)
+
+    def protect(path: Path) -> None:
+        check_review_output(path, artifacts.ann_path, artifacts.fasta_path, *protected,
+                            input_files=artifacts.input_files)
 
     def check(component: str | None = None) -> None:
+        check_validation_outputs(artifacts, *protected, options=options, component=component)
         if candidate:
             candidate.check()
-            # Another job may still hold a temporary hard link to its translated FASTA.
-            check_validation_outputs(artifacts, *protected, options=options, component=component)
+        if writer:
+            writer.check()
 
     check()
     ensure_dir(artifacts.logs_dir)
     ensure_dir(artifacts.output_dir)
     requested = {}
     if options.run_parser:
-        requested["parser"] = _ValidationJob("parser", artifacts.parser_result)
+        requested["parser"] = _ValidationJob("parser", artifacts.parser_outputs)
     if options.run_transchecker:
-        requested["transchecker"] = _ValidationJob("transchecker", artifacts.transchecker_result)
+        requested["transchecker"] = _ValidationJob("transchecker", artifacts.transchecker_outputs)
 
     jobs: list[NamedJob] = []
     failure = None
     try:
-        jobs = _build_validation_jobs(options=options, artifacts=artifacts, requested=requested, check=check)
-        run_named_jobs(jobs, parallel=options.parallel)
+        with _validation_jobs(
+            options=options, artifacts=artifacts, requested=requested, check=check, protect=protect,
+            reviewed_pair=candidate.digests[:2] if candidate else None,
+        ) as jobs:
+            run_named_jobs(jobs, parallel=options.parallel)
         check()
+        for job in requested.values():
+            if not job.use_result:
+                raise MSSPackError(f"Missing DDBJ validation result: {job.result_path}")
     except BaseException as exc:
         failure = exc
         if requested and not any(job.failure is not None for job in requested.values()):
@@ -795,7 +926,7 @@ def run_validation(
             for name in VALIDATION_COMPONENTS
         )
         try:
-            _write_validation_summary(artifacts, checks, protected=protected)
+            summary = _write_validation_summary(artifacts, checks, protected=protected)
         except (OSError, MSSPackError) as exc:
             if failure is None:
                 raise
@@ -804,17 +935,21 @@ def run_validation(
     for job in requested.values():
         if job.failure is not None:
             raise job.failure
+    if candidate:
+        digests = {path: digest for job in requested.values() for path, digest in job.digests.items()}
+        digests[summary.path] = _result_digest(summary)
+        candidate.bind_validation(digests)
     return artifacts.result_paths(
         include_parser=options.run_parser,
         include_transchecker=options.run_transchecker,
     )
 
 
-def _validation_input(value: str | Path) -> Path:
-    path = expand_user_path(value)
+def _validation_input(value: str | Path) -> tuple[Path, Path]:
+    path = expand_user_path(value).absolute()
     if not path.is_file():
         raise MSSPackError(f"Expected a regular validation input file: {path}")
-    return resolve_path(path)
+    return path, resolve_path(path)
 
 
 def check_validation_outputs(
@@ -837,6 +972,7 @@ def check_validation_outputs(
         elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise MSSPackError(f"Expected a regular validation output without links: {path}")
         elif ((redirected_input is not None and os.path.samestat(info, redirected_input))
+              or any(os.path.samestat(info, source) for source in artifacts.input_files)
               or any(source.exists() and path.samefile(source) for source in inputs)):
             raise MSSPackError(f"Refusing to overwrite a validation input: {path}")
 
@@ -865,12 +1001,22 @@ def validate_existing(
     ann_path: str | Path,
     fasta_path: str | Path,
     review_exceptions: Mapping[str, str] | None = None,
+    redirected_input: os.stat_result | None = None,
 ) -> dict[str, Path]:
+    exceptions = ApprovalSnapshot(review_exceptions)
+    ann = _validation_input(ann_path)
+    fasta = _validation_input(fasta_path)
+    bindings = [ann, fasta]
     artifacts = ValidationArtifacts.for_existing_submission(
-        ann_path=_validation_input(ann_path),
-        fasta_path=_validation_input(fasta_path),
+        ann_path=ann[1],
+        fasta_path=fasta[1],
     )
-    config_path = _validation_input(config_file) if config_file is not None else None
+    if redirected_input is not None:
+        artifacts = replace(artifacts, input_files=(redirected_input,))
+    config_path = None
+    if config_file is not None:
+        config_source, config_path = _validation_input(config_file)
+        bindings.append((config_source, config_path))
     # Reject unsafe destinations and invalid configs before creating the lock file.
     check_validation_outputs(artifacts, config_path)
     config = None
@@ -878,20 +1024,21 @@ def validate_existing(
     if config_path:
         config, raw = _load_config(config_path)
         if review_exceptions is None:
-            review_exceptions = config.project.approvals
+            exceptions = ApprovalSnapshot(config.project.approvals)
         protected.extend(configured_inputs(config))
         check_validation_outputs(artifacts, *protected)
     with output_directory_lock(artifacts.ann_path.parent):
         # Another writer may have changed the tree since preflight.
         check_validation_outputs(artifacts, *protected)
-        report = review_directory(artifacts.output_dir) / SUBMISSION_REVIEW_NAME
+        artifacts = artifacts.protect_inputs(*protected)
         candidate = ReviewContext(
-            artifacts.ann_path, artifacts.fasta_path, review_exceptions, protected=protected,
+            artifacts.ann_path, artifacts.fasta_path, exceptions, protected=protected, bindings=tuple(bindings),
         )
-        if config_file is not None:
-            candidate.watch(expand_user_path(config_file).absolute(), expected=hashlib.sha256(raw).hexdigest())
+        if config_path is not None:
+            candidate.watch(config_path, expected=hashlib.sha256(raw).hexdigest())
+        report = review_directory(artifacts.output_dir) / SUBMISSION_REVIEW_NAME
         write_candidate_review(artifacts.ann_path, report, fasta_path=artifacts.fasta_path, candidate=candidate)
-        report_submission_review(report, require_submission_review(report, candidate))
+        report_submission_review(report, evaluate_submission_review(report, candidate))
         results = run_validation(
             options=ValidationOptions.for_explicit_validate(config),
             artifacts=artifacts,

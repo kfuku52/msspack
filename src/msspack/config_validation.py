@@ -28,6 +28,7 @@ from .config_models import (
 from .coordinate_duplicates import COORDINATE_DUPLICATE_POLICIES
 from .trna_annotations import trna_amino_acids
 
+_FINDING_ID = re.compile("[0-9a-f]{64}")
 HOLD_DATE_RE = re.compile(r"^\d{8}$")
 GENOME_COVERAGE_RE = re.compile(r"^(?P<coverage>\d+(?:\.\d+)?)[xX]$")
 JAVA_HEAP_RE = re.compile(r"^\d+[KMGkmg]$")
@@ -131,7 +132,7 @@ def validate_approvals(approvals: Mapping[str, str]) -> None:
     if not isinstance(approvals, Mapping):
         raise ConfigError("Expected a mapping from exact submission finding IDs to justifications")
     for key, reason in approvals.items():
-        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+        if not isinstance(key, str) or not _FINDING_ID.fullmatch(key):
             raise ConfigError("Expected an exact 64-digit lowercase hexadecimal finding ID in approvals")
         if not isinstance(reason, str) or not reason.strip() or not reason.isprintable():
             raise ConfigError(f"Supply a nonblank single-line justification for {key} in approvals")

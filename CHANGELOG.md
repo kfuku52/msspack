@@ -7,10 +7,13 @@
 - Expand submission review to cover WGS entries, gaps, CDS lengths and products,
   transcript and intron evidence, organelle annotations and paired ANN metadata.
 - Require built-in review before publication and standalone validation, including
-  on cache hits and with official tools disabled. Correct invalid files,
-  gaps, dates and failed CDS checks. Every warning needs correction or an exact, justified
-  human decision supplied in the project config or on standard input. Keep
-  the full review and record approvals with each pair.
+  on cache hits and with official tools disabled. Built-in warnings allow local
+  output and validation. Report approved and unresolved counts by code and
+  keep the full TSV and decision record with each pair. Unapproved warnings
+  stay pending. Optional approvals require exact IDs and reasons in the
+  config or on standard input. Errors still block the affected output.
+- Speed up review of spliced models, recurring products, wrapped FASTA and
+  large decision records while retaining finding IDs and warning order.
 - Add opt-in transcript and organelle tRNA edits to a new ANN. Review the
   results of both preparation commands without blocking further corrections.
 

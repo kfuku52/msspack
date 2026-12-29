@@ -28,8 +28,9 @@ from .databases import (
 )
 from .ddbj_tools import describe_installation, list_installed
 from .execution import (
+    CACHE_SCHEMA_VERSION,
     _cache_state_path,
-    _fingerprint,
+    _normalized_cache_key,
     command_fingerprint,
     is_up_to_date,
     module_origin,
@@ -51,7 +52,7 @@ from .gff_cleanup import (
     fix_gff_semicolons_file,
     trim_gff_to_fasta_bounds,
 )
-from .manifest_io import read_build_manifest
+from .manifest_io import read_build_manifest, read_cached_object
 from .organelles import _prepare_organelle_submission
 from .output_state import locked_config, locked_output, publication_state, publish_submission
 from .padding_tools import write_padding_log_for_gff
@@ -73,12 +74,13 @@ from .pipeline_actions import (
     write_submission_fasta,
 )
 from .submission_checks import (
+    evaluate_submission_review,
     report_submission_review,
-    require_submission_review,
     write_candidate_review,
 )
 from .submission_exceptions import (
     DECISIONS_NAME,
+    ApprovalSnapshot,
     ReviewContext,
     check_review_output,
     check_review_path,
@@ -159,7 +161,7 @@ class PipelineContext:
         action: Callable[[], object],
         settings: dict[str, object] | None = None,
         commands: tuple[str, ...] = (),
-        reuse_from: tuple[Path, Callable[[], None]] | None = None,
+        reuse_from: tuple[Path, Callable[[object], None]] | None = None,
     ) -> bool:
         output_paths = path_list(outputs)
         dependency_paths = path_list(dependencies)
@@ -174,7 +176,7 @@ class PipelineContext:
         def materialize() -> None:
             nonlocal reused
             if reuse_from is not None and is_up_to_date([reuse_from[0]], dependency_paths, cache_key=key):
-                reuse_from[1]()
+                reuse_from[1](key)
                 reused = True
             else:
                 action()
@@ -1243,7 +1245,29 @@ def _review_candidate(ctx: PipelineContext, candidate: ReviewContext) -> tuple[P
     outputs = ctx.outputs
     report = review_directory(outputs.final.parent) / SUBMISSION_REVIEW_NAME
     previous = _previous_review(outputs)
-    before = _fingerprint(previous) if previous else None
+
+    def cached_digest(path: Path, key: object | None = None) -> str:
+        # A positive stage lookup alone doesn't say which bytes it saw. Bind
+        # the TSV to the input hashes in the very same cache record.
+        state = read_cached_object(_cache_state_path([path])) or {}
+        if state.get("schema_version") != CACHE_SCHEMA_VERSION or (
+            key is not None and state.get("cache_key") != _normalized_cache_key(key)
+        ):
+            raise MSSPackError(f"Submission review cache changed: {path}. Review and retry.")
+        dependencies = state.get("dependencies")
+        expected = dict(zip(candidate.inputs, candidate.digests, strict=True))
+        if ctx.manifest.config_sha256 is not None:
+            expected[ctx.config_path] = ctx.manifest.config_sha256
+        for source, digest in expected.items():
+            saved = dependencies.get(str(source.resolve())) if isinstance(dependencies, dict) else None
+            if not isinstance(saved, dict) or saved.get("sha256") != digest:
+                raise MSSPackError(f"Submission review input changed: {source}. Review and retry.")
+        files = state.get("outputs")
+        saved = files.get(str(path.resolve())) if isinstance(files, dict) else None
+        digest = saved.get("sha256") if isinstance(saved, dict) else None
+        if not isinstance(digest, str):
+            raise MSSPackError(f"Submission review cache changed: {path}. Review and retry.")
+        return digest
 
     def write_review() -> None:
         write_candidate_review(
@@ -1251,9 +1275,9 @@ def _review_candidate(ctx: PipelineContext, candidate: ReviewContext) -> tuple[P
         )
         candidate.watch(report)
 
-    def copy_review() -> None:
-        assert previous and before
-        digest = candidate.watch(previous, expected=str(before["sha256"]))
+    def copy_review(key: object) -> None:
+        assert previous
+        digest = candidate.watch(previous, expected=cached_digest(previous, key))
         with previous.open("rb") as source, atomic_binary_writer(report, overwrite="never") as target:
             shutil.copyfileobj(source, target)
         candidate.watch(report, expected=digest)
@@ -1263,25 +1287,36 @@ def _review_candidate(ctx: PipelineContext, candidate: ReviewContext) -> tuple[P
         reuse_from=(previous, copy_review) if previous else None,
         dependencies=[outputs.ann_path, outputs.fasta_path, ctx.config_path], action=write_review,
     )
-    # A replacement during cache commit must never become a trusted hit on retry.
+    # A failed stage cannot supply a reuse hint. Leave its files alone since
+    # the failed comparison doesn't establish ownership of the current paths.
     try:
-        candidate.watch(report)
+        if candidate.watch(report) != cached_digest(report):
+            raise MSSPackError(f"Submission review input changed: {report}. Review and retry.")
     except (MSSPackError, OSError):
-        _cache_state_path([report]).unlink(missing_ok=True)
+        ctx.manifest.stages.pop()
         raise
     return report, not ran
 
 
-@locked_output
 def run_pipeline(
-    config_file: str | Path, *, validate: bool = True, review_exceptions: Mapping[str, str] | None = None,
+    config_file: str | Path, *, validate: bool = True,
+    review_exceptions: Mapping[str, str] | ApprovalSnapshot | None = None,
+) -> PipelineOutputs:
+    exceptions = ApprovalSnapshot.capture(review_exceptions) if review_exceptions is not None else None
+    return _run_pipeline(config_file, validate=validate, exceptions=exceptions)
+
+
+@locked_output
+def _run_pipeline(
+    config_file: str | Path, *, validate: bool, exceptions: ApprovalSnapshot | None,
 ) -> PipelineOutputs:
     ctx = _initialize_pipeline(config_file, staged=True)
     config, outputs, manifest = ctx.config, ctx.outputs, ctx.manifest
     manifest.nuclear_status = "running"
-    review_count = None
+    review_summary = None
     try:
-        exceptions = config.project.approvals if review_exceptions is None else review_exceptions
+        if exceptions is None:
+            exceptions = ApprovalSnapshot(config.project.approvals)
         inputs = (ctx.config_path, *configured_inputs(config))
         check_review_output(outputs.ann_path, *inputs)
         prepared_inputs = _prepare_inputs(ctx)
@@ -1314,25 +1349,25 @@ def run_pipeline(
         )
 
         candidate = ReviewContext(outputs.ann_path, outputs.fasta_path, exceptions, protected=inputs)
-        review_path, reused = _review_candidate(ctx, candidate)
-        review_count = require_submission_review(review_path, candidate, reused=reused)
-
-        validation_options = ValidationOptions.from_config(config)
+        # Retain input identities across review, even with both tools skipped.
         validation_artifacts = ValidationArtifacts(
             ann_path=outputs.ann_path,
             fasta_path=outputs.fasta_path,
             logs_dir=outputs.logs,
             output_dir=outputs.final,
-        )
+        ).protect_inputs(*inputs)
+        review_path, reused = _review_candidate(ctx, candidate)
+        review_summary = evaluate_submission_review(review_path, candidate, reused=reused)
+
+        validation_options = ValidationOptions.from_config(config)
         validation_requested = (
             validation_options.run_parser or validation_options.run_transchecker
         )
         if validate:
+            validation_artifacts = validation_artifacts.protect_inputs(review_path, review_path.with_name(DECISIONS_NAME))
             check_validation_outputs(
                 validation_artifacts, *candidate.validation_inputs, options=validation_options,
             )
-        else:
-            check_review_output(validation_artifacts.validation_summary, *candidate.validation_inputs)
         installed_tools = (
             list_installed(config.cache_dir) if validate and validation_requested else {}
         )
@@ -1369,7 +1404,7 @@ def run_pipeline(
             )
         else:
             validation_outputs = {"validation_summary": validation_artifacts.validation_summary}
-            write_validation_not_run_summary(artifacts=validation_artifacts, protected=candidate.validation_inputs)
+            write_validation_not_run_summary(artifacts=validation_artifacts, candidate=candidate)
             manifest.set_validation(
                 enabled=False,
                 result_paths={"validation_summary": validation_artifacts.validation_summary},
@@ -1387,9 +1422,12 @@ def run_pipeline(
             final_files.update((validation_artifacts.transchecker_result,
                                 validation_artifacts.aa_fasta, validation_artifacts.nuc_fasta))
         final_files.update((review_path, review_path.with_name(DECISIONS_NAME)))
-        published = publish_submission(outputs.root, sorted(final_files), check_inputs=candidate.check)
+        published = publish_submission(
+            outputs.root, sorted(final_files), check_inputs=candidate.check,
+            expected_digests=candidate.publication_digests(review_path),
+        )
         manifest.nuclear_status = "published"
-        report_submission_review(published / SUBMISSION_REVIEW_NAME, review_count, reused=reused)
+        report_submission_review(published / SUBMISSION_REVIEW_NAME, review_summary, reused=reused)
         work_final = outputs.final
         outputs.final = published
         outputs.ann_path = published / outputs.ann_path.name
@@ -1407,7 +1445,7 @@ def run_pipeline(
             previous = publication_state(outputs.root / "organelles", "running")
             try:
                 organelles = _prepare_organelle_submission(
-                    config, validate=validate, nuclear_annotation=outputs.ann_path, exceptions=exceptions,
+                    config, validate=validate, companion=(outputs.ann_path, candidate.digests[0]), exceptions=exceptions,
                 )
             except Exception as exc:
                 current = publication_state(outputs.root / "organelles", "failed")
@@ -1426,13 +1464,14 @@ def run_pipeline(
             }
         outputs.database_status = collect_database_status(config)
         locked_config(config_file)
+        exceptions.check()
         manifest.mark_completed()
         return outputs
     except BaseException as exc:
         if manifest.nuclear_status == "running":
             manifest.nuclear_status = "failed"
-            if review_count is not None:
-                report_submission_review(review_path, review_count, reused=reused)
+            if review_summary is not None:
+                report_submission_review(review_path, review_summary, reused=reused)
         if manifest.organelle_status == "running":
             manifest.organelle_status = "failed"
         manifest.mark_failed(exc)

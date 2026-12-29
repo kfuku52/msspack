@@ -63,7 +63,8 @@ Look under `msspack-demo/build/MSSPackDemo/` for the results.
 database in `msspack-demo/msspack_db/` beside `config.toml`.
 
 `--no-busco` skips BUSCO. `--no-validate` skips the official DDBJ tools.
-The built-in submission review still runs. Read `final/submission-review.tsv`
+The built-in submission review still runs. Warnings allow local output and
+remain pending unless explicitly approved. Read `final/submission-review.tsv`
 for findings such as short CDSs in the demo. The demo configs include
 `[project.approvals]` with [review decisions](docs/usage.md#review-and-retry)
 only for their own fictional outputs. A
@@ -278,31 +279,37 @@ stage and `pack` reuse the same normalized, boundary-adjusted intermediates, and
 
 `pack`, `run` and `organelles` require the [built-in review](docs/usage.md#submission-review)
 before publication, even with `--no-validate`, disabled tools or a cached
-report. `validate` checks the existing ANN before starting Parser and
-transChecker. Review needs no Java. Counts and the report path go to stderr.
-Builds publish `submission-review.tsv` with each pair. Standalone validation
-writes `validation/review-*/submission-review.tsv` beside the resolved ANN.
+report. `validate` checks the existing ANN and FASTA before starting Parser
+and transChecker. Review needs no Java.
 
-**Every unresolved finding stops the command.** Put shared metadata in an
-optional initial `COMMON` header. Group each sequence's ANN rows under one
+**Built-in warnings allow local output and validation to continue.** Review
+errors, invalid approvals and failed official checks still stop the command.
+Stderr lists approved and unresolved counts by code and the paths to
+`submission-review.tsv` and `submission-decisions.toml`. Builds publish both
+files with each pair. Standalone validation writes them in a fresh
+`validation/review-*/` directory beside the resolved ANN.
+
+Put shared metadata in an optional initial `COMMON` header. Group each
+sequence's ANN rows under one
 local `source` (exactly `1..N` for WGS) and supply a named FASTA record
 containing nucleotide bases. Fix ambiguous rows, empty records, assembly gap
 errors, unreadable CDS locations, invalid `codon_start` qualifiers and invalid
 or repeated `DATE/hold_date` values at source. Warnings about short entries,
-proteins, transcript models, products and metadata need human review. Correct
-the cause or justify each accepted exception individually. The printed
-`submission-decisions.toml` lists IDs by TSV row. Copy the reviewed entries
-into `[project.approvals]` in your config, add a reason for each and retry.
-Builds and `validate --config` use those decisions by default. You can pipe
+proteins, transcript models, products and metadata need human review before
+submission. A successful command grants no approval. Pending IDs have empty
+reasons in `submission-decisions.toml`. To record a decision, copy only the
+reviewed IDs into `[project.approvals]` in your config, supply a reason for
+each and rerun. Builds and `validate --config` use those decisions by default.
+You can pipe
 an `[approvals]` table to `--review-exceptions-stdin` to replace them for
 one invocation. Only `validate` also accepts direct file redirection.
 See the [review and retry example](docs/usage.md#review-and-retry).
 
 The previous generation of a blocked target stays active. If a later tool or
 publication step fails, stderr identifies the current candidate's review and
-decisions. Published pairs
-retain every TSV row and a record of approved IDs and reasons. Changed files
-can invalidate approvals. Run the official tools separately if skipped.
+decisions. Published pairs retain every TSV row, including approved warnings.
+Changes to the ANN, FASTA or companion ANN invalidate the associated approvals.
+Run the official tools separately if skipped.
 
 Review compares Assembly Name, Genome Coverage,
 Sequencing Technology, strain, isolate and hold date across all single-source

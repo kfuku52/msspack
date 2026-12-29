@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 WarningRow = tuple[str, str, str, str, str, str]
 _ASSEMBLY = ("Assembly Name", "Genome Coverage", "Sequencing Technology")
 _SOURCE = ("strain", "isolate", "organelle", "ff_definition")
-_FEATURES = {
+METADATA_FEATURES = {
     **dict.fromkeys(_ASSEMBLY, "ST_COMMENT"),
     "strain": "source", "isolate": "source", "hold_date": "DATE",
 }
@@ -137,7 +137,7 @@ class MetadataReview:
 
         if source is None:
             return None
-        for key in _FEATURES:
+        for key in METADATA_FEATURES:
             examples = self.observed.setdefault(key, {})
             examples.setdefault(values.get(key, ""), entry)
 
@@ -168,10 +168,10 @@ class MetadataReview:
             field_name = key.lower().replace(" ", "_")
             for value, entry in examples.items():
                 if value != first:
-                    yield (f"inconsistent_{field_name}", entry, _FEATURES[key], "", "",
+                    yield (f"inconsistent_{field_name}", entry, METADATA_FEATURES[key], "", "",
                            f"{key} is {_display(value)}, compared with {_display(first)} at {examples[first]}")
                 if key in expected and value != expected[key]:
-                    yield (f"unexpected_{field_name}", entry, _FEATURES[key], "", "",
+                    yield (f"unexpected_{field_name}", entry, METADATA_FEATURES[key], "", "",
                            f"{key} is {_display(value)}, expected {_display(expected[key])}")
 
     def compare(self, companion: MetadataReview) -> Iterator[WarningRow]:
@@ -188,5 +188,5 @@ class MetadataReview:
                 entry for examples, opposite in ((other, primary), (primary, other))
                 for value, entry in examples.items() if value not in opposite
             )
-            yield (f"companion_{field_name}_mismatch", entry, _FEATURES[key], "", "",
+            yield (f"companion_{field_name}_mismatch", entry, METADATA_FEATURES[key], "", "",
                    f"{key} differs between primary ({describe(primary)}) and companion ({describe(other)})")

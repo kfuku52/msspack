@@ -28,13 +28,13 @@ class ValidationJobCase(unittest.TestCase):
         self.enterContext(patch("msspack.validation.require_installed", return_value=self.tools))
         self.parser = self.enterContext(patch("msspack.validation.run_parser"))
         self.checker = self.enterContext(patch("msspack.validation.run_transchecker"))
-        self.parser.side_effect = lambda *args, **kwargs: self.files.parser_log.touch()
+        self.parser.side_effect = lambda *args, **kwargs: kwargs["log_path"].touch()
         self.checker.side_effect = self.fake_transchecker
 
-    def fake_transchecker(self, *args: object, **kwargs: object) -> None:
-        self.files.transchecker_log.touch()
-        self.files.aa_fasta.touch()
-        self.files.nuc_fasta.touch()
+    def fake_transchecker(self, *args: object, log_path: Path, aa_out: Path, nuc_out: Path, **kwargs: object) -> None:
+        log_path.touch()
+        aa_out.touch()
+        nuc_out.touch()
 
     def failed_checks(self) -> tuple[ValidationCheckResult, ...]:
         summary = load_validation_summary(self.files.validation_summary)

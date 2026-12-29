@@ -32,6 +32,25 @@ from msspack.workflow import _check_force_compute_root, _preflight, run_all
 
 @patch.dict("os.environ", MSSPACK_DB_DIR="")
 class WorkflowTests(unittest.TestCase):
+    def test_changed_approvals_during_preflight_cannot_authorize_pack(self) -> None:
+        base = write_demo_dataset(Path(self.enterContext(tempfile.TemporaryDirectory())) / "demo")
+        config = base / "config.toml"
+        settings = load_config(config)
+        supplied = {}
+
+        def add_decisions(*args, **kwargs):
+            supplied.update(settings.project.approvals)
+
+        with (
+            patch("msspack.workflow._preflight", side_effect=add_decisions),
+            self.assertRaisesRegex(MSSPackError, "exceptions changed.*0 approved, 13 unresolved"),
+        ):
+            run_all(config, validate=False, run_busco=False, review_exceptions=supplied)
+        self.assertFalse((settings.output_dir / "final").exists())
+        manifest = json.loads((settings.output_dir / "build-manifest.json").read_text())
+        self.assertEqual(manifest["run"]["status"], "failed")
+        self.assertEqual(manifest["publications"]["nuclear"]["status"], "failed")
+
     def test_busco_preparation_does_not_require_the_annotation_database(self) -> None:
         base = write_demo_dataset(Path(self.enterContext(tempfile.TemporaryDirectory())) / "demo")
         config = base / "config.toml"
@@ -70,13 +89,19 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(dataset.read_bytes(), original)
             self.assertFalse(target.with_name("submission-review.tsv").exists())
             self.assertFalse((settings.output_dir / "final").exists())
-            with self.assertRaisesRegex(MSSPackError, "13 unresolved"):
-                run_all(config, validate=False, review_exceptions={})
-            self.assertFalse((settings.output_dir / "final").exists())
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                pending = run_all(config, validate=False, review_exceptions={}).pipeline
+            self.assertIn("0 approved, 13 unresolved", err.getvalue())
+            self.assertEqual(json.loads(pending.manifest_path.read_text())["run"]["status"], "completed")
+            self.assertEqual((pending.final / target.name).read_text().count("(pending)"), 13)
+            original_pair = pending.ann_path.read_bytes(), pending.fasta_path.read_bytes()
+            review = (pending.final / "submission-review.tsv").read_bytes()
             result = run_all(config, validate=False)
         self.assertTrue(dataset.is_symlink())
         self.assertEqual(dataset.read_bytes(), original)
-        self.assertIn("(approved)", (result.pipeline.final / target.name).read_text())
+        self.assertEqual((result.pipeline.final / target.name).read_text().count("(approved)"), 13)
+        self.assertEqual((result.pipeline.ann_path.read_bytes(), result.pipeline.fasta_path.read_bytes()), original_pair)
+        self.assertEqual((result.pipeline.final / "submission-review.tsv").read_bytes(), review)
 
     def test_ordinary_run_refuses_staging_redirected_into_active_generation(self) -> None:
         base = write_demo_dataset(Path(self.enterContext(tempfile.TemporaryDirectory())) / "demo")

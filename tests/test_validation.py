@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from msspack.cli import main
 from msspack.config import ToolsConfig
-from msspack.execution import append_job_if_needed
+from msspack.execution import run_named_jobs
 from msspack.output_state import output_directory_lock
 from msspack.submission_exceptions import review_directory
 from msspack.utils import CommandExecutionError, MSSPackError, link_or_copy
@@ -38,26 +38,34 @@ class ValidationJobTests(ValidationJobCase):
                           'cdd_database="missing/Cdd"\n')
         linked, started = threading.Event(), threading.Event()
 
-        def schedule(jobs, *, action, name, **kwargs):
+        def schedule(jobs, **kwargs):
             def delayed():
                 self.assertTrue(linked.wait(10))
-                action()
-            append_job_if_needed(jobs, action=delayed if name == "parser" else action, name=name, **kwargs)
+                dict(jobs)["parser"]()
+            run_named_jobs([(name, delayed if name == "parser" else action) for name, action in jobs], **kwargs)
 
         def parser(*args, **kwargs):
+            self.assertEqual(staged_aa.stat().st_nlink, 2)
             self.assertEqual(self.files.aa_fasta.stat().st_nlink, 2)
-            self.files.parser_log.touch()
+            kwargs["log_path"].touch()
             started.set()
 
+        staged_aa = self.files.aa_fasta
+
         def checker(*args, **kwargs):
+            nonlocal staged_aa
+            staged_aa = kwargs["aa_out"]
             with tempfile.TemporaryDirectory(dir=ann.parent) as staging:
                 translated = Path(staging) / "protein.fa"
                 translated.touch()
-                link_or_copy(translated, self.files.aa_fasta)
+                link_or_copy(translated, staged_aa)
+                prior = Path(staging) / "prior.fa"
+                prior.touch()
+                link_or_copy(prior, self.files.aa_fasta)
                 linked.set()
                 self.assertTrue(started.wait(10))
-            self.files.nuc_fasta.touch()
-            self.files.transchecker_log.touch()
+            kwargs["nuc_out"].touch()
+            kwargs["log_path"].touch()
 
         self.files.output_dir.mkdir()
         self.files.aa_fasta.hardlink_to(fasta)
@@ -69,7 +77,7 @@ class ValidationJobTests(ValidationJobCase):
         self.files.aa_fasta.unlink()
         self.parser.side_effect = parser
         self.checker.side_effect = checker
-        with patch("msspack.validation.append_job_if_needed", side_effect=schedule):
+        with patch("msspack.validation.run_named_jobs", side_effect=schedule):
             validate_existing(config_file=config, ann_path=ann, fasta_path=fasta)
         self.parser.assert_called_once()
         self.checker.assert_called_once()
@@ -77,9 +85,34 @@ class ValidationJobTests(ValidationJobCase):
         summary = load_validation_summary(self.files.validation_summary)
         self.assertEqual([c.status for c in summary.checks], ["passed", "passed"])
 
+    def test_direct_validation_rejects_input_changed_after_staging_and_rechecks_on_retry(self) -> None:
+        fasta = self.files.fasta_path
+        options = ValidationOptions(None, "1G", False, run_transchecker=False)
+
+        def edit_before_start(jobs, **kwargs):
+            fasta.write_text(">demo\nZZZ\n")
+            run_named_jobs(jobs, **kwargs)
+
+        def parse(*args, fasta_path, log_path, **kwargs):
+            log_path.touch()
+            if "ZZZ" in fasta_path.read_text():
+                raise MSSPackError("invalid sequence")
+
+        self.parser.side_effect = parse
+        with patch("msspack.validation.run_named_jobs", side_effect=edit_before_start):
+            with self.assertRaisesRegex(MSSPackError, r"input changed.*a\.fa"):
+                run_validation(options=options, artifacts=self.files)
+        self.assertEqual(self.failed_checks()[0].status, "failed")
+        self.parser.assert_not_called()
+
+        with self.assertRaisesRegex(MSSPackError, "invalid sequence"):
+            run_validation(options=options, artifacts=self.files)
+        self.parser.assert_called_once()
+        self.assertEqual(self.failed_checks()[0].status, "failed")
+
     def test_parser_pass_then_input_change_fails_parser_and_skips_later_job(self) -> None:
-        def change_input(*args: object, **kwargs: object) -> None:
-            self.files.parser_log.write_text("[WARN] example\n")
+        def change_input(*args: object, log_path: Path, **kwargs: object) -> None:
+            log_path.write_text("[WARN] example\n")
             with self.files.fasta_path.open("a") as fasta:
                 fasta.write("A\n")
 
@@ -99,7 +132,7 @@ class ValidationJobTests(ValidationJobCase):
 
     def test_parallel_cache_failure_keeps_successful_parser(self) -> None:
         def change_tool(*args: object, **kwargs: object) -> None:
-            self.fake_transchecker()
+            self.fake_transchecker(*args, **kwargs)
             (self.tools["transchecker"].root / "changed").touch()
 
         self.checker.side_effect = change_tool
@@ -115,7 +148,7 @@ class ValidationJobTests(ValidationJobCase):
         run_validation(
             options=ValidationOptions(None, "1G", False, run_transchecker=False), artifacts=self.files,
         )
-        with patch("msspack.execution._write_cache_state", side_effect=KeyboardInterrupt):
+        with patch("msspack.validation._ValidationJob.commit", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 run_validation(options=ValidationOptions(None, "1G", True), artifacts=self.files)
         self.parser.assert_called_once()
@@ -135,6 +168,20 @@ class ValidationJobTests(ValidationJobCase):
         self.assertIn("cache lookup failed", checker.message or "")
         self.parser.assert_called_once()
         self.checker.assert_called_once()
+
+    def test_scheduled_job_without_completion_cannot_reuse_an_old_result(self) -> None:
+        options = ValidationOptions(None, "1G", False)
+        run_validation(options=options, artifacts=self.files)
+        self.files.aa_fasta.unlink()
+        with patch("msspack.validation.run_named_jobs") as schedule:
+            with self.assertRaisesRegex(MSSPackError, "Missing DDBJ validation result.*transchecker"):
+                run_validation(options=options, artifacts=self.files)
+        self.assertEqual([name for name, _ in schedule.call_args.args[0]], ["transchecker"])
+        parser, checker = self.failed_checks()
+        self.assertEqual((parser.status, checker.status), ("passed", "failed"))
+        run_validation(options=options, artifacts=self.files)
+        self.parser.assert_called_once()
+        self.assertEqual(self.checker.call_count, 2)
 
     def test_wrong_component_result_cannot_produce_a_pass(self) -> None:
         wrong = {"component": "transchecker", "label": "transChecker", "status": "passed"}
@@ -706,7 +753,7 @@ class ValidationTests(unittest.TestCase):
                 self.assertEqual(source.read_bytes(), b"original input\n")
             source.unlink()
 
-    def test_standalone_review_stops_before_tools_and_rechecks_after_correction(self) -> None:
+    def test_standalone_review_stops_on_errors_and_runs_tools_after_correction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch("msspack.validation.run_validation") as run:
             base = Path(tmp).resolve()
             ann, fasta = base / "sample.ann", base / "sample.fasta"
@@ -741,11 +788,13 @@ class ValidationTests(unittest.TestCase):
             self.assertFalse((base / "validation/ddbj-validation-summary.json").exists())
             ann.write_text(valid)
             run.return_value = {"validation_summary": base / "validation/ddbj-validation-summary.json"}
-            with self.assertRaisesRegex(MSSPackError, "1 unresolved.*short_cds"):
-                validate_existing(config_file=None, ann_path=ann, fasta_path=fasta)
-            run.assert_not_called()
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(validate_existing(config_file=None, ann_path=ann, fasta_path=fasta), run.return_value)
+            self.assertRegex(err.getvalue(), "0 approved, 1 unresolved.*short_cds=1")
+            run.assert_called_once()
             audit = report.with_name("submission-decisions.toml")
             [key] = tomllib.loads(audit.read_text())["approvals"]
+            self.assertEqual(tomllib.loads(audit.read_text())["approvals"][key], "")
             decisions = base / "reviewed.toml"
             decisions.write_text(f'[approvals]\n{key} = "Deliberate three-base partial test CDS"\n')
             outputs = validate_existing(
@@ -753,7 +802,8 @@ class ValidationTests(unittest.TestCase):
                 review_exceptions=tomllib.loads(decisions.read_text())["approvals"],
             )
             self.assertEqual(outputs, run.return_value)
-            run.assert_called_once()
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("(approved)", report.with_name(audit.name).read_text())
             self.assertIn("short_cds", report.read_text())
             self.assertNotIn("missing_estimated_length", report.read_text())
             self.assertEqual(prior.read_text(), "published")

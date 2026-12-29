@@ -9,7 +9,7 @@ import stat
 import sys
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -17,7 +17,7 @@ from typing import ParamSpec, TypeVar
 
 from .config import WriterConfig, active_writer, writing_config
 from .execution import _fingerprint
-from .manifest_io import read_build_manifest, read_cached_object
+from .manifest_io import read_build_manifest, read_cached_object, read_json_object
 from .utils import (
     MSSPackError,
     ensure_dir,
@@ -156,7 +156,7 @@ def _published_signatures(directory: Path, sources: _Signatures) -> _Signatures 
 
 def _write_generation(
     files: list[Path], sources: _Signatures, generation: Path, destination: Path,
-) -> None:
+) -> _Signatures:
     # Reserve the stamp and let the destination filesystem decide which names alias.
     stamp = generation / _STAMP_NAME
     stamp.touch(exist_ok=False)
@@ -167,6 +167,7 @@ def _write_generation(
         shutil.copy2(source, target)
 
     # Once copying finishes, verify the original JSON bytes before relocating paths.
+    relocated_digests = {}
     for source in files:
         if source.suffix != ".json":
             continue
@@ -178,11 +179,16 @@ def _write_generation(
             raise MSSPackError(f"Submission copy differs from source: {source}")
         payload = json.loads(raw.decode("utf-8"))
         relocated = _relocate_json_paths(payload, source.parent, destination)
-        target.write_text(json.dumps(relocated, indent=2) + "\n", encoding="utf-8")
+        data = (json.dumps(relocated, indent=2) + "\n").replace("\n", os.linesep).encode()
+        relocated_digests[source.name] = hashlib.sha256(data).hexdigest()
+        target.write_bytes(data)
 
     published_signatures = _published_signatures(generation, sources)
     if published_signatures is None or not _independent_file(stamp):
         raise MSSPackError(f"Incomplete or damaged submission copy: {generation}")
+    for name, digest in relocated_digests.items():
+        if published_signatures[name]["sha256"] != digest:
+            raise MSSPackError(f"Submission copy changed after JSON path relocation: {generation / name}")
     # The fingerprint cache reuses digests for unchanged files.
     if _source_signatures(files) != sources:
         raise MSSPackError("Submission sources changed during publication")
@@ -191,10 +197,12 @@ def _write_generation(
         "sources": sources,
         "published": published_signatures,
     }, sort_keys=True) + "\n", encoding="utf-8")
+    return published_signatures
 
 
 def publish_submission(
     root: Path, files: list[Path], *, check_inputs: Callable[[], None] | None = None,
+    expected_digests: Mapping[str, str] | None = None,
 ) -> Path:
     """Publish a complete directory, keeping older generations available to readers."""
     root = root.resolve()
@@ -217,6 +225,25 @@ def publish_submission(
         else:
             backup.rename(generations / ("previous-" + uuid.uuid4().hex))
     source_signatures = _source_signatures(files)
+    for name, digest in (expected_digests or {}).items():
+        if source_signatures.get(name, {}).get("sha256") != digest:
+            raise MSSPackError(f"Submission review input changed: {name}. Review and retry.")
+
+    def check_selected(selected: Path, published: _Signatures) -> None:
+        if expected_digests:
+            # JSON paths can be relocated. Compare the selected files with the
+            # verified published signatures and the stamp with both sets.
+            record = selected / _STAMP_NAME
+            saved = read_json_object(record, description="submission generation", single_link=True)
+            if (not saved or saved.get("schema_version") != 1
+                    or saved.get("sources") != source_signatures or saved.get("published") != published):
+                raise MSSPackError(f"Submission generation changed: {record}. Review and retry.")
+            for name in expected_digests:
+                path = selected / name
+                if not _independent_file(path) or _fingerprint(path) != published[name]:
+                    raise MSSPackError(f"Submission review input changed: {path}. Review and retry.")
+        check()
+
     stamp = final / _STAMP_NAME
     if _independent_file(stamp):
         previous = read_cached_object(stamp)
@@ -224,14 +251,14 @@ def publish_submission(
                 and previous.get("sources") == source_signatures):
             published_signatures = _published_signatures(final, source_signatures)
             if published_signatures is not None and previous.get("published") == published_signatures:
-                check()
+                check_selected(final, published_signatures)
                 return final
     generation = generations / uuid.uuid4().hex
     generation.mkdir()
     try:
         destination = final if sys.platform == "win32" else generation
-        _write_generation(files, source_signatures, generation, destination)
-        check()
+        published_signatures = _write_generation(files, source_signatures, generation, destination)
+        check_selected(generation, published_signatures)
         if sys.platform == "win32":
             # Directory renames preserve a complete pair on platforms without symlinks.
             if final.exists():

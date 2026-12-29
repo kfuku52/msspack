@@ -305,3 +305,65 @@ Wall time rose in ABBA and fell in BAAB. Peak RSS ranges overlapped
 wall-time speedup nor a memory improvement. The results apply only to this
 local synthetic workload and do not predict performance on real data, in CI
 or with external tools.
+
+## Built-in submission review in 0.8.28
+
+The offline workload has 48 contigs, 12,000 six-exon mRNA/CDS pairs on both
+strands, four recurring products and 600,000 FASTA lines of 60 bases each.
+All 74,976 synthetic warnings have exact approvals. The counts are 60,000
+`redundant_intron`, 6,048 `mrna_cds_exact_match`, 5,952 `mrna_cds_shared_end`
+and 2,976 `cds_product_review`.
+
+On macOS 27.3.1 arm64 with CPython 3.14.8 and Biopython 1.89, each process
+ran one warmup and five timed reviews. The timer covers input fingerprints,
+ANN and FASTA checks, report generation, evaluation, decisions and integrity
+rechecks. The current code and control also hash the ANN, FASTA and TSV
+streams during parsing. Input generation, approval setup and comparisons
+are outside the timers.
+
+| Local 0.8.28 version | Samples | Median wall (s) | Median process CPU (s) |
+| --- | ---: | ---: | ---: |
+| Recorded before optimization | 5 | 1.7219 | 1.7187 |
+| Current, standalone repeat | 5 | 1.5973 | 1.4970 |
+| Current with full location parsing and uncached products | 20 | 1.7985 | 1.7465 |
+| Current, interleaved with that control | 20 | 1.5170 | 1.4485 |
+
+Load varies between sessions, so the historical baseline is for context.
+Running both variants in both orders twice gave 17.1% lower median CPU
+time and 15.7% lower median wall time with the optimized path. In a
+24-contig writer profile, reusing exon chains reduced full location parses
+from 12,024 to 24. The bounded product cache reduced checks from 6,000 to four.
+
+Run `PYTHONPATH=src PYTHONHASHSEED=0 python scripts/benchmark_submission_review.py`
+in the candidate tree to check the four recorded SHA-256 values. The driver
+independently derives ordered IDs from input hashes, row numbers and all six
+fields. The control and current runs also matched byte for byte, including
+the ordered TSV and every approved ID and reason in the TOML.
+
+To compare directly, run the same driver from the common parent of
+`baseline` (pre-change 0.8.28) and `candidate`. Omit `baseline` from the loop
+to reproduce the control comparison with only the candidate tree.
+
+```bash
+set -e
+export PYTHONHASHSEED=0 MSSPACK_DB_DIR="" MSSPACK_RUN_DDBJ_EXTERNAL=0 MSSPACK_RUN_BUSCO_EXTERNAL=0
+out=$(mktemp -d)
+for run in baseline control1 current1 current2 control2 control3 current3 current4 control4; do
+  tree=candidate
+  if [ "$run" = baseline ]; then tree=baseline; fi
+  mkdir "$out/$run"
+  PYTHONPATH="$tree/src" python - "$out/$run" <<'PY'
+import runpy, sys
+from pathlib import Path
+from msspack import submission_review as review
+dest = Path(sys.argv[1])
+if dest.name.startswith("control"):
+    review.exon_chain = lambda text: None
+    review.cds_product_review_reasons = review.cds_product_review_reasons.__wrapped__
+runpy.run_path("candidate/scripts/benchmark_submission_review.py")["benchmark"](dest, 48, 5)
+PY
+done
+for file in synthetic.ann synthetic.fa submission-review.tsv submission-decisions.toml; do
+  for copy in "$out"/*/"$file"; do cmp "$out/current1/$file" "$copy"; done
+done
+```

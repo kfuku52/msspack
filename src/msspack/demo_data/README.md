@@ -28,7 +28,8 @@ than anonymous sequence data.
 
 Each config includes only its own decisions in `[project.approvals]`. The combined
 `review.toml` illustrates the format for `--review-exceptions-stdin`.
-The normal review still runs.
+Built-in review always runs. These approvals are optional. Unapproved warnings
+allow the demo to finish and stay pending with empty reasons.
 See the full `submission-review.tsv` and matching `submission-decisions.toml`
 in each `final/`. A changed sequence, annotation or search result may require
 fresh review. Never reuse these decisions for a real submission.

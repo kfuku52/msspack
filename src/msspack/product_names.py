@@ -4,6 +4,7 @@ import html
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 
 HYPOTHETICAL_PRODUCT = "hypothetical protein"
 _SPACE_BEFORE_WORD_HYPHEN = re.compile(r"(?<=[A-Za-z])[ \t]+-(?=[a-z])")
@@ -227,6 +228,7 @@ _CDS_PRODUCT_REVIEW = (
 _ORGANELLAR_SYMBOL = re.compile(r"\b(?:nad[1-9]|nad4l|cox[1-3]|cob|atp[4689]|rbcl|matk|ps[ab][a-z]|ndh[a-k])\b")
 
 
+@lru_cache(maxsize=512)
 def cds_product_review_reasons(product: str, *, organelle: bool = False) -> tuple[str, ...]:
     """Describe possible naming problems without standardizing the submitted product."""
     value = " ".join(product.casefold().split())

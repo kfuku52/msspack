@@ -4,7 +4,9 @@
 [project]
 name = "MySubmission"
 output_dir = "build/MySubmission"
-# Optional. Copy only individually reviewed IDs and give a reason for each.
+# Built-in review always runs. Pending warnings allow output and validation.
+# Optional. Copy only reviewed IDs from submission-decisions.toml and justify each.
+# Empty reasons are invalid in this config. Errors cannot be approved.
 # [project.approvals]
 # <exact-finding-id> = "Reason for accepting this specific warning"
 

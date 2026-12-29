@@ -48,19 +48,43 @@ POSIX/Windows path separators and colons before creating output directories.
 Stage `18.review-submission` writes a six-column `submission-review.tsv` or
 reuses the content-verified result for that annotation, FASTA and config. The
 [built-in checks](usage.md#what-stops-submission) apply on every attempt,
-including cache hits and `--no-validate`. A missing or unreadable review
-cannot authorize publication. The writer hashes the TSV bytes before making
-them visible. A change during the review stage stops the build and prevents
-reuse of the replacement. Each attempt independently evaluates the
+including cache hits and `--no-validate`. During generation, review hashes
+the ANN and FASTA streams before decoding or translating line endings and
+compares them with the fingerprints used for finding IDs. A combined build
+uses the nuclear review's ANN digest for the organelle comparison. Standalone
+`organelles` fingerprints an explicit companion before loading records.
+Both reads of the companion ANN must match that digest.
+
+The gate takes its six-column TSV from the built-in writer or a verified
+stage cache. It has no option to import a replacement TSV. The writers hash
+both the TSV and the decision record as they are written. The reader checks
+the exact TSV bytes it parses against the expected digest before saving
+decisions. It also checks record structure and required fields for each
+warning code. For example, shared loci must have at least one possible
+separator between distinct, unpadded tags. A tag can itself contain commas.
+The ANN reader checks each original tag and reports ambiguous rows as
+errors. The displayed list alone cannot identify every original boundary.
+Review verifies both output files again before validation or publication.
+A change during the review stage stops the build and prevents reuse of the
+replacement. Each attempt independently evaluates the
 [review exceptions](usage.md#review-and-retry) against the current files.
-Unresolved warnings or errors stop publication. After review and any enabled
-external checks succeed, `pack` publishes the annotation, FASTA, full TSV,
+One snapshot of requested approvals applies throughout the invocation,
+including both targets of a combined build. The Python entry points capture
+explicit overrides before loading the config. A detected change stops the
+attempt. If it occurs during organelle preparation, the nuclear pair may
+already be published. Retry with the revised decisions.
+Unresolved warnings stay pending with empty reasons. They allow publication
+and official validation to proceed. Errors and invalid approvals still stop
+the build. After review and any enabled external checks succeed, `pack` publishes the annotation, FASTA, full TSV,
 `submission-decisions.toml` and official tool summary together to `final/`.
 Keep the config and inputs stable during a command. The publisher
 rechecks the candidate, decisions, approvals and any companion ANN after
 copying and before switching `final/`, or before returning a reused generation.
-A change detected at that point
-leaves the previous generation active.
+The selected generation's ANN, FASTA, TSV and decision bytes and their stamped
+signatures must match the review. The publisher checks that directory directly,
+without scanning retained generations. It also compares the validation files
+with the successful job outputs, accounting for path changes in published JSON.
+A change detected at that point leaves the previous generation active.
 Logs, plots, reports and the build manifest can change independently of that pair.
 
 Publication requires a nonempty list of regular source files. Source symlinks
@@ -151,13 +175,18 @@ remain, including a pair published before a later plot or report failure.
 A combined build publishes nuclear output first. If organelle preparation
 fails, the error identifies the published nuclear output and the active
 organelle generation under `organelles/final/`, if any. A standalone
-`organelles` command updates its own publication outcome.
+`organelles` command records a failed attempt even if the explicit nuclear
+companion is missing, empty or unreadable. The previous generation remains active.
 
 Nuclear review uses a new private directory for each attempt. A previous
 stage location in the manifest is a cache hint. Reuse still requires the
-usual input, output and implementation checks. A hit copies the verified TSV
-and evaluates decisions again. The stage records the current attempt's TSV
-on both hits and misses. If a later step fails before publication, stderr
+usual input, output and implementation checks. The same cache record must
+identify the current ANN, FASTA and config digests and the exact TSV bytes
+copied on a hit. The build evaluates decisions again and checks the new cache
+record against the review. If verification fails, the manifest omits the
+reuse hint and the file at the cache path stays intact. A verified stage
+records the current attempt's TSV on both hits and misses. If a later
+step fails before publication, stderr
 shows the completed review counts and the retained TSV and decision paths.
 Neither path edits a previous report or decision record. Organelle review
 uses its own fresh candidate directory.
@@ -167,22 +196,43 @@ Standalone `validate` holds the resolved ANN directory lock and writes
 `validation/review-*/` directory. This leaves earlier diagnostics and any
 inputs pointing to them intact. When given a config, validation uses its
 `[project.approvals]` unless overridden and rechecks the parsed config's
-content through tool execution and reuse. Use a copy of the pair outside `final/` to
-avoid adding validation files to a stamped generation.
+content through tool execution and reuse. Keep the ANN, FASTA and config
+paths pointing to the same files throughout validation. Changing a symlink
+target can stop the command even when the new file has identical contents.
+Pending warnings do not prevent either tool from running. Use a copy of
+the pair outside `final/` to avoid adding validation files to a stamped
+generation.
 
-Builds check the validation summary path even when both tools are disabled.
+Builds verify the validation summary even when both tools are disabled.
+Publication also checks the JSON bytes produced by relocating paths.
 The shared preflight checks all enabled jobs' logs and outputs. After tool
 lookup, validation rechecks the reviewed inputs and destinations. Each
-starting worker checks the inputs and its own destinations so temporary
-hard links held by the other tool during staging are safe. After both jobs
-finish, validation rechecks the pair and both jobs' outputs, including
-on cache hits.
+starting worker checks the inputs and its own destinations before cache
+invalidation and tool execution. Fresh jobs share a private copy of the ANN
+and FASTA verified against the review digests. Each worker also compares
+the copies' hashes with the input fingerprints it will save in the cache,
+including when Python calls `run_validation` without a review context.
+Cache hits need no copy.
+Validation fingerprints logs and translations in private directories and
+checks them after moving them into place. It checks for input collisions
+before removing an old cache record and creates the new record exclusively.
+The transChecker CDS catalog and Parser overlap checks hash the ANN bytes
+they read against the built-in review. After both jobs finish, validation
+compares all enabled logs, translations and results with the fingerprints
+from each successful job, including on cache hits.
+Both Parser and transChecker cache keys include the ANN and
+FASTA digests from the built-in review in addition to the usual dependency
+checks. Changing only the approvals still allows reuse of valid tool results.
 
 The validation summary records the outcome of each job, including local cache
 checks. A tool can finish successfully and still have a failed job if an input
 changes during validation. Check the component's `message` in
 `ddbj-validation-summary.json` alongside its log. A skipped check is `not_run`.
-A completed or reused check keeps its own result.
+A completed or reused check keeps its own result. Even if tool lookup fails,
+validation protects the input paths and file identities, including the
+review, decisions and any approval file redirected to `validate` on stdin.
+If an input has moved to a result or summary path, the command preserves
+that file and reports the failure without overwriting it.
 
 ### Damaged build manifest
 

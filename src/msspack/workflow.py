@@ -24,6 +24,7 @@ from .output_state import output_directory_lock, publication_state
 from .pipeline import PipelineOutputs, run_pipeline
 from .pipeline_plots import PipelinePlotArtifacts, run_pipeline_plots
 from .report import ReportArtifacts, _write_html_report
+from .submission_exceptions import ApprovalSnapshot
 from .utils import (
     MSSPackError,
     expand_user_path,
@@ -183,10 +184,13 @@ def run_all(
     write_report: bool = True,
     review_exceptions: Mapping[str, str] | None = None,
 ) -> RunArtifacts:
+    exceptions = ApprovalSnapshot(review_exceptions) if review_exceptions is not None else None
     started_at = datetime.now(UTC)
     started = time.perf_counter()
     with database_directory_override(database_dir), writing_config(config_file) as writer:
         config = writer.config
+        if exceptions is None:
+            exceptions = ApprovalSnapshot(config.project.approvals)
         if force_compute:
             # Relative and default outputs are already resolved by config.output_dir.
             output = config.project.output_dir
@@ -239,7 +243,7 @@ def run_all(
                         )
 
                     pipeline_outputs = run_pipeline(
-                        config_file, validate=validate, review_exceptions=review_exceptions,
+                        config_file, validate=validate, review_exceptions=exceptions,
                     )
                     # Stage refresh also covers plots, without unlinking them up front.
                     plot_artifacts = run_pipeline_plots(config_file)
@@ -255,6 +259,7 @@ def run_all(
                     _write_html_report(config) if write_report else None
                 )
                 writer.check()
+                exceptions.check()
                 duration_seconds = time.perf_counter() - started
                 _update_run_manifest(
                     manifest_path,

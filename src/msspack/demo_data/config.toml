@@ -71,7 +71,7 @@ java_heap = "1G"
 [functional_annotation]
 enabled = false
 
-# Reviewed synthetic examples only.
+# Optional decisions for this synthetic pair only. Unmatched warnings stay pending.
 [project.approvals]
 # MSSPackDemo
 4058eaa573af05d017aa408553237ae0a1f242b4bff7b00e82805927ab597c1c = "MSSPACK_TEST_GENE_0001: Shared RNA and CDS ends exercise transcript retention without invented UTRs."

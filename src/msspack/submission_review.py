@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import io
 import os
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, TextIO
 
 from Bio.SeqFeature import AfterPosition, BeforePosition, ExactPosition, Location
 
@@ -20,12 +24,15 @@ from .submission_metadata import (
     expectations,
     metadata_ambiguities,
 )
-from .submission_transcripts import transcript_warnings
+from .submission_transcripts import ExonChain, exon_chain, transcript_warnings
 from .trna_annotations import trna_amino_acids
 from .utils import MSSPackError, atomic_binary_writer
 
 SUBMISSION_REVIEW_NAME = "submission-review.tsv"
 DEFAULT_MINIMUM_INTRON_SIZE = 10
+MINIMUM_WGS_BP = 1000
+MINIMUM_CDS_BP = 93
+CODON_STARTS = ("1", "2", "3")
 REVIEW_COLUMNS = ["warning", "entry", "feature", "locus_tag", "location", "detail"]
 _FEATURES_WITH_EXCEPTIONS = {"exception", "pseudo", "pseudogene", "trans_splicing"}
 _RESERVED_ENTRY = "COMMON is reserved for shared metadata. Rename the sequence in the annotation and FASTA"
@@ -38,6 +45,7 @@ class _Block:
     lines: list[str] = field(default_factory=list)
     qualifiers: dict[str, list[str]] = field(default_factory=dict)
     ambiguous_rows: list[int] = field(default_factory=list)
+    review_chain: ExonChain | None = None
 
     def value(self, qualifier: str) -> str:
         values = self.qualifiers.get(qualifier)
@@ -47,7 +55,7 @@ class _Block:
         starts = self.qualifiers.get("codon_start")
         if starts is None:
             return 1
-        if len(starts) != 1 or starts[0] not in {"1", "2", "3"}:
+        if len(starts) != 1 or starts[0] not in CODON_STARTS:
             return None
         return int(starts[0])
 
@@ -56,7 +64,8 @@ def _ambiguous_row(name: str, feature: str, location: str, qualifier: str, value
     """Detect fields that could hide a feature or misattribute a qualifier."""
     return (
         name.startswith("\ufeff")
-        or any(text != text.strip() for text in (name, feature, location, qualifier))
+        or name != name.strip() or feature != feature.strip()
+        or location != location.strip() or qualifier != qualifier.strip()
         or (not feature and (name != "" or location != "" or not qualifier))
         or (value != "" and not qualifier)
         or (qualifier == "locus_tag" and value != value.strip())
@@ -64,18 +73,20 @@ def _ambiguous_row(name: str, feature: str, location: str, qualifier: str, value
 
 
 def _entries(lines: Iterable[str], *, review: bool = False) -> Iterator[tuple[str, list[_Block]]]:
-    """Read up to one MSS entry at a time, retaining each original row."""
+    """Read one entry at a time. Only editing needs copies of the original lines."""
     entry = ""
     blocks: list[_Block] = []
     for number, line in enumerate(lines, 1):
         if not line.strip():
-            if blocks:
+            if blocks and not review:
                 blocks[-1].lines.append(line)
             continue
         fields = line.rstrip("\r\n").split("\t")
         if not 3 <= len(fields) <= 5:
             raise MSSPackError(f"Expected three to five MSS annotation columns at line {number}")
-        name, feature, location, qualifier, value = fields + [""] * (5 - len(fields))
+        if len(fields) < 5:
+            fields.extend([""] * (5 - len(fields)))
+        name, feature, location, qualifier, value = fields
         ambiguous = review and _ambiguous_row(name, feature, location, qualifier, value)
         if ambiguous:
             # Recognize padded labels for diagnostics only. Never repair input
@@ -90,7 +101,8 @@ def _entries(lines: Iterable[str], *, review: bool = False) -> Iterator[tuple[st
             blocks.append(_Block(feature, location))
         if not entry or not blocks:
             raise MSSPackError(f"MSS annotation row without an entry or feature at line {number}")
-        blocks[-1].lines.append(line)
+        if not review:
+            blocks[-1].lines.append(line)
         if ambiguous:
             blocks[-1].ambiguous_rows.append(number)
         if qualifier:
@@ -275,7 +287,7 @@ class _FileReview:
             if not entry.strip() or not any(_local_location(b.location) is not None for b in sources):
                 yield ("empty_submission", entry, "source", "", "",
                        "Each sequence entry needs a name and a nonempty local source span")
-            elif self.is_wgs and _source_length(sources[0]) is None:
+            elif self.is_wgs and _source_length(sources[0].location) is None:
                 yield ("unreviewed_source", entry, "source", "", sources[0].location,
                        "WGS length review requires an exact source span of 1..N")
 
@@ -297,8 +309,8 @@ def _simple_length(text: str) -> int | None:
     return length if length > 0 else None
 
 
-def _source_length(source: _Block) -> int | None:
-    return _simple_length(source.location) if source.location.startswith("1..") else None
+def _source_length(location: str) -> int | None:
+    return _simple_length(location) if location.startswith("1..") else None
 
 
 def _gap_warnings(entry: str, block: _Block, review: _FileReview) -> Iterator[tuple[str, str]]:
@@ -331,12 +343,47 @@ def _gap_warnings(entry: str, block: _Block, review: _FileReview) -> Iterator[tu
                        f"{first_entry} {first_location}. Check all unknown gaps in this file")
 
 
-def _short_cds_detail(block: _Block, location: Location, coding_bp: int) -> str:
-    partial = []
-    if any(
-        type(part.start) is not ExactPosition or type(part.end) is not ExactPosition
+@dataclass(slots=True)
+class _Segment:
+    """A zero-based, half-open interval with independent boundary certainty."""
+
+    start: int
+    end: int
+    strand: int | None
+    exact_start: bool
+    exact_end: bool
+
+
+def _review_segments(block: _Block) -> list[_Segment]:
+    """Parse ordinary local models once for both feature and transcript checks."""
+    chain = exon_chain(block.location)
+    if chain is not None:
+        block.review_chain = chain
+        strand = -1 if chain.reverse else 1
+        last = len(chain.exons) - 1
+        segments = [
+            _Segment(start - 1, end, strand, i != 0 or not chain.marked_left, i != last or not chain.marked_right)
+            for i, (start, end) in enumerate(chain.exons)
+        ]
+        if chain.reverse:
+            segments.reverse()
+        return segments
+
+    # Other Biopython locations may still be measurable, including mixed
+    # strands, internal fuzzy boundaries and non-monotone joins.
+    location = _local_location(block.location)
+    if location is None:
+        return []
+    return [
+        _Segment(int(part.start), int(part.end), part.strand,
+                 type(part.start) is ExactPosition, type(part.end) is ExactPosition)
         for part in location.parts
-    ):
+    ]
+
+
+def _short_cds_detail(block: _Block, segments: list[_Segment], coding_bp: int) -> str:
+    partial = []
+    if any(not (part.exact_start and part.exact_end) for part in segments):
         partial.append("fuzzy location")
     if (codon_start := block.value("codon_start")) in {"2", "3"}:
         partial.append(f"codon_start={codon_start}")
@@ -349,39 +396,39 @@ def _short_cds_detail(block: _Block, location: Location, coding_bp: int) -> str:
     if exceptions:
         descriptions.append(f"exceptional CDS ({', '.join(exceptions)})")
     status = ", ".join(descriptions) or "apparently complete CDS"
-    return (f"{coding_bp} coding bp, {status}. The 93 bp threshold includes any terminal stop. "
+    return (f"{coding_bp} coding bp, {status}. The {MINIMUM_CDS_BP} bp threshold includes any terminal stop. "
             "Check the evidence for a true short protein.")
 
 
 def _entry_warnings(
     entry: str, blocks: list[_Block], minimum_intron_size: int, review: _FileReview,
 ) -> Iterator[tuple[str, str, str, str, str, str]]:
-    exons: dict[tuple[int, int, int | None], set[str]] = defaultdict(set)
-    junctions: dict[tuple[int, int, int | None], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    # Most coordinates belong to just one locus. Collect references in order
+    # and group by locus and feature only for shared coordinates.
+    exons: dict[tuple[int, int, int | None], list[str]] = defaultdict(list)
+    junctions: dict[tuple[int, int, int | None], list[tuple[str, str]]] = defaultdict(list)
     sources = [block for block in blocks if block.feature == "source"]
     organelle = review.common_organelle or any("organelle" in source.qualifiers for source in sources)
     if review.is_wgs and len(sources) == 1:
         source = sources[0]
-        length = _source_length(source)
-        if length is not None and length < 1000:
+        length = _source_length(source.location)
+        if length is not None and length < MINIMUM_WGS_BP:
             yield ("short_wgs_entry", entry, "source", source.value("locus_tag"), source.location,
-                   f"Review this {length} bp WGS entry against the 1000 bp threshold")
+                   f"Review this {length} bp WGS entry against the {MINIMUM_WGS_BP} bp threshold")
     for block in blocks:
         locus = block.value("locus_tag")
         if block.feature == "tRNA" and (detail := _trna_mismatch(block)):
             yield "trna_gene_product_mismatch", entry, "tRNA", locus, block.location, detail
         if block.feature not in {"CDS", "mRNA"}:
             continue
-        location = _local_location(block.location)
-        if location is not None and locus and not {"trans_splicing", "circular_RNA"}.intersection(block.qualifiers):
-            parts = sorted(location.parts, key=lambda part: part.start)
-            for left, right in zip(parts, parts[1:], strict=False):
-                start, end = int(left.end), int(right.start)
-                if end <= start or left.strand != right.strand:
+        segments = _review_segments(block)
+        if len(segments) > 1 and locus and {"trans_splicing", "circular_RNA"}.isdisjoint(block.qualifiers):
+            model = (locus, block.feature)
+            for left, right in pairwise(sorted(segments, key=lambda part: part.start)):
+                start, end = left.end, right.start
+                if end <= start or left.strand != right.strand or not (left.exact_end and right.exact_start):
                     continue
-                if type(left.end) is not ExactPosition or type(right.start) is not ExactPosition:
-                    continue
-                junctions[start, end, left.strand][locus].add(block.feature)
+                junctions[start, end, left.strand].append(model)
                 if block.feature == "CDS" and end - start < minimum_intron_size:
                     yield ("short_cds_intron", entry, "CDS", locus, _location_label(start, end, left.strand),
                            f"{end - start} bp; verify the splice or review the predicted CDS")
@@ -394,37 +441,40 @@ def _entry_warnings(
                     yield ("cds_product_review", entry, "CDS", locus, block.location,
                            f"product={product} ({', '.join(reasons)})")
         codon_start = block.codon_start()
-        if location is None:
+        if not segments:
             yield ("unreviewed_cds_location", entry, "CDS", locus, block.location,
                    "Review the CDS location with the DDBJ validators")
         if codon_start is None:
             yield ("unreviewed_codon_start", entry, "CDS", locus, block.location,
                    f"Unexpected codon_start={','.join(block.qualifiers['codon_start'])}")
-        if pseudo or location is None or codon_start is None:
+        if pseudo or not segments or codon_start is None:
             continue
-        coding_bp = len(location) - codon_start + 1
-        if coding_bp < 93:
-            yield "short_cds", entry, "CDS", locus, block.location, _short_cds_detail(block, location, coding_bp)
-        for part in location.parts:
-            start, end = int(part.start), int(part.end)
+        coding_bp = sum(part.end - part.start for part in segments) - codon_start + 1
+        if coding_bp < MINIMUM_CDS_BP:
+            yield "short_cds", entry, "CDS", locus, block.location, _short_cds_detail(block, segments, coding_bp)
+        for part in segments:
+            start, end, strand = part.start, part.end, part.strand
             if end - start == 1:
                 yield ("single_base_cds_segment", entry, "CDS", locus,
-                       _location_label(start, end, part.strand), f"CDS {block.location}")
-            if (locus and type(part.start) is ExactPosition and type(part.end) is ExactPosition
-                    and part.strand in {1, -1}):
-                exons[start, end, part.strand].add(locus)
-    for (start, end, strand), loci in exons.items():
-        if len(loci) > 1:
-            yield ("shared_cds_segment", entry, "CDS", ",".join(sorted(loci)),
+                       _location_label(start, end, strand), f"CDS {block.location}")
+            if locus and part.exact_start and part.exact_end:
+                exons[start, end, strand].append(locus)
+    for (start, end, strand), tags in exons.items():
+        if len(tags) > 1 and len(distinct := set(tags)) > 1:
+            yield ("shared_cds_segment", entry, "CDS", ",".join(sorted(distinct)),
                    _location_label(start, end, strand), "Exact same-strand segment at distinct loci")
 
-
-    for (start, end, strand), loci in junctions.items():
-        if len(loci) > 1:
-            features = ",".join(sorted(set().union(*loci.values())))
-            detail = "; ".join(f"{locus} ({'/'.join(sorted(types))})" for locus, types in sorted(loci.items()))
-            yield ("shared_intron", entry, features, ",".join(sorted(loci)),
-                   _location_label(start, end, strand), detail)
+    for (start, end, strand), matches in junctions.items():
+        if len(matches) < 2 or len({tag for tag, _ in matches}) < 2:
+            continue
+        loci: dict[str, set[str]] = defaultdict(set)
+        for tag, feature in matches:
+            loci[tag].add(feature)
+        features = ",".join(sorted({feature for _, feature in matches}))
+        detail = "; ".join(f"{tag} ({'/'.join(sorted(types))})" for tag, types in sorted(loci.items()))
+        yield ("shared_intron", entry, features, ",".join(sorted(loci)),
+               _location_label(start, end, strand), detail)
+    del exons, junctions
     yield from transcript_warnings(entry, blocks)
 
 
@@ -466,11 +516,40 @@ def submission_warnings(
     yield from metadata.warnings(expected)
 
 
-def read_companion_metadata(annotation_path: Path) -> MetadataReview:
+class _ReviewReader(io.BufferedReader):
+    """Hash blocks before UTF-8 decoding and universal newline translation."""
+
+    def __init__(self, source: io.FileIO) -> None:
+        super().__init__(source)
+        self.digest = hashlib.sha256()
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        data = super().read(size)
+        self.digest.update(data)
+        return data
+
+    read1 = read
+
+
+@contextmanager
+def review_input(path: Path, expected: str | None) -> Iterator[TextIO]:
+    if expected is None:
+        with path.open(encoding="utf-8") as source:
+            yield source
+        return
+    with path.open("rb", buffering=0) as raw:
+        reader = _ReviewReader(raw)
+        with io.TextIOWrapper(reader, encoding="utf-8") as stream:
+            yield stream
+        if reader.digest.hexdigest() != expected:
+            raise MSSPackError(f"Submission review input changed: {path}. Review and retry.")
+
+
+def read_companion_metadata(annotation_path: Path, *, expected_digest: str | None = None) -> MetadataReview:
     """Collect only the effective values for a build's nuclear reference."""
     metadata = MetadataReview()
     review = _FileReview()
-    with annotation_path.open(encoding="utf-8") as src:
+    with review_input(annotation_path, expected_digest) as src:
         for entry, blocks in _entries(src, review=True):
             for code, _, _, _, _, detail in review.format_warnings(entry, blocks, require_source=True):
                 raise MSSPackError(f"Cannot compare nuclear annotation {annotation_path} at {entry}: {code}. {detail}")
@@ -480,17 +559,22 @@ def read_companion_metadata(annotation_path: Path) -> MetadataReview:
     return metadata
 
 
-def _fasta_warnings(path: Path) -> Iterator[WarningRow]:
+_NUCLEOTIDES = re.compile("[ACGTURYSWKMBDHVNacgturyswkmbdhvn]+")
+
+
+def _fasta_warnings(path: Path, expected_digest: str | None = None) -> Iterator[WarningRow]:
     """Check each FASTA record, with or without the MSS terminator, one line at a time."""
     entry = ""
     has_bases = ended = invalid = False
     detail = "Expected a named FASTA record with nonempty IUPAC nucleotide sequence"
-    with path.open(encoding="utf-8") as handle:
+    with review_input(path, expected_digest) as handle:
         for line in handle:
             text = line.strip()
             if not text:
                 continue
-            if text.startswith(">"):
+            if entry and not ended and _NUCLEOTIDES.fullmatch(text):
+                has_bases = True
+            elif text.startswith(">"):
                 if invalid or (entry and not has_bases):
                     yield "empty_submission", entry, "FASTA", "", "", detail
                 entry = text[1:].strip().split(maxsplit=1)[0] if text[1:].strip() else ""
@@ -500,10 +584,8 @@ def _fasta_warnings(path: Path) -> Iterator[WarningRow]:
                 invalid = not entry
             elif text == "//" and entry and not ended:
                 ended = True
-            elif not entry or ended or not re.fullmatch("[ACGTURYSWKMBDHVNacgturyswkmbdhvn]+", text):
-                invalid = True
             else:
-                has_bases = True
+                invalid = True
     if invalid or not has_bases:
         yield "empty_submission", entry, "FASTA", "", "", detail
 
@@ -528,6 +610,7 @@ def write_submission_review(
     expected_strain: str | None = None, expected_hold_date: str | None = None,
     require_source: bool = False, require_complete: bool = False, nuclear_metadata: MetadataReview | None = None,
     fasta_path: Path | None = None, _record: Callable[[bytes], None] | None = None,
+    _input_digests: tuple[str, ...] | None = None,
 ) -> int:
     """Write a six-column advisory TSV and return its warning count."""
     expected = expectations(expected_isolate, expected_strain, expected_hold_date)
@@ -557,7 +640,7 @@ def write_submission_review(
         writer = csv.writer(_ReviewStream(dst, _record), delimiter="\t", lineterminator="\n")
         writer.writerow(REVIEW_COLUMNS)
         for role, path, metadata in files:
-            with path.open(encoding="utf-8") as src:
+            with review_input(path, _input_digests[0] if _input_digests else None) as src:
                 for row in submission_warnings(
                     src, minimum_intron_size, metadata, expected,
                     require_source=require_source, require_complete=require_complete,
@@ -572,7 +655,7 @@ def write_submission_review(
                 writer.writerow(row)
                 warnings += 1
         if fasta_path is not None:
-            for row in _fasta_warnings(fasta_path):
+            for row in _fasta_warnings(fasta_path, _input_digests[1] if _input_digests else None):
                 writer.writerow(row)
                 warnings += 1
     return warnings

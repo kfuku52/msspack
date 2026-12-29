@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fixture_reviews import copy_review_fixture
 from msspack import __version__
 from msspack.busco import BuscoArtifacts
 from msspack.cli import _build_parser, main
@@ -788,6 +789,30 @@ finally:
                 "cds\tlineage=eudicotyledons_odb12\tcomplete=95.3->95.2",
             ],
         )
+
+    def test_run_console_reports_pending_warnings_on_fresh_and_cached_output(self) -> None:
+        base = copy_review_fixture(self, approvals=False)
+        final = base / "build/Fixture/final"
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                result = subprocess.run([
+                    sys.executable, "-c", "from msspack.cli import main; raise SystemExit(main())",
+                    "run", "--config", str(base / "config.toml"), "--no-busco", "--no-validate",
+                    "--db-dir", "msspack_db",
+                ], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("review (reused)" in result.stderr, cached)
+                self.assertIn("0 approved, 3 unresolved", result.stderr)
+                self.assertIn("short_cds=1", result.stderr)
+                self.assertNotIn("unresolved", result.stdout)
+                for suffix in ("ann.txt", "fasta"):
+                    path = final / f"Fix.{suffix}"
+                    self.assertIn(str(path), result.stdout.splitlines())
+                    self.assertEqual(path.read_bytes(), (base / f"expected.{suffix}").read_bytes())
+                for name in ("submission-review.tsv", "submission-decisions.toml"):
+                    self.assertIn(str(final / name), result.stderr)
+                self.assertEqual((final / "submission-decisions.toml").read_text().count("(pending)"), 3)
+                self.assertEqual(len((final / "submission-review.tsv").read_text().splitlines()), 4)
 
     def test_prepare_console_shows_advisories_and_preserves_edit_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

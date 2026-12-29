@@ -70,7 +70,7 @@ class IntegrationPackTests(unittest.TestCase):
         self.assertTrue(out.final.samefile(root / "final"))
         self.assertEqual(json.loads((out.final / "ddbj-validation-summary.json").read_text())["status"], "passed")
 
-    def test_exact_approvals_required_again_on_cache_hits_and_after_revocation(self) -> None:
+    def test_pending_and_approved_decisions_recomputed_on_cache_hits_and_after_revocation(self) -> None:
         base = copy_review_fixture(self, approvals=False)
         config = base / "config.toml"
         review = base / "review.toml"
@@ -78,11 +78,15 @@ class IntegrationPackTests(unittest.TestCase):
         final = root / "final"
         args = ["--config", str(config), "--no-validate"]
         with redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()) as stdout:
-            self.assertEqual(main(["pack", *args]), 1)
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("3 unresolved", stderr.getvalue())
-        self.assertIn("--review-exceptions-stdin", stderr.getvalue())
-        self.assertFalse(final.exists())
+            self.assertEqual(main(["pack", *args]), 0)
+        pair = [final / "Fix.ann.txt", final / "Fix.fasta"]
+        self.assertEqual(stdout.getvalue().splitlines(), list(map(str, pair)))
+        expected = [(base / "expected.ann.txt").read_bytes(), (base / "expected.fasta").read_bytes()]
+        self.assertEqual([path.read_bytes() for path in pair], expected)
+        for detail in ("0 approved, 3 unresolved", "short_cds=1", "short_wgs_entry=1", "mrna_cds_exact_match=1",
+                       "--review-exceptions-stdin", str(final / "submission-review.tsv"),
+                       str(final / "submission-decisions.toml")):
+            self.assertIn(detail, stderr.getvalue())
         candidate = cached_report(root).parent
         report = (candidate / "submission-review.tsv").read_bytes()
         decisions = "submission-decisions.toml"
@@ -91,6 +95,9 @@ class IntegrationPackTests(unittest.TestCase):
         self.assertEqual(len(approved), 3)
         template = tomllib.loads((candidate / decisions).read_text())["approvals"]
         self.assertEqual(template, dict.fromkeys(approved, ""))
+        self.assertEqual((final / "submission-review.tsv").read_bytes(), report)
+        self.assertEqual((final / decisions).read_bytes(), (candidate / decisions).read_bytes())
+        self.assertEqual((final / decisions).read_text().count("(pending)"), 3)
         with patch("msspack.pipeline.write_candidate_review") as regenerate:
             with redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
                 with patch("sys.stdin", io.StringIO(original)):
@@ -103,17 +110,22 @@ class IntegrationPackTests(unittest.TestCase):
             self.assertEqual(review.read_text(), original)
 
             review.write_text(original.rsplit("\n", 2)[0] + "\n")
-            with self.assertRaisesRegex(MSSPackError, "reused.*2 approved, 1 unresolved"):
-                run_pipeline(config, validate=True, review_exceptions=tomllib.loads(review.read_text())["approvals"])
-            self.assertEqual(final.resolve(), active)
-            self.assertEqual((final / decisions).read_bytes(), old_audit)
+            partial = tomllib.loads(review.read_text())["approvals"]
+            with redirect_stderr(io.StringIO()) as stderr:
+                run_pipeline(config, validate=True, review_exceptions=partial)
+            self.assertRegex(stderr.getvalue(), "reused.*2 approved, 1 unresolved.*Unresolved .*mrna_cds_exact_match=1")
+            self.assertNotEqual(final.resolve(), active)
+            self.assertEqual(tomllib.loads((final / decisions).read_text())["approvals"], template | partial)
+            self.assertEqual((active / decisions).read_bytes(), old_audit)
             self.assertEqual((candidate / "submission-review.tsv").read_bytes(), report)
             review.write_text("[approvals]\n")
             with redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
                 with patch("sys.stdin", io.StringIO(review.read_text())):
-                    self.assertEqual(main(["pack", *args, "--review-exceptions-stdin"]), 1)
+                    self.assertEqual(main(["pack", *args, "--review-exceptions-stdin"]), 0)
             self.assertIn("0 approved, 3 unresolved", stderr.getvalue())
-            self.assertEqual(final.resolve(), active)
+            self.assertIn("reused", stderr.getvalue())
+            self.assertEqual(tomllib.loads((final / decisions).read_text())["approvals"], template)
+            self.assertEqual([path.read_bytes() for path in pair], expected)
             review.write_text(original.replace("Short entry", "Compact entry"))
             run_pipeline(config, validate=False, review_exceptions=tomllib.loads(review.read_text())["approvals"])
             self.assertIn("Compact entry", (final / decisions).read_text())
@@ -162,17 +174,21 @@ class IntegrationPackTests(unittest.TestCase):
         before = {p.name: p.read_bytes() for p in active.iterdir()}
         args = ["pack", "--config", str(config), "--no-validate"]
         with patch("sys.stdin", io.StringIO("[approvals]\n")), redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(main([*args, "--review-exceptions-stdin"]), 1)
+            self.assertEqual(main([*args, "--review-exceptions-stdin"]), 0)
         self.assertIn("reused", err.getvalue())
         self.assertIn("0 approved, 3 unresolved", err.getvalue())
         self.assertEqual(config.read_text(), original)
-        key = next(iter(tomllib.loads(original)["project"]["approvals"]))
+        approvals = tomllib.loads(original)["project"]["approvals"]
+        audit = out.final / "submission-decisions.toml"
+        self.assertEqual(tomllib.loads(audit.read_text())["approvals"], dict.fromkeys(approvals, ""))
+        key = next(iter(approvals))
         config.write_text("".join(line for line in original.splitlines(True) if not line.startswith(key)))
-        with self.assertRaisesRegex(MSSPackError, "2 approved, 1 unresolved"):
+        with redirect_stderr(io.StringIO()) as err:
             run_pipeline(config, validate=False)
-        pending = cached_report(out.root).with_name("submission-decisions.toml")
-        self.assertEqual(tomllib.loads(pending.read_text())["approvals"][key], "")
-        self.assertEqual(out.final.resolve(), active)
+        self.assertIn("2 approved, 1 unresolved", err.getvalue())
+        self.assertEqual(tomllib.loads(audit.read_text())["approvals"], approvals | {key: ""})
+        self.assertEqual(audit.read_bytes(), cached_report(out.root).with_name(audit.name).read_bytes())
+        self.assertNotEqual(out.final.resolve(), active)
         self.assertEqual({p.name: p.read_bytes() for p in active.iterdir()}, before)
 
     def test_changed_approval_during_validation_and_redirected_outputs_cannot_publish(self) -> None:
@@ -228,6 +244,34 @@ class IntegrationPackTests(unittest.TestCase):
                 self.assertEqual(out.final.resolve(), previous)
                 self.assertEqual({p.name: p.read_bytes() for p in previous.iterdir()}, before)
                 redirected.unlink()
+
+    def test_parser_failure_after_pending_review_preserves_active_generation(self) -> None:
+        base = copy_review_fixture(self, approvals=False)
+        config = base / "config.toml"
+        config.write_text(config.read_text().replace("validate_with_parser = false", "validate_with_parser = true"))
+        out = run_pipeline(config, validate=False)
+        previous = out.final.resolve()
+        before = {path.name: path.read_bytes() for path in previous.iterdir()}
+        tool = SimpleNamespace(version="1", root=base / "parser")
+        tool.root.mkdir()
+        with (
+            patch("msspack.pipeline.list_installed", return_value={}),
+            patch("msspack.validation.require_installed", return_value={"parser": tool}),
+            patch("msspack.validation.run_parser", side_effect=MSSPackError("parser rejected input")) as parser,
+            redirect_stdout(io.StringIO()) as stdout,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(main(["pack", "--config", str(config)]), 1)
+        parser.assert_called_once()
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertRegex(err.getvalue(), "reused.*0 approved, 3 unresolved.*short_cds=1")
+        self.assertIn("parser rejected input", err.getvalue())
+        report = cached_report(out.root)
+        for path in (report, report.with_name("submission-decisions.toml")):
+            self.assertIn(str(path), err.getvalue())
+            self.assertEqual(path.read_bytes(), before[path.name])
+        self.assertEqual(out.final.resolve(), previous)
+        self.assertEqual({path.name: path.read_bytes() for path in previous.iterdir()}, before)
 
     def test_completed_review_identifies_current_attempt_when_later_steps_fail(self) -> None:
         base = copy_review_fixture(self)
@@ -418,11 +462,13 @@ class IntegrationPackTests(unittest.TestCase):
                     decisions.write_bytes(content)
                     source.unlink()
                     source.symlink_to(decisions)
-                    with self.subTest(source=source), self.assertRaisesRegex(MSSPackError, "unresolved"):
+                    with self.subTest(source=source), redirect_stderr(io.StringIO()) as err:
                         run_pipeline(config, validate=False, review_exceptions={})
+                    self.assertIn("0 approved, 3 unresolved", err.getvalue())
+                    self.assertEqual((out.final / decisions.name).read_text().count("(pending)"), 3)
                     self.assertEqual(source.read_bytes(), content)
                     self.assertEqual(search.call_count, calls)
-                    self.assertEqual(out.final.resolve(), active)
+                    self.assertNotEqual(out.final.resolve(), active)
                     self.assertEqual({p.name: p.read_bytes() for p in active.iterdir()}, before)
                     source.unlink()
                     source.write_bytes(content)

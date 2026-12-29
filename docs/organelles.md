@@ -123,7 +123,8 @@ can be omitted. Under the configured output directory, `organelles/final/` conta
 | `summary.json` | Input hashes, per-entry sequence hashes, lengths, topology, completeness, counts and warnings |
 | `feature-audit.json` | Input/output qualifiers, locations and extracted feature sequence hashes |
 | `ddbj-validation-summary.json` | Actual Parser/transChecker status |
-| `submission-review.tsv` | Advisory warnings, including tRNA gene/product mismatches |
+| `submission-review.tsv` | All built-in warnings, including tRNA gene/product mismatches |
+| `submission-decisions.toml` | Pending IDs with empty reasons and explicitly approved IDs with justifications |
 | `index.html`, `sequences.svg`, `sequences.pdf` | Self-contained review and sequence-length plot |
 | `organelle-<entry>-gene-map.svg` / `.pdf` | Circular gene map for each annotated circular entry |
 | `organelle-<name>-gene-flow.sankey.svg` / `.pdf`, `.tsv` | Supplied CDS/RNA features retained in MSS, one flow per organelle input |
@@ -255,6 +256,12 @@ explicit error.
 MISC is the **application category**, not a valid `DATATYPE` qualifier value in
 the annotation file. The generated MISC pair omits the WGS `DATATYPE`, WGS keywords,
 `submitter_seqid`, and the nuclear assembly's structured comment.
+
+Each candidate gets a [built-in review](usage.md#submission-review), including
+with `--no-validate`. Built-in warnings, including differences from the
+companion nuclear ANN, allow local publication and configured official checks
+to continue. The report and summary distinguish approved and unresolved
+warnings. Review errors and invalid decisions block publication.
 
 Each candidate is checked with the configured official tools before atomic
 publication. A failed validation keeps the preceding complete MISC generation

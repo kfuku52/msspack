@@ -39,10 +39,10 @@ preparing another copy in an unused directory.
 Install the DDBJ tools before the `validate` step. It first enforces the
 built-in checks and writes `update/validation/review-*/submission-review.tsv`. Invalid
 gap or hold-date data and empty or unreadable submissions stop the command
-before tool lookup. Correct every warning or [document a reviewed
-exception](usage.md#review-and-retry) for the renamed pair and pass
-`--review-exceptions-stdin < reviewed.toml` to `validate`. Preparation grants no
-approval. After review passes, `validate` requests both tools even
+before tool lookup. Warnings stay pending in the adjacent
+`submission-decisions.toml` unless you [document a reviewed
+exception](usage.md#review-and-retry) for the exact renamed pair.
+Preparation grants no approval. With warnings alone, `validate` requests both tools even
 if pipeline validation is disabled. `--config your_config.toml` supplies
 Java/cache settings and any `[project.approvals]` for the exact renamed pair.
 An explicit stdin table replaces those approvals for this invocation.

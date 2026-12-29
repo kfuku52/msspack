@@ -179,8 +179,9 @@ see how to reinstall a damaged tool. Disabled checks remain optional.
 
 `validate --ann FILE --fasta FILE` first writes and enforces a fresh
 `validation/review-*/submission-review.tsv` beside the resolved ANN. It preserves
-any `submission-review.tsv` next to the ANN. If review succeeds, it requests
-**both** DDBJ tools, even if `--config` disables pipeline validation.
+any `submission-review.tsv` next to the ANN. Unless review reports an error,
+it requests **both** DDBJ tools, even with unresolved built-in warnings or
+when `--config` disables pipeline validation.
 The optional config supplies tool settings and [review decisions](#review-and-retry).
 Without it, `validate` uses the platform cache and `java` with a `16G` heap.
 Standalone validation writes `logs/` and `validation/` beside the resolved
@@ -215,15 +216,20 @@ with both modes disabled or during `run --no-busco` preflight. Without a config,
 ### What stops submission
 
 `run`, `pack` and `organelles` require a complete built-in review of each
-candidate ANN before publication. A build can reuse a content-verified review,
-but enforces the result again on every run. `validate` requires the same
-checks before looking up the official tools. The CLI prints counts and the
-report path to stderr. These checks run locally without Java.
+candidate ANN and FASTA before publication. A build can reuse a verified TSV
+and evaluates decisions again on every run. `validate` requires the same
+checks before looking up the official tools. These checks run locally
+without Java, including with `--no-validate` or disabled pipeline tools.
 
-**Any unresolved finding stops the command with a nonzero exit status.**
-Correct each warning or [record a human decision](#review-and-retry) for that
-specific finding. Neither disabling external tools nor forcing a rebuild
-bypasses review. The following errors always require correction.
+**Built-in warnings alone allow a successful command.** Builds publish the
+pair with all findings. Standalone validation continues to the official tools.
+The CLI and Python functions print counts by code for approved and unresolved
+warnings and both report paths to stderr. Review unresolved rows before
+submission. You can [record individual decisions](#review-and-retry) at any time.
+
+**Errors stop the command.** A failed review, malformed report, invalid
+approval, change to reviewed inputs during the command or failed official
+check still blocks the affected output. Correct these errors at source.
 
 - Review must be able to read the annotation and produce a complete report.
   Keep the three to five tab-separated columns unambiguous. Remove any UTF-8
@@ -266,21 +272,22 @@ If review stopped the command, any older tool results refer to a previous attemp
 ### Review and retry
 
 For example, with `project.output_dir = "build/MySubmission"`, run a local
-build and inspect both files at the paths printed on failure.
+build and inspect both reports at the paths printed on stderr.
 
 ```bash
 msspack pack --config my_submission.toml --no-validate
 ```
 
-1. Open the reported `build/MySubmission/.msspack-work/review-*/submission-review.tsv`.
-   Read the complete rows, including locations and details. For example, fix
+1. Open `build/MySubmission/final/submission-review.tsv` after a successful
+   build. On failure use the reported candidate path under `.msspack-work/`.
+   Read each row, including its location and details. For example, fix
    an invalid hold date using the verified release plan. Check any short CDS
    against the underlying evidence. Correct the source data or config and
    repeat the build before considering exceptions. Never edit a cached report.
 2. If a warning remains and you have evidence to keep the feature, open the
    adjacent `submission-decisions.toml`. Match its numbered comments to the
-   TSV (header is row 1). Copy only the reviewed ID lines into
-   `[project.approvals]` in `my_submission.toml` outside the output tree.
+   TSV (header is row 1). To record a decision, copy only reviewed ID lines
+   into `[project.approvals]` in `my_submission.toml` outside the output tree.
    Replace each empty string with your own reason. For example,
    a reviewer who verified a deliberately different organelle depth could
    record the following, substituting the actual ID and evidence.
@@ -290,24 +297,25 @@ msspack pack --config my_submission.toml --no-validate
    "<exact 64-character ID from this row>" = "Independent read mapping confirms the plastid depth in the assembly log."
    ```
 
-3. Retry using the updated config. Any unresolved rows still stop the build.
-   Once ready, run with the configured official checks enabled.
+3. Rerun to apply your decisions. Unresolved rows stay pending, even on
+   cache hits. Enable the configured official checks when ready.
 
 ```bash
 msspack pack --config my_submission.toml
 ```
 
 For combined builds, keep the nuclear decisions and add the reviewed
-organelle IDs under the same `[project.approvals]` heading. Use the printed
-`organelles/.msspack-work/candidate-*/` path for that attempt. Use the gate's
-IDs even if you first ran `review-submission` for diagnostics.
+organelle IDs under the same `[project.approvals]` heading. Use the decision
+record under `organelles/final/` for a successful build or the printed
+candidate path on failure. Diagnostic `review-submission` provides no decisions.
 
 Each ID covers the exact ANN and FASTA bytes, the nuclear ANN when used
 as a companion, all six warning fields and the TSV record number. Identical
 rows therefore need separate decisions. Unmatched IDs grant nothing.
 Changes to a file can require fresh review of every warning. Supply one
 nonblank single-line reason per ID. Duplicate keys, wildcards and code names
-are invalid. To revoke a decision, remove the line and retry.
+are invalid. To revoke a decision, remove the line and rerun. The matching
+row returns to pending without changing the ANN or FASTA.
 
 `pack`, `run`, `organelles` and `validate --config` read the config again
 on each invocation. To override all configured decisions once, pipe a single
@@ -333,8 +341,11 @@ the configured decisions. An explicit mapping replaces them, so `{}` grants
 no exceptions.
 
 The six-column TSV always includes approved findings. The adjacent
-`submission-decisions.toml` records matching IDs and justifications.
-Treat those reasons as part of your output when sharing files. They document
+`submission-decisions.toml` marks each warning as `approved` with its supplied
+reason or `pending` with an empty string. Empty strings are placeholders in
+the output and invalid as supplied reasons. Leave those rows out of your
+approval table. Errors have no approvable ID. Treat reasons as part of your
+output when sharing files. They document
 the reviewer's judgment and do not establish DDBJ acceptance.
 
 The demo and `tests/fixtures/minimal_pack/` configs include exact synthetic
@@ -620,9 +631,8 @@ check. No command guesses a companion path. The organelle TSV includes
 the nuclear feature warnings. Build reviews also check nonempty
 `sample.strain`, `sample.isolate` and `submission.hold_date` against the
 generated entries. A valid date or sample value that differs from an
-expectation requires correction or a justified decision. Review cannot
-infer a missing BioSample, its
-attributes or the intended release date.
+expectation generates a warning. Verify the value before submission.
+Review cannot infer a missing BioSample, its attributes or the intended release date.
 
 The metadata checks support an optional initial `COMMON` with at most one
 shared `source`, followed by grouped sequence entries with one `source`
@@ -696,7 +706,7 @@ Paths below are relative to `project.output_dir`:
 | `final/<sample.locus_tag>.fasta` | MSS nucleotide sequences with `//` after each entry, not plain FASTA for arbitrary downstream tools |
 | `final/ddbj-validation-summary.json` | Published validation status and individual tool checks. Disabled validation records `not_run` |
 | `final/submission-review.tsv` | Full built-in review, including approved warnings |
-| `final/submission-decisions.toml` | Approved IDs and reasons linked to rows in the TSV |
+| `final/submission-decisions.toml` | Pending IDs and approved IDs with reasons, linked to TSV rows |
 | `intermediate/` | Numbered prepared FASTA/GFF and annotation tables (`ID`, `Description`, `Locus_tag` for the core annotation tables) |
 | `logs/` | Per-stage logs, metrics JSON, and ID/duplicate audit tables |
 | `build-manifest.json` | Recorded pack and run outcomes, publications, stage execution/cache decisions, timings and optional plot/report metadata |

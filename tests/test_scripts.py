@@ -350,6 +350,26 @@ class SyntheticBenchmarkTests(unittest.TestCase):
             self.assertEqual(result["output_sha256"], checksum)
             self.assertEqual(stderr.getvalue().count(f"{count} approved, 0 unresolved"), 2)
 
+    def test_submission_review_benchmark_preserves_original_bytes_and_ids(self) -> None:
+        args = [str(SCRIPTS / "benchmark_submission_review.py"), "--entries", "1", "--repeats", "1"]
+        with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()) as stdout:
+            runpy.run_path(args[0], run_name="__main__")
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["warmups"], 1)
+        self.assertEqual(len(result["wall"]), 1)
+        self.assertEqual(len(result["cpu"]), 1)
+        self.assertEqual(result["codes"], {"cds_product_review": 62, "mrna_cds_exact_match": 126,
+                                           "mrna_cds_shared_end": 124, "redundant_intron": 1250})
+        self.assertEqual(result["warnings"], 1562)
+        self.assertEqual(result["ids_sha256"], "c315e99681dbd038f4d9ca689e05c603a3746bf94d908db8fad535cde50d43b9")
+        # ANN, FASTA, ordered TSV, and approved decision record from the original review.
+        self.assertEqual(result["sha256"], [
+            "947a0f13ba8457e3ab4c68259a2885891cd611c6177d9a8139c948ca3b784d18",
+            "04f8517936c016df9ad2ddf0fdb61fef6adbaad6535ef6de366036cc8f993572",
+            "ae388dcd7c82b34ff516bd90b2ce59fcebff3c93652e13e3c7db84e1409e0a25",
+            "feee6e815cbe0680f65865bbbc4f57062b1f314c4048508b809ed638d087129c",
+        ])
+
     def test_pack_entry_points_use_exact_script_decisions(self) -> None:
         fixture = Path(__file__).parent / "fixtures/minimal_pack/benchmark-reviews.toml"
         approvals = tomllib.loads(fixture.read_text())["approvals"]
@@ -399,20 +419,24 @@ class SyntheticBenchmarkTests(unittest.TestCase):
             rows = list(submission_warnings(*args, **kwargs))
             return [*rows, rows[-1]]
 
+        def drop_findings(*args, **kwargs):
+            self.assertEqual(len(list(submission_warnings(*args, **kwargs))), 3)
+            return []
+
         for script, case in self.cases:
             if case != "pack":
                 continue
             with self.subTest(script=script), patch("msspack.pipeline.run_pipeline", side_effect=change_sequence):
-                with self.assertRaisesRegex(MSSPackError, "0 approved, 3 unresolved"):
+                with self.assertRaisesRegex(RuntimeError, "Synthetic pack review changed.*0 approved, 3 unresolved"):
                     self._run(script, case, size=3)
             with self.subTest(script=script), patch("msspack.submission_review.submission_warnings", change_detail):
-                with self.assertRaisesRegex(MSSPackError, "0 approved, 3 unresolved"):
+                with self.assertRaisesRegex(RuntimeError, "Synthetic pack review changed.*0 approved, 3 unresolved"):
                     self._run(script, case, size=3)
             with self.subTest(script=script), patch("msspack.submission_review.submission_warnings", extra_occurrence):
-                with self.assertRaisesRegex(MSSPackError, "3 approved, 1 unresolved"):
+                with self.assertRaisesRegex(RuntimeError, "Synthetic pack review changed.*3 approved, 1 unresolved"):
                     self._run(script, case, size=3)
-            with self.subTest(script=script), patch("msspack.submission_review.submission_warnings", return_value=[]):
-                with self.assertRaisesRegex(RuntimeError, "Synthetic pack review changed"):
+            with self.subTest(script=script), patch("msspack.submission_review.submission_warnings", drop_findings):
+                with self.assertRaisesRegex(RuntimeError, "Synthetic pack review changed.*0 approved, 0 unresolved"):
                     self._run(script, case, size=3)
 
     def test_warmup_and_repeat_use_private_databases(self) -> None:

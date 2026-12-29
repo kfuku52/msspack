@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import tomllib
+from functools import partial
 from pathlib import Path
 
 from . import __version__
@@ -251,7 +252,8 @@ def _build_parser() -> argparse.ArgumentParser:
     for command in (pack_parser, run_parser, organelle_parser, validate_parser):
         command.add_argument(
             "--review-exceptions-stdin", action="store_true",
-            help="Read a TOML [approvals] table in place of the entire [project.approvals] table. "
+            help="Built-in warnings allow local output and validation. Optionally read a TOML [approvals] table "
+            "in place of the entire [project.approvals] table. "
             + ("File redirection is supported." if command is validate_parser
                else "Use a pipe for stdin or put file-based decisions in the config."),
         )
@@ -393,34 +395,33 @@ def _handle_tools(args: argparse.Namespace) -> int:
     raise MSSPackError(f"Unsupported tools command: {args.tools_command}")
 
 
-def _review_options(args: argparse.Namespace) -> dict[str, dict[str, str]]:
-    if not args.review_exceptions_stdin:
-        return {}
+def _redirected_approval_file() -> os.stat_result | None:
     try:
         info = os.fstat(sys.stdin.fileno())
     except io.UnsupportedOperation:
-        info = None  # An in-memory stream has no underlying file.
-    if info is not None and stat.S_ISREG(info.st_mode):
-        # A build has many writers, including external programs. Only standalone
-        # validation has a bounded set of destinations we can check by identity.
-        if args.command != "validate":
-            raise MSSPackError(
-                "Cannot protect a redirected approval file from build outputs. "
-                "Put the reviewed IDs and reasons in [project.approvals] or supply a pipe."
-            )
-        from .validation import ValidationArtifacts, check_validation_outputs
+        return None  # An in-memory stream has no underlying file.
+    return info if stat.S_ISREG(info.st_mode) else None
 
-        artifacts = ValidationArtifacts.for_existing_submission(
-            ann_path=resolve_user_path(args.ann), fasta_path=resolve_user_path(args.fasta),
-        )
-        check_validation_outputs(artifacts, redirected_input=info)
+
+def _read_approvals() -> dict[str, str]:
     try:
         data = tomllib.loads(sys.stdin.read())
     except (OSError, ValueError, OverflowError, RecursionError) as exc:
         raise MSSPackError(f"Cannot read review exceptions from stdin: {exc}") from exc
     if set(data) != {"approvals"} or not isinstance(data["approvals"], dict):
         raise MSSPackError("Expected only an [approvals] table on stdin")
-    return {"review_exceptions": data["approvals"]}
+    return data["approvals"]
+
+
+def _review_options(args: argparse.Namespace) -> dict[str, dict[str, str]]:
+    if not args.review_exceptions_stdin:
+        return {}
+    if _redirected_approval_file() is not None:
+        raise MSSPackError(
+            "Cannot protect a redirected approval file from build outputs. "
+            "Put the reviewed IDs and reasons in [project.approvals] or supply a pipe."
+        )
+    return {"review_exceptions": _read_approvals()}
 
 
 def _handle_pack(args: argparse.Namespace) -> int:
@@ -541,14 +542,19 @@ def _handle_busco(args: argparse.Namespace) -> int:
 
 
 def _handle_validate(args: argparse.Namespace) -> int:
-    from .validation import validate_existing
+    from .validation import ValidationArtifacts, check_validation_outputs, validate_existing
 
-    outputs = validate_existing(
-        config_file=args.config,
-        ann_path=args.ann,
-        fasta_path=args.fasta,
-        **_review_options(args),
-    )
+    validate = partial(validate_existing, config_file=args.config, ann_path=args.ann, fasta_path=args.fasta)
+    if args.review_exceptions_stdin:
+        info = _redirected_approval_file()
+        if info is not None:
+            artifacts = ValidationArtifacts.for_existing_submission(
+                ann_path=resolve_user_path(args.ann), fasta_path=resolve_user_path(args.fasta),
+            )
+            check_validation_outputs(artifacts, redirected_input=info)
+        outputs = validate(review_exceptions=_read_approvals(), redirected_input=info)
+    else:
+        outputs = validate()
     for path in outputs.values():
         print(path)
     return 0

@@ -131,15 +131,18 @@ def _matching_parts(
     """Yield exact matches with model names, or None for a contradictory UTR label."""
     model = chains.get("mRNA") or chains["CDS"]
     index: dict[tuple[str, _Interval], list[str]] = defaultdict(list)
+    needed = {part.feature for part in parts}
     for feature, chain in chains.items():
-        for interval in chain.exons:
-            index["exon", interval].append(feature)
-        for interval in chain.junctions():
-            index["intron", interval].append(feature)
+        if "exon" in needed:
+            for interval in chain.exons:
+                index["exon", interval].append(feature)
+        if "intron" in needed:
+            for interval in chain.junctions():
+                index["intron", interval].append(feature)
 
     # Index each segment once per chain across at most two models and two flanks.
     utr_index = []
-    if any(part.feature in _UTR_KEYS for part in parts):
+    if not _UTR_KEYS.isdisjoint(needed):
         for segments in _utr_segments(chains):
             utr_index.append((segments, {interval: i for i, interval in enumerate(segments)}))
     cds = chains.get("CDS")
@@ -176,8 +179,10 @@ def _consistent_evidence(blocks: Iterable[_Block]) -> bool:
     ids: set[str] = set()
     genes: set[str] = set()
     for block in blocks:
-        genes.update(value.strip() for value in block.qualifiers.get("gene", []))
-        ids.update(value.strip() for value in block.qualifiers.get("transcript_id", []))
+        for value in block.qualifiers.get("gene", ()):
+            genes.add(value.strip())
+        for value in block.qualifiers.get("transcript_id", ()):
+            ids.add(value.strip())
         for note in block.qualifiers.get("note", []):
             # References and free text can mention transcript_id without naming this model.
             note = note.lstrip()
@@ -205,13 +210,14 @@ def transcript_candidates(blocks: Iterable[_Block]) -> Iterator[TranscriptCandid
         tags = block.qualifiers.get("locus_tag", [])
         if not tags:
             continue
-        locus = tags[0]
-        ordinary = len(tags) == 1 and bool(locus.strip()) and _EXCEPTIONAL.isdisjoint(block.qualifiers)
         if feature in {"exon", "intron"} or feature in _UTR_KEYS:
             # Defer ambiguity until we know which models the part actually matches.
             for tag in set(tags):
                 parts[tag].append(block)
-        elif feature in _OTHER_MODELS or (feature == "gene" and not ordinary):
+            continue
+        locus = tags[0]
+        ordinary = len(tags) == 1 and bool(locus.strip()) and _EXCEPTIONAL.isdisjoint(block.qualifiers)
+        if feature in _OTHER_MODELS or (feature == "gene" and not ordinary):
             ambiguous.update(tags)
         elif feature == "gene":
             gene_blocks[locus].append(block)
@@ -227,7 +233,7 @@ def transcript_candidates(blocks: Iterable[_Block]) -> Iterator[TranscriptCandid
             continue
         chains: dict[str, ExonChain] = {}
         for feature, block in candidates.items():
-            if chain := exon_chain(block.location):
+            if chain := block.review_chain or exon_chain(block.location):
                 chains[feature] = chain
         if len(chains) != len(candidates):
             continue

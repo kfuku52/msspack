@@ -30,13 +30,18 @@ from .organelle_plots import write_organelle_gene_flows
 from .output_state import locked_config, locked_output, publication_state, publish_submission
 from .report_html import REPORT_LAYOUT_CSS, _render_downloads, _render_table
 from .submission_checks import (
+    evaluate_submission_review,
     report_submission_review,
-    require_submission_review,
     write_candidate_review,
 )
-from .submission_exceptions import ReviewContext, check_review_path
+from .submission_exceptions import (
+    ApprovalSnapshot,
+    ReviewContext,
+    check_review_path,
+    configured_inputs,
+)
 from .submission_render import render_header, render_st_comment
-from .submission_review import SUBMISSION_REVIEW_NAME, read_companion_metadata
+from .submission_review import SUBMISSION_REVIEW_NAME, read_companion_metadata, review_input
 from .utils import (
     MSSPackError,
     ensure_dir,
@@ -398,7 +403,7 @@ def _write_report(
 
 
 def _prepare_organelle_submission(
-    config: MSSPackConfig, *, validate: bool, nuclear_annotation: Path | None, exceptions: Mapping[str, str],
+    config: MSSPackConfig, *, validate: bool, companion: tuple[Path, str] | None, exceptions: ApprovalSnapshot,
 ) -> OrganelleArtifacts:
     if not config.organelles:
         raise MSSPackError("No [[organelles]] inputs configured")
@@ -515,11 +520,17 @@ def _prepare_organelle_submission(
     nuclear_check: dict[str, str] | None = None
     nuclear_metadata = None
     # Keep watching the supplied path too, including a combined build's final/ pointer.
-    companion = expand_user_path(nuclear_annotation).absolute() if nuclear_annotation is not None else None
-    candidate = ReviewContext(ann, fasta, exceptions, companion)
-    nuclear_annotation = resolve_path(companion) if companion is not None else None
-    if nuclear_annotation is not None:
-        with nuclear_annotation.open(encoding="utf-8") as handle:
+    candidate = ReviewContext(ann, fasta, exceptions, companion[0] if companion else None,
+                              protected=configured_inputs(config))
+    validation = ValidationArtifacts(ann, fasta, root / "logs" / work.name, work).protect_inputs(
+        *candidate.validation_inputs,
+    )
+    if companion:
+        path, companion_digest = companion
+        if candidate.digests[2] != companion_digest:
+            raise MSSPackError(f"Submission review input changed: {path}. Review and retry.")
+        nuclear_annotation = resolve_path(path)
+        with review_input(nuclear_annotation, companion_digest) as handle:
             collisions = {
                 fields[4] for line in handle
                 if len(fields := line.rstrip("\r\n").split("\t")) == 5
@@ -527,22 +538,23 @@ def _prepare_organelle_submission(
             }
         if collisions:
             raise MSSPackError("Nuclear/organelle locus_tag collision: " + ", ".join(sorted(collisions)[:10]))
-        nuclear_metadata = read_companion_metadata(nuclear_annotation)
-        nuclear_check = {"annotation": str(nuclear_annotation), "sha256": file_digest(nuclear_annotation)}
+        nuclear_metadata = read_companion_metadata(nuclear_annotation, expected_digest=companion_digest)
+        if file_digest(nuclear_annotation) != companion_digest:
+            raise MSSPackError(f"Submission review input changed: {nuclear_annotation}. Review and retry.")
+        nuclear_check = {"annotation": str(nuclear_annotation), "sha256": companion_digest}
     review_path = work / SUBMISSION_REVIEW_NAME
     write_candidate_review(
         ann, review_path, config, nuclear_metadata=nuclear_metadata, fasta_path=fasta, candidate=candidate,
     )
-    review_count = require_submission_review(review_path, candidate)
+    review_summary = evaluate_submission_review(review_path, candidate)
     try:
-        if review_count:
-            warnings.append(f"{review_count} approved submission review warnings. See {SUBMISSION_REVIEW_NAME}")
-        validation = ValidationArtifacts(ann, fasta, root / "logs" / work.name, work)
+        if review_summary.warnings:
+            warnings.append(f"Submission review: {review_summary.describe()} See {SUBMISSION_REVIEW_NAME}")
         if validate:
             options = replace(ValidationOptions.from_config(config), review_trans_splicing_overlaps=True)
             run_validation(options=options, artifacts=validation, candidate=candidate)
         else:
-            write_validation_not_run_summary(artifacts=validation, protected=candidate.validation_inputs)
+            write_validation_not_run_summary(artifacts=validation, candidate=candidate)
         checked = load_validation_summary(validation.validation_summary)
         if checked is None or checked.status != "passed":
             warnings.append("Official DDBJ validation has not passed")
@@ -554,7 +566,7 @@ def _prepare_organelle_submission(
                    "msspack_version": __version__, "implementation_fingerprint": implementation_fingerprint(),
                    "inputs": inputs, "records": records_summary, "warnings": warnings,
                    "feature_audit_count": len(audit), "sequence_bases_modified": False,
-                   "submission_review_warning_count": review_count,
+                   "submission_review_warning_count": review_summary.warnings,
                    "review_required": bool(warnings),
                    "nuclear_locus_tag_check": nuclear_check,
                    "nuclear_analysis_executed": False, "submission_performed": False,
@@ -564,34 +576,53 @@ def _prepare_organelle_submission(
         flows = write_organelle_gene_flows(config, summary, work, audit=audit)
         _write_report(work, records_summary, warnings, checked, flows)
         final = publish_submission(
-            root, sorted(path for path in work.iterdir() if path.is_file()), check_inputs=candidate.check,
+            root, sorted(path for path in work.iterdir() if path.is_file()),
+            check_inputs=candidate.check, expected_digests=candidate.publication_digests(review_path),
         )
     except BaseException:
-        report_submission_review(review_path, review_count)
+        report_submission_review(review_path, review_summary)
         raise
-    report_submission_review(final / SUBMISSION_REVIEW_NAME, review_count)
+    report_submission_review(final / SUBMISSION_REVIEW_NAME, review_summary)
     shutil.rmtree(work)
     return OrganelleArtifacts(final, final / ann.name, final / fasta.name,
                              final / "summary.json", final / "index.html")
 
 
-@locked_output
 def prepare_organelles(
     config_file: str | Path, *, validate: bool = True, nuclear_annotation: str | Path | None = None,
     review_exceptions: Mapping[str, str] | None = None,
 ) -> OrganelleArtifacts:
+    exceptions = ApprovalSnapshot(review_exceptions) if review_exceptions is not None else None
+    companion: tuple[Path, str] | Exception | None = None
+    if nuclear_annotation is not None:
+        # Bind before config loading, but record a failed read under the output lock.
+        try:
+            path = expand_user_path(nuclear_annotation).absolute()
+            companion = (path, ReviewContext.input_digest(path))
+        except (OSError, ValueError, RuntimeError) as exc:
+            companion = exc
+    return _prepare_locked(config_file, validate=validate, companion=companion, exceptions=exceptions)
+
+
+@locked_output
+def _prepare_locked(
+    config_file: str | Path, *, validate: bool, companion: tuple[Path, str] | Exception | None,
+    exceptions: ApprovalSnapshot | None,
+) -> OrganelleArtifacts:
     writer = locked_config(config_file)
     config = writer.config
-    exceptions = config.project.approvals if review_exceptions is None else review_exceptions
+    if exceptions is None:
+        exceptions = ApprovalSnapshot(config.project.approvals)
     manifest = config.output_dir / "build-manifest.json"
     payload = read_build_manifest(manifest)
     publications = payload.setdefault("publications", {})
     publications.setdefault("nuclear", publication_state(config.output_dir, "not_run"))
     root = config.output_dir / "organelles"
     try:
+        if isinstance(companion, Exception):
+            raise companion
         artifacts = _prepare_organelle_submission(
-            config, validate=validate, exceptions=exceptions,
-            nuclear_annotation=Path(nuclear_annotation) if nuclear_annotation is not None else None,
+            config, validate=validate, exceptions=exceptions, companion=companion,
         )
     except BaseException:
         publications["organelles"] = publication_state(root, "failed")

@@ -127,7 +127,12 @@ def pack_approvals(base: Path, genes: int, *, exons: int | None = None) -> dict[
 
 
 def check_pack_review(final: Path, approvals: dict[str, str]) -> None:
-    """The normal gate rejects extra or changed rows. Also catch missing rows outside timing."""
+    """Reject missing, changed or pending synthetic decisions outside timing."""
     with (final / DECISIONS_NAME).open("rb") as handle:
-        if tomllib.load(handle)["approvals"] != approvals:
-            raise RuntimeError("Synthetic pack review changed. Check the expected findings.")
+        decisions = tomllib.load(handle)["approvals"]
+    if decisions != approvals:
+        approved = sum(bool(reason) for reason in decisions.values())
+        raise RuntimeError(
+            f"Synthetic pack review changed: {approved} approved, {len(decisions) - approved} unresolved. "
+            "Check the expected findings."
+        )

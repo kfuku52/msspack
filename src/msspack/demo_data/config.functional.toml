@@ -4,7 +4,7 @@
 [project]
 name = "MSSPackDemoFunctional"
 output_dir = "build/MSSPackDemoFunctional"
-# Reviewed synthetic examples only.
+# Optional decisions for this synthetic pair only. Unmatched warnings stay pending.
 [project.approvals]
 4848de88e1dd22a4c0a81f03a70678b6826fb2dec2625efd5d2f760105a857ec = "MSSPACK_TEST_GENE_0001: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
 84a68846321c1c139d1fe3e917491c63ff8d180c111c898b87013023fd5396e1 = "MSSPACK_TEST_GENE_0002: Shared RNA and CDS ends exercise transcript retention without invented UTRs."
